@@ -9,7 +9,7 @@ use anyhow::Result;
 use app::{App, Msg};
 use github::{Client, RemoteOp};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
 use ratatui::crossterm::execute;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -44,8 +44,21 @@ fn main() -> Result<()> {
         let client = client.clone();
         let tx = msg_tx.clone();
         rt.spawn(async move {
+            // placeholder id → real id, for issues created in this session
+            let mut ids = std::collections::HashMap::new();
             while let Some(op) = op_rx.recv().await {
-                let r = client.execute(&op).await.map_err(|e| format!("{e:#}"));
+                let op = op.translate(&ids);
+                let r = if let RemoteOp::CreateIssue { temp_item, temp_content, .. } = &op {
+                    let r = client.create_issue(&op).await.map_err(|e| format!("{e:#}"));
+                    if let Ok(c) = &r {
+                        ids.insert(temp_item.clone(), c.item_id.clone());
+                        ids.insert(temp_content.clone(), c.content_id.clone());
+                    }
+                    let _ = tx.send(Msg::Created(temp_item.clone(), r.clone()));
+                    r.map(|_| ())
+                } else {
+                    client.execute(&op).await.map_err(|e| format!("{e:#}"))
+                };
                 let _ = tx.send(Msg::OpDone(r));
             }
         });
@@ -60,7 +73,7 @@ fn main() -> Result<()> {
         if KITTY_KEYS.load(Ordering::Relaxed) {
             let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
         }
-        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
         prev_hook(info);
     }));
     let res = run(&mut terminal, &mut app, &mut msg_rx);
@@ -81,6 +94,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut UnboundedReceiver
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
                     Event::Mouse(m) => app.on_mouse(m),
+                    Event::Paste(t) => app.on_paste(&t),
                     _ => {}
                 }
                 if !event::poll(Duration::ZERO)? {
@@ -148,7 +162,8 @@ fn run_editor(terminal: &mut DefaultTerminal, name: &str, initial: &str) -> Resu
 
 fn init_terminal() -> DefaultTerminal {
     let t = ratatui::init();
-    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    // Bracketed paste: a paste arrives as one event (line breaks don't act as Enter).
+    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
     let kitty = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     if kitty {
         let _ = execute!(
@@ -164,6 +179,6 @@ fn restore_terminal() {
     if KITTY_KEYS.load(Ordering::Relaxed) {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
     ratatui::restore();
 }

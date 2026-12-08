@@ -75,8 +75,9 @@ repositories involved.
 | **Status** | `2` | The project's *Status* field (Todo, In progress, Done, …) |
 | **State** | `3` | Open / Closed / All / **Mismatch** |
 | **Labels** | `4` | All / No labels / each label |
-| **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups |
-| **Detail** | `5` | Focused issue: fields, description (rendered markdown), comments |
+| **Type** | `5` | All / each organization issue type (Bug, Feature, …) / No type |
+| **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
+| **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments |
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.
 - The numbers next to sidebar entries count matching issues under the other active filters.
@@ -90,7 +91,7 @@ repositories involved.
 
 ### Filters
 
-The four sidebar panels combine with AND. Move the cursor in a panel to filter
+The five sidebar panels combine with AND. Move the cursor in a panel to filter
 immediately. `/` adds a text search over title, number, labels and people.
 
 The active filters are shown as a breadcrumb above the list (e.g. `v4.5 › Open`) and are
@@ -153,6 +154,26 @@ size, copy. `Esc` clears the selection.
 When an edit moves an issue into a sidebar entry (a milestone, status, label, state),
 that entry **flashes** briefly so you see where it went.
 
+### Creating issues
+
+`n` (or `a`) asks for a title and inserts the new issue **below the cursor**. On a separator, it goes
+to the **top of that group**. It takes what you are looking at from the filters:
+
+- the **milestone** filter (e.g. *v4.5*);
+- the **status** filter, otherwise *Todo*;
+- the **type** filter (e.g. *Bug*);
+- a **label** filter, as its label;
+- the **repository** of the issue next to it.
+
+**Several at once:** paste a list into the box. If every line starts with `- ` (or `* `),
+Enter creates **one issue per line**, in that order. The footer says e.g. *Create 3 issues*.
+Other multi-line text becomes **one issue**: the first line is the title, the rest the
+description. `Tab` switches between the two. `Alt+Enter` / `Shift+Enter` add a line break
+when typing.
+
+The issue appears at once (`#…`) and gets its number when GitHub has created it. You
+can edit it right away. Add a description with `e`.
+
 ### Syncing, undo and refresh
 
 - Edits are applied locally **at once** and queued. The queue runs strictly in order
@@ -175,8 +196,8 @@ Press **`?`** in the app for the same list.
 
 | Key | Action |
 |---|---|
-| `1` `2` `3` `4` | Focus Milestones / Status / State / Labels (press again: back to the list) |
-| `0` / `5` | Focus issue list / detail panel |
+| `1` `2` `3` `4` `5` | Focus Milestones / Status / State / Labels / Type (press again: back to the list) |
+| `0` / `6` | Focus issue list / detail panel |
 | `Tab`, `h` `l` | Cycle / move between panels |
 | `j` `k`, `↓` `↑` | Move down / up |
 | `g` `G` | Top / bottom |
@@ -196,7 +217,7 @@ Press **`?`** in the app for the same list.
 
 | Key | Action |
 |---|---|
-| `J` `K`, `Shift+↓` `Shift+↑` | Move issue (or separator) one row down / up |
+| `J` `K`, `Shift+↓` `Shift+↑` | Move issue (or separator) one row down / up. With a selection: the first press gathers the selected issues into one block at the cursor, then each press moves the block |
 | `Ctrl+J` `Ctrl+K`, `Ctrl+↓` `Ctrl+↑` | Move issue/selection to the bottom / top of its group |
 | `Ctrl+J` `Ctrl+K` *on a separator* | Move the whole group down / up |
 | `-` | Insert a separator above the focused issue (asks for a name; empty = plain line) |
@@ -216,8 +237,10 @@ Press **`?`** in the app for the same list.
 | `M` / `>` | Move to the next open milestone |
 | `<` | Move to the previous open milestone |
 | `t` | Labels (popup, multi-select) |
+| `T` | Issue type: Bug, Feature, … (popup; issues only, PRs have no type) |
 | `s` | Status (popup) |
 | `z` | Size (popup) |
+| `n` (or `a`) | New issue below the cursor (on a separator: at the top of its group). Milestone, status and label come from the active filters |
 | `r` | Rename (edit the title inline) |
 | `e` | Edit the description inline (see [Editing text](#editing-text)) |
 | `E` | Edit title + description in `$VISUAL` / `$EDITOR` |
@@ -235,7 +258,7 @@ Press **`?`** in the app for the same list.
 | `d` | Mark the focused milestone as done (close it), or reopen it. If it still has open issues, you are asked what to do with them |
 | `n` | Create a new milestone (name, then optional due date `YYYY-MM-DD`) |
 
-### Detail panel (`5`)
+### Detail panel (`6`)
 
 | Key | Action |
 |---|---|

@@ -14,6 +14,8 @@ pub enum Msg {
     Comments(String, Result<Vec<Comment>, String>),
     OpDone(Result<(), String>),
     MilestoneCreated(String, Result<Milestone, String>),
+    /// A new issue exists on GitHub: (placeholder item id, result)
+    Created(String, Result<crate::github::Created, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -22,16 +24,18 @@ pub enum Focus {
     Status,
     State,
     Labels,
+    Type,
     List,
     Detail,
 }
 
-pub const SIDEBAR: [Focus; 4] = [Focus::Milestones, Focus::Status, Focus::State, Focus::Labels];
-const CYCLE: [Focus; 6] = [
+pub const SIDEBAR: [Focus; 5] = [Focus::Milestones, Focus::Status, Focus::State, Focus::Labels, Focus::Type];
+const CYCLE: [Focus; 7] = [
     Focus::Milestones,
     Focus::Status,
     Focus::State,
     Focus::Labels,
+    Focus::Type,
     Focus::List,
     Focus::Detail,
 ];
@@ -58,6 +62,7 @@ pub enum Change {
     Status { item: String, to: Option<String> },
     Size { item: String, to: Option<String> },
     Milestone { item: String, to: Option<String> },
+    IssueType { item: String, to: Option<String> },
     Labels { item: String, to: Vec<String> },
     /// Close (with reason) or reopen an issue / PR.
     Closed { item: String, closed: bool, not_planned: bool },
@@ -70,6 +75,8 @@ pub enum Change {
 pub enum PopupKind {
     /// Pick a milestone, then mark as done (D)
     MilestoneDone,
+    /// Organization issue type (T)
+    Type,
     Status,
     Size,
     Milestone,
@@ -296,6 +303,8 @@ pub enum InputKind {
     Separator,
     /// Inline description editor
     Body,
+    /// Title of a new issue
+    NewIssue,
 }
 
 pub struct InputPopup {
@@ -364,6 +373,10 @@ pub struct App {
     pub popup_offset: usize,
     pub drag: Option<Drag>,
     pub anim: Option<MoveAnim>,
+    /// Counter for placeholder ids of issues being created.
+    temp_counter: u64,
+    /// New-issue box: Tab override (Some(true) = one issue per line); None = automatic.
+    pub new_issue_split: Option<bool>,
     /// Sidebar entries (panel, label) an edit just moved issues into, and when.
     pub flash: Vec<(Focus, String)>,
     pub flash_start: Option<Instant>,
@@ -453,6 +466,8 @@ impl App {
             popup_offset: 0,
             drag: None,
             anim: None,
+            temp_counter: 0,
+            new_issue_split: None,
             flash: Vec::new(),
             flash_start: None,
             editor_scroll: 0,
@@ -486,6 +501,7 @@ impl App {
             Focus::Milestones => "milestones",
             Focus::Status => "status",
             Focus::State => "state",
+            Focus::Type => "types",
             _ => "labels",
         }
     }
@@ -612,6 +628,15 @@ impl App {
                 }
                 Err(e) => self.error(format!("Creating milestone failed: {e}")),
             },
+            Msg::Created(temp, Ok(c)) => {
+                self.rename_item(&temp, &c.item_id, Some(&c.content_id));
+                if let Some(it) = self.project.as_mut().and_then(|p| p.items.iter_mut().find(|i| i.id == c.item_id)) {
+                    it.number = Some(c.number);
+                    it.url = Some(c.url.clone());
+                }
+                self.info(format!("Created #{}", c.number));
+            }
+            Msg::Created(_, Err(_)) => {} // reported by OpDone (→ reload removes the placeholder)
             Msg::OpDone(r) => {
                 self.pending = self.pending.saturating_sub(1);
                 if let Err(e) = r {
@@ -748,6 +773,14 @@ impl App {
                 v.push(e("No labels", Filt::Missing, theme::OVERLAY0, ic.tag));
                 v
             }
+            Focus::Type => {
+                let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
+                for t in &p.issue_types {
+                    v.push(e(&t.name, Filt::Is(t.name.clone()), theme::type_color(&t.color), ic.tag));
+                }
+                v.push(e("No type", Filt::Missing, theme::OVERLAY0, ic.tag));
+                v
+            }
             _ => vec![],
         }
     }
@@ -768,6 +801,9 @@ impl App {
             (Focus::Status, Filt::Is(t)) => it.status.as_deref() == Some(t),
             (Focus::Labels, Filt::Missing) => it.labels.is_empty(),
             (Focus::Labels, Filt::Is(t)) => it.labels.iter().any(|l| &l.name == t),
+            // PRs and drafts have no type: not "untyped"
+            (Focus::Type, Filt::Missing) => it.issue_type.is_none() && it.kind == Kind::Issue,
+            (Focus::Type, Filt::Is(t)) => it.issue_type.as_deref() == Some(t),
             (Focus::State, Filt::Is(t)) => match t.as_str() {
                 "open" => !it.closed,
                 "closed" => it.closed,
@@ -897,6 +933,233 @@ impl App {
             .skip(self.list_cursor + 1)
             .map_while(|&r| if let RowRef::Item(i) = r { Some(self.item(i).id.clone()) } else { None })
             .collect()
+    }
+
+    /// `n` (or `a`): ask for the title of a new issue (inserted below the cursor).
+    fn open_new_issue(&mut self) {
+        if self.project.as_ref().is_none_or(|p| p.repos.is_empty()) {
+            return self.error("No repository known yet — wait for the project to load");
+        }
+        let where_ = match self.focused_sep().and_then(|s| self.sep(s)) {
+            Some(s) if !s.name.is_empty() => format!(" (top of \"{}\")", s.name),
+            Some(_) => " (top of this group)".into(),
+            None => String::new(),
+        };
+        self.new_issue_split = None;
+        self.input = Some(InputPopup {
+            kind: InputKind::NewIssue,
+            item_id: String::new(),
+            title: format!("New issue{where_}"),
+            input: TextInput::new(""),
+        });
+    }
+
+    /// Insert a placeholder issue below the cursor (or at the top of the group when
+    /// on a separator) with milestone / status / label from the active filters, and
+    /// queue its creation on GitHub.
+    fn create_issue(&mut self, title: &str, body: &str) {
+        if title.is_empty() {
+            return;
+        }
+        let rows = self.rows();
+        let cur = self.list_cursor.min(rows.len().saturating_sub(1));
+        let Some(p) = self.project.as_ref() else { return };
+        let id_at = |r: &RowRef| if let RowRef::Item(i) = r { Some(p.items[*i].id.clone()) } else { None };
+        // position: after which project item (global order), and separator to re-anchor
+        let (after, reanchor): (Option<String>, Option<u64>) = match rows.get(cur) {
+            Some(RowRef::Item(i)) => (Some(p.items[*i].id.clone()), None),
+            Some(RowRef::Sep(sid)) => {
+                let anchor = self.sep(*sid).and_then(|s| s.before.clone());
+                let after = match &anchor {
+                    Some(x) => p.index_of(x).and_then(|k| k.checked_sub(1)).map(|k| p.items[k].id.clone()),
+                    None => rows.iter().rev().find_map(id_at).or_else(|| p.items.last().map(|i| i.id.clone())),
+                };
+                (after, Some(*sid))
+            }
+            None => (p.items.last().map(|i| i.id.clone()), None),
+        };
+        // repo: that of the nearest issue, else the first
+        let repo_name = rows[..=cur.min(rows.len().saturating_sub(1))]
+            .iter()
+            .rev()
+            .chain(rows.iter())
+            .find_map(|r| if let RowRef::Item(i) = r { p.items[*i].repo.clone() } else { None })
+            .or_else(|| p.repos.first().map(|r| r.name.clone()));
+        let Some(repo) = p.repo(repo_name.as_deref()) else { return self.error("No repository for the new issue") };
+        let milestone = match self.filter_of(Focus::Milestones) {
+            Filt::Is(m) => Some(m),
+            _ => None,
+        };
+        let milestone_id = milestone.as_ref().and_then(|m| repo.milestones.iter().find(|x| &x.title == m)).map(|m| m.id.clone());
+        let issue_type = match self.filter_of(Focus::Type) {
+            Filt::Is(t) => p.issue_types.iter().find(|x| x.name == t),
+            _ => None,
+        };
+        let labels: Vec<&LabelDef> = match self.filter_of(Focus::Labels) {
+            Filt::Is(l) => repo.labels.iter().filter(|x| x.name == l).collect(),
+            _ => vec![],
+        };
+        let status_name = match self.filter_of(Focus::Status) {
+            Filt::Is(s) => Some(s),
+            Filt::Missing => None, // "No status" view: keep it visible there
+            Filt::Any => Some("Todo".to_string()),
+        };
+        let status = status_name.as_ref().and_then(|s| {
+            let f = p.status_field.as_ref()?;
+            Some((f.id.clone(), f.option_id(s)?, s.clone()))
+        });
+        self.temp_counter += 1;
+        let (temp_item, temp_content) = (format!("tmp:item:{}", self.temp_counter), format!("tmp:content:{}", self.temp_counter));
+        let item = Item {
+            id: temp_item.clone(),
+            content_id: Some(temp_content.clone()),
+            kind: Kind::Issue,
+            number: None,
+            title: title.to_string(),
+            body: body.to_string(),
+            url: None,
+            repo: Some(repo.name.clone()),
+            closed: false,
+            state_reason: None,
+            milestone: milestone_id.as_ref().and(milestone.clone()),
+            issue_type: issue_type.map(|t| t.name.clone()),
+            labels: labels.iter().map(|l| Label { name: l.name.clone(), color: l.color.clone() }).collect(),
+            assignees: vec![],
+            author: Some(p.viewer.clone()).filter(|v| !v.is_empty()),
+            status: status.as_ref().map(|s| s.2.clone()),
+            size: None,
+            parent: None,
+            sub_issues: None,
+            comment_count: 0,
+            updated_at: String::new(),
+            created_at: String::new(),
+        };
+        let op = RemoteOp::CreateIssue {
+            temp_item: temp_item.clone(),
+            temp_content,
+            repo_id: repo.id.clone(),
+            title: title.to_string(),
+            body: body.to_string(),
+            milestone_id,
+            issue_type_id: issue_type.map(|t| t.id.clone()),
+            label_ids: labels.iter().map(|l| l.id.clone()).collect(),
+            project_id: p.id.clone(),
+            status: status.map(|s| (s.0, s.1)),
+            after_id: after.clone(),
+        };
+        let p = self.project.as_mut().unwrap();
+        let pos = after.as_ref().and_then(|a| p.index_of(a)).map_or(0, |k| k + 1);
+        p.items.insert(pos, item);
+        if let Some(sid) = reanchor {
+            if let Some(s) = self.seps.list.iter_mut().find(|s| s.id == sid) {
+                s.before = Some(temp_item.clone());
+            }
+            self.save_seps();
+        }
+        self.send_op(op);
+        if let Some(k) = self.row_index(&RowKey::Item(temp_item)) {
+            self.list_cursor = k;
+        }
+        self.info("Creating issue… (e to add a description)");
+    }
+
+    /// What Enter in the new-issue box does: Ok(titles) = one issue per line,
+    /// Err((title, body)) = one issue with a description.
+    pub fn new_issue_plan(&self, text: &str) -> Result<Vec<String>, (String, String)> {
+        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        fn bullet(l: &str) -> Option<&str> {
+            l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).map(str::trim)
+        }
+        let all_bullets = lines.len() >= 2 && lines.iter().all(|l| bullet(l).is_some());
+        let split = lines.len() >= 2 && self.new_issue_split.unwrap_or(all_bullets);
+        if split {
+            Ok(lines.iter().map(|l| bullet(l).unwrap_or(l).to_string()).filter(|t| !t.is_empty()).collect())
+        } else {
+            let mut it = text.trim().splitn(2, '\n');
+            let title = it.next().unwrap_or("").trim();
+            let title = if lines.len() == 1 { bullet(title).unwrap_or(title) } else { title };
+            Err((title.to_string(), it.next().unwrap_or("").trim().to_string()))
+        }
+    }
+
+    fn submit_new_issues(&mut self, text: &str) {
+        self.new_issue_split = None;
+        match self.new_issue_plan(text) {
+            Ok(titles) => {
+                for t in &titles {
+                    // each new issue gets focused, so the next one goes right below it
+                    self.create_issue(t, "");
+                }
+                self.info(format!("Creating {} issues…", titles.len()));
+            }
+            Err((title, body)) => self.create_issue(&title, &body),
+        }
+    }
+
+    /// Text pasted into the terminal (bracketed paste): goes into the open input.
+    pub fn on_paste(&mut self, text: &str) {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if let Some(ip) = self.input.as_mut() {
+            let multi = matches!(ip.kind, InputKind::Comment | InputKind::Body | InputKind::NewIssue);
+            let text = if multi { text } else { text.lines().map(str::trim).collect::<Vec<_>>().join(" ") };
+            for c in text.chars() {
+                ip.input.chars.insert(ip.input.cursor, c);
+                ip.input.cursor += 1;
+            }
+        } else if self.search_active {
+            self.search.push_str(text.lines().next().unwrap_or(""));
+        } else if let Some(pp) = self.popup.as_mut() {
+            pp.filter.push_str(text.lines().next().unwrap_or(""));
+            pp.cursor = 0;
+        }
+    }
+
+    /// Replace a placeholder id everywhere (items, separators, selection, undo).
+    fn rename_item(&mut self, from: &str, to: &str, content: Option<&str>) {
+        if let Some(it) = self.project.as_mut().and_then(|p| p.items.iter_mut().find(|i| i.id == from)) {
+            it.id = to.to_string();
+            if let Some(c) = content {
+                it.content_id = Some(c.to_string());
+            }
+        }
+        let mut seps_changed = false;
+        for s in self.seps.list.iter_mut() {
+            if s.before.as_deref() == Some(from) {
+                s.before = Some(to.to_string());
+                seps_changed = true;
+            }
+        }
+        if seps_changed {
+            self.save_seps();
+        }
+        if self.selected.remove(from) {
+            self.selected.insert(to.to_string());
+        }
+        let ren = |x: &mut String| {
+            if x == from {
+                *x = to.to_string();
+            }
+        };
+        for group in self.undo.iter_mut() {
+            for c in group.iter_mut() {
+                match c {
+                    Change::Status { item, .. }
+                    | Change::Size { item, .. }
+                    | Change::Milestone { item, .. }
+                    | Change::IssueType { item, .. }
+                    | Change::Labels { item, .. }
+                    | Change::Closed { item, .. }
+                    | Change::Text { item, .. } => ren(item),
+                    Change::Move { item, after } => {
+                        ren(item);
+                        if let Some(a) = after {
+                            ren(a);
+                        }
+                    }
+                    Change::MilestoneOpen { .. } => {}
+                }
+            }
+        }
     }
 
     /// Clear the search but keep the cursor on the issue it was on.
@@ -1108,6 +1371,7 @@ impl App {
             .filter_map(|c| match c {
                 Change::Status { item, .. }
                 | Change::Milestone { item, .. }
+                | Change::IssueType { item, .. }
                 | Change::Labels { item, .. }
                 | Change::Closed { item, .. } => Some(item.clone()),
                 _ => None,
@@ -1618,6 +1882,9 @@ impl App {
 
     /// J / K: swap the focused row (issue or separator) with its neighbour.
     fn move_focused(&mut self, down: bool) {
+        if !self.selected.is_empty() {
+            return self.move_selection(down);
+        }
         let rows = self.rows();
         let cur = self.list_cursor;
         if rows.is_empty() || (down && cur + 1 >= rows.len()) || (!down && cur == 0) {
@@ -1625,6 +1892,52 @@ impl App {
         }
         let to = if down { cur + 1 } else { cur - 1 };
         self.move_row(cur, to);
+    }
+
+    /// J/K with a selection: gather scattered selected issues into one block at the
+    /// cursor; once they form a block, move the block one row down / up.
+    fn move_selection(&mut self, down: bool) {
+        let rows = self.rows();
+        if rows.is_empty() {
+            return;
+        }
+        let is_sel = |r: &RowRef| matches!(r, RowRef::Item(i) if self.selected.contains(&self.item(*i).id));
+        let pos: Vec<usize> = (0..rows.len()).filter(|&k| is_sel(&rows[k])).collect();
+        let Some(&first) = pos.first() else {
+            return self.info("Selected issues are not in this list");
+        };
+        let last = *pos.last().unwrap();
+        let cur = self.list_cursor.min(rows.len() - 1);
+        let block: Vec<RowRef> = pos.iter().map(|&k| rows[k]).collect();
+        let mut rest: Vec<RowRef> = rows.iter().copied().filter(|r| !is_sel(r)).collect();
+        let contiguous = last - first + 1 == pos.len();
+        let at = if !contiguous {
+            // gather at the cursor: as many non-selected rows above it as now
+            (0..cur).filter(|&k| !is_sel(&rows[k])).count()
+        } else if down {
+            if last + 1 >= rows.len() {
+                return;
+            }
+            first + 1
+        } else {
+            if first == 0 {
+                return;
+            }
+            first - 1
+        };
+        for (k, r) in block.into_iter().enumerate() {
+            rest.insert(at + k, r);
+        }
+        let moved: HashSet<String> = pos.iter().filter_map(|&k| match rows[k] {
+            RowRef::Item(i) => Some(self.item(i).id.clone()),
+            RowRef::Sep(_) => None,
+        }).collect();
+        // keep the cursor on the same row (if it was on the block, it moves along)
+        let focus = Some(self.key(rows[cur]));
+        self.apply_sequence(rest, &moved, focus);
+        if !contiguous {
+            self.info(format!("Gathered {} issues", moved.len()));
+        }
     }
 
     // ───────────────────────── separators ─────────────────────────
@@ -1739,6 +2052,22 @@ impl App {
                     }
                 }
                 (if done { "Mark as done in milestone" } else { "Milestone" }, o, first.milestone.clone())
+            }
+            PopupKind::Type => {
+                if p.issue_types.is_empty() {
+                    self.error("This organization has no issue types");
+                    return;
+                }
+                let mut o = vec![none("(none)")];
+                for t in &p.issue_types {
+                    o.push(PopOpt {
+                        name: t.name.clone(),
+                        value: Some(t.name.clone()),
+                        color: theme::type_color(&t.color),
+                        checked: false,
+                    });
+                }
+                ("Type", o, first.issue_type.clone())
             }
             PopupKind::Labels => {
                 let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
@@ -1960,6 +2289,7 @@ impl App {
                 changes.push(match pp.kind {
                     PopupKind::Status => Change::Status { item, to },
                     PopupKind::Size => Change::Size { item, to },
+                    PopupKind::Type => Change::IssueType { item, to },
                     _ => Change::Milestone { item, to },
                 });
             }
@@ -1967,6 +2297,8 @@ impl App {
             toast = match (pp.kind, &value) {
                 (PopupKind::Milestone, Some(v)) => format!("Moved {subj} to {v}"),
                 (PopupKind::Milestone, None) => format!("Removed milestone from {subj}"),
+                (PopupKind::Type, Some(v)) => format!("{subj} is now a {v}"),
+                (PopupKind::Type, None) => format!("Cleared type of {subj}"),
                 (PopupKind::Status, Some(v)) => format!("Set {subj} to {v}"),
                 (PopupKind::Status, None) => format!("Cleared status of {subj}"),
                 (_, Some(v)) => format!("Sized {subj} as {v}"),
@@ -2075,6 +2407,9 @@ impl App {
             s += &format!("{u}\n");
         }
         let mut meta = vec![format!("State: {}", if it.closed { "closed" } else { "open" })];
+        if let Some(t) = &it.issue_type {
+            meta.push(format!("Type: {t}"));
+        }
         if let Some(m) = &it.milestone {
             meta.push(format!("Milestone: {m}"));
         }
@@ -2186,7 +2521,7 @@ impl App {
         let (title, text) = match kind {
             InputKind::Rename => (format!("Rename {num}"), it.title.clone()),
             InputKind::Comment => (format!("Comment on {num}"), String::new()),
-            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body => return,
+            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body | InputKind::NewIssue => return,
         };
         self.input = Some(InputPopup { kind, item_id: it.id.clone(), title, input: TextInput::new(&text) });
     }
@@ -2204,6 +2539,19 @@ impl App {
             KeyCode::Enter if ip.kind == InputKind::Comment && (ctrl || alt) => self.submit_input(),
             KeyCode::Char('s') if ctrl && ip.kind == InputKind::Comment => self.submit_input(),
             KeyCode::Enter if ip.kind == InputKind::Comment => ip.input.newline(),
+            // new issue: Alt/Shift+Enter = line break, Tab = one issue per line ↔ one with description
+            KeyCode::Enter
+                if ip.kind == InputKind::NewIssue && (alt || k.modifiers.contains(KeyModifiers::SHIFT)) =>
+            {
+                ip.input.newline()
+            }
+            KeyCode::Tab if ip.kind == InputKind::NewIssue => {
+                let text = ip.input.text();
+                let now_split = self.new_issue_plan(&text).is_ok();
+                self.new_issue_split = Some(!now_split);
+            }
+            KeyCode::Up if ip.kind == InputKind::NewIssue => ip.input.up_visual(self.input_wrap),
+            KeyCode::Down if ip.kind == InputKind::NewIssue => ip.input.down_visual(self.input_wrap),
             KeyCode::Up if ip.kind == InputKind::Comment => ip.input.up_visual(self.input_wrap),
             KeyCode::Down if ip.kind == InputKind::Comment => ip.input.down_visual(self.input_wrap),
             KeyCode::Enter => self.submit_input(),
@@ -2388,6 +2736,9 @@ impl App {
         if ip.kind == InputKind::Separator {
             return self.submit_separator(ip);
         }
+        if ip.kind == InputKind::NewIssue {
+            return self.submit_new_issues(&ip.input.text());
+        }
         let text = ip.input.text().trim().to_string();
         let Some(p) = self.project.as_mut() else { return };
         let Some(it) = p.items.iter_mut().find(|i| i.id == ip.item_id) else { return };
@@ -2401,7 +2752,7 @@ impl App {
                 self.apply_group(vec![Change::Text { item: ip.item_id, title: text, body }], true);
                 self.info(format!("Renamed {num}"));
             }
-            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body => {}
+            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body | InputKind::NewIssue => {}
             InputKind::Comment => {
                 if text.is_empty() {
                     return;
@@ -2516,7 +2867,7 @@ impl App {
                 return;
             }
             // Pressing a panel's number again jumps back to the issue list.
-            KeyCode::Char(c @ '1'..='4') => {
+            KeyCode::Char(c @ '1'..='5') => {
                 let panel = SIDEBAR[c as usize - '1' as usize];
                 if self.focus == panel {
                     self.focus = Focus::List;
@@ -2530,7 +2881,7 @@ impl App {
                 self.focus = Focus::List;
                 return;
             }
-            KeyCode::Char('5') => {
+            KeyCode::Char('6') => {
                 self.focus = if self.focus == Focus::Detail { Focus::List } else { Focus::Detail };
                 return;
             }
@@ -2665,6 +3016,8 @@ impl App {
             KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(false),
             KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(true),
             KeyCode::Char('-') => self.separator_key(),
+            KeyCode::Char('n') | KeyCode::Char('a') => self.open_new_issue(),
+            KeyCode::Char('T') => self.open_popup(PopupKind::Type),
             KeyCode::Char(',') => {
                 if self.focused_id().is_some() || !self.selected.is_empty() {
                     self.group_prefix = true;
@@ -2794,6 +3147,29 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
                 Change::Milestone { item, to: old },
                 vec![RemoteOp::SetMilestone { content_id: cid, is_pr, milestone_id }],
             )))
+        }
+        Change::IssueType { item, to } => {
+            let i = idx_of(p, &item)?;
+            let it = &p.items[i];
+            if it.issue_type == to {
+                return Ok(None);
+            }
+            if it.kind != Kind::Issue {
+                return Err("only issues have a type".into());
+            }
+            let cid = it.content_id.clone().ok_or("issue has no id")?;
+            let type_id = match &to {
+                None => None,
+                Some(t) => Some(
+                    p.issue_types
+                        .iter()
+                        .find(|x| &x.name == t)
+                        .map(|x| x.id.clone())
+                        .ok_or_else(|| format!("unknown issue type '{t}'"))?,
+                ),
+            };
+            let old = std::mem::replace(&mut p.items[i].issue_type, to);
+            Ok(Some((Change::IssueType { item, to: old }, vec![RemoteOp::SetIssueType { content_id: cid, type_id }])))
         }
         Change::Labels { item, to } => {
             let i = idx_of(p, &item)?;
@@ -2956,6 +3332,7 @@ mod tests {
             closed: false,
             state_reason: None,
             milestone: Some("v1".into()),
+            issue_type: None,
             labels: vec![],
             assignees: vec![],
             author: None,
@@ -2999,6 +3376,7 @@ mod tests {
             }],
             items: ids.iter().map(|i| item(i)).collect(),
             viewer: String::new(),
+            issue_types: vec![],
         });
         a.seps = SeparatorFile::default();
         a.cursors.clear();
@@ -3303,6 +3681,248 @@ mod tests {
         for full in ["on a separator: its group", "then mark as done", "ctrl-e $EDITOR)"] {
             assert!(text.contains(full), "cut off: {full}");
         }
+    }
+
+    #[test]
+    fn new_issue_is_inserted_below_cursor_with_filter_fields() {
+        let (mut a, _rt) = ms_app();
+        a.project.as_mut().unwrap().repos[0].labels =
+            vec![crate::model::LabelDef { id: "L_ui".into(), name: "UI".into(), color: "ff0000".into() }];
+        let ms = a.entries(Focus::Milestones).iter().position(|e| e.label == "v2").unwrap();
+        a.cursors.insert(Focus::Milestones, ms);
+        let lab = a.entries(Focus::Labels).iter().position(|e| e.label == "UI").unwrap();
+        a.cursors.insert(Focus::Labels, lab);
+        // the label filter hides D E F (no labels) → give E the label so the list isn't empty
+        a.project.as_mut().unwrap().items[4].labels = vec![Label { name: "UI".into(), color: "ff0000".into() }];
+        assert_eq!(layout(&a), "E");
+        sent_ops();
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        for c in "Fix it".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(layout(&a), "E tmp:item:1");
+        assert_eq!(a.focused().unwrap().title, "Fix it");
+        let it = a.focused().unwrap();
+        assert_eq!((it.milestone.as_deref(), it.labels.len()), (Some("v2"), 1));
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].contains("CreateIssue") && ops[0].contains("after_id: Some(\"E\")") && ops[0].contains("L_ui") && ops[0].contains("\"M1\""), "{}", ops[0]);
+        // edits before GitHub answered use placeholder ids…
+        a.on_key(KeyEvent::from(KeyCode::Char('d')));
+        let ops = sent_ops();
+        assert!(ops.iter().any(|o| o.contains("tmp:content:1")), "{ops:?}");
+        // …which the worker translates, and the app renames when created
+        let ids = std::collections::HashMap::from([("tmp:content:1".to_string(), "I_real".to_string())]);
+        let op = RemoteOp::SetClosed { content_id: "tmp:content:1".into(), is_pr: false, closed: true, not_planned: false };
+        assert!(format!("{:?}", op.translate(&ids)).contains("I_real"));
+        a.on_msg(Msg::Created(
+            "tmp:item:1".into(),
+            Ok(crate::github::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into() }),
+        ));
+        let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "PVTI_new").expect("renamed");
+        assert_eq!((it.number, it.content_id.as_deref(), it.closed), (Some(1200), Some("I_real"), true));
+        assert!(a.project.as_ref().unwrap().items.iter().all(|i| !i.id.starts_with("tmp:")));
+        assert!(a.undo.iter().flatten().all(|c| !format!("{c:?}").contains("tmp:")));
+    }
+
+    #[test]
+    fn new_issue_on_separator_goes_to_top_of_group() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        sep(&mut a, 1, Some("B"), "g");
+        a.list_cursor = a.rows().iter().position(|r| matches!(r, RowRef::Sep(_))).unwrap();
+        a.create_issue("New", "");
+        assert_eq!(layout(&a), "A [g] tmp:item:1 B C");
+    }
+
+    fn typed_app() -> (App, tokio::runtime::Runtime) {
+        let (mut a, rt) = app(&["A", "B", "C"]);
+        a.project.as_mut().unwrap().issue_types = vec![
+            crate::model::IssueTypeDef { id: "IT_bug".into(), name: "Bug".into(), color: "RED".into() },
+            crate::model::IssueTypeDef { id: "IT_feat".into(), name: "Feature".into(), color: "BLUE".into() },
+        ];
+        (a, rt)
+    }
+
+    #[test]
+    fn set_type_filter_and_undo() {
+        let (mut a, _rt) = typed_app();
+        a.focus = Focus::List;
+        focus(&mut a, "B");
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('T')));
+        for c in "bug".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        let b = |a: &App| a.project.as_ref().unwrap().items[1].issue_type.clone();
+        assert_eq!(b(&a).as_deref(), Some("Bug"));
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains("SetIssueType") && ops[0].contains("IT_bug"), "{ops:?}");
+        assert!(a.flash.contains(&(Focus::Type, "Bug".to_string())), "{:?}", a.flash);
+        // filters
+        let bug = a.entries(Focus::Type).iter().position(|e| e.label == "Bug").unwrap();
+        a.cursors.insert(Focus::Type, bug);
+        assert_eq!(layout(&a), "B");
+        let none = a.entries(Focus::Type).iter().position(|e| e.label == "No type").unwrap();
+        a.cursors.insert(Focus::Type, none);
+        assert_eq!(layout(&a), "A C");
+        // undo clears it again
+        a.cursors.insert(Focus::Type, 0);
+        a.on_key(KeyEvent::from(KeyCode::Char('u')));
+        assert_eq!(b(&a), None);
+        assert!(sent_ops()[0].contains("type_id: None"));
+    }
+
+    #[test]
+    fn new_issue_takes_type_from_filter() {
+        let (mut a, _rt) = typed_app();
+        a.project.as_mut().unwrap().items[0].issue_type = Some("Feature".into());
+        let feat = a.entries(Focus::Type).iter().position(|e| e.label == "Feature").unwrap();
+        a.cursors.insert(Focus::Type, feat);
+        focus(&mut a, "A");
+        sent_ops();
+        a.create_issue("Idea", "");
+        assert_eq!(a.focused().unwrap().issue_type.as_deref(), Some("Feature"));
+        assert!(sent_ops()[0].contains("issue_type_id: Some(\"IT_feat\")"));
+    }
+
+    /// Loads the real project from GitHub (read-only) and renders it. GP_LIVE=1.
+    #[test]
+    fn live_load_and_render_types() {
+        if std::env::var("GP_LIVE").is_err() {
+            return;
+        }
+        let (mut a, rt) = app(&["A"]);
+        let client = Client::new(crate::github::get_token().unwrap());
+        let p = rt.block_on(client.load_project("tixl3d", 3)).unwrap();
+        println!("types: {:?}", p.issue_types.iter().map(|t| (&t.name, &t.color)).collect::<Vec<_>>());
+        println!("typed items: {}", p.items.iter().filter(|i| i.issue_type.is_some()).count());
+        a.project = Some(p);
+        a.cursors.clear();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(150, 60)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..60u16 {
+            let l: String = (0..150u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            println!("{}", l.trim_end());
+        }
+    }
+
+    #[test]
+    fn pasted_bullets_create_one_issue_per_line_in_order() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- First\r\n- Second\n\n* Third\n");
+        assert_eq!(a.new_issue_plan(&a.input_text().unwrap()), Ok(vec!["First".into(), "Second".into(), "Third".into()]));
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        let titles: Vec<String> = a.rows().iter().map(|&r| match r {
+            RowRef::Item(i) => a.item(i).title.clone(),
+            RowRef::Sep(_) => "|".into(),
+        }).collect();
+        assert_eq!(titles, vec!["A", "First", "Second", "Third", "B"]);
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 3);
+        // the 2nd is placed after the 1st placeholder (translated by the worker later)
+        assert!(ops[1].contains("after_id: Some(\"tmp:item:1\")"), "{}", ops[1]);
+    }
+
+    #[test]
+    fn tab_switches_to_one_issue_with_description() {
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- one\n- two");
+        a.on_key(KeyEvent::from(KeyCode::Tab));
+        assert_eq!(a.new_issue_plan(&a.input_text().unwrap()), Err(("- one".into(), "- two".into())));
+        a.on_key(KeyEvent::from(KeyCode::Tab));
+        assert!(a.new_issue_plan(&a.input_text().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn plain_multiline_is_title_plus_description() {
+        let (a, _rt) = app(&["A"]);
+        assert_eq!(a.new_issue_plan("Crash on load\nSteps:\n1. open"), Err(("Crash on load".into(), "Steps:\n1. open".into())));
+        assert_eq!(a.new_issue_plan("- just one"), Err(("just one".into(), String::new())));
+    }
+
+    #[test]
+    fn paste_into_single_line_input_is_flattened() {
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('r')));
+        a.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        a.on_paste("New\ntitle");
+        assert!(a.input_text().unwrap().ends_with("New title"), "{:?}", a.input_text());
+    }
+
+    #[test]
+    fn jk_with_selection_gathers_then_moves_block() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F"]);
+        sep(&mut a, 1, Some("E"), "g");
+        a.focus = Focus::List;
+        a.selected.extend(["B".to_string(), "D".to_string(), "F".to_string()]);
+        focus(&mut a, "D");
+        a.on_key(KeyEvent::from(KeyCode::Char('J'))); // gather around D
+        assert_eq!(layout(&a), "A C B D F [g] E");
+        assert_eq!(a.focused().unwrap().id, "D");
+        a.on_key(KeyEvent::from(KeyCode::Char('K'))); // block up one
+        assert_eq!(layout(&a), "A B D F C [g] E");
+        a.on_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(layout(&a), "B D F A C [g] E");
+        a.on_key(KeyEvent::from(KeyCode::Char('K'))); // at the top: nothing
+        assert_eq!(layout(&a), "B D F A C [g] E");
+        assert_eq!(a.focused().unwrap().id, "D");
+        for _ in 0..3 {
+            a.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        }
+        assert_eq!(layout(&a), "A C [g] B D F E", "block crosses the separator into the group");
+    }
+
+    #[test]
+    fn jk_gathers_at_cursor_when_cursor_not_on_selection() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E"]);
+        a.focus = Focus::List;
+        a.selected.extend(["A".to_string(), "E".to_string()]);
+        focus(&mut a, "C");
+        a.on_key(KeyEvent::from(KeyCode::Char('K')));
+        assert_eq!(layout(&a), "B A E C D");
+        assert_eq!(a.focused().unwrap().id, "C");
+    }
+
+    #[test]
+    fn new_issue_box_shades_description() {
+        use crate::theme::{SUBTEXT, TEXT};
+        let style_of = |a: &mut App, needle: &str| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            for y in 0..30u16 {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                if let Some(bx) = line.find(needle) {
+                    let x = line[..bx].chars().count() as u16;
+                    let c = &buf[(x, y)];
+                    return (c.fg, c.modifier.contains(ratatui::style::Modifier::BOLD));
+                }
+            }
+            panic!("{needle} not on screen");
+        };
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("Crash on load\nSteps to reproduce");
+        a.on_key(KeyEvent::from(KeyCode::Home)); // keep the cursor off the checked text
+        assert_eq!(style_of(&mut a, "rash on load"), (TEXT, true), "title bold");
+        assert_eq!(style_of(&mut a, "teps to"), (SUBTEXT, false), "description shaded");
+        // bullet list: every line is a title
+        a.input = None;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- one\n- two");
+        assert_eq!(style_of(&mut a, "- two"), (TEXT, false));
     }
 
     fn ms_app() -> (App, tokio::runtime::Runtime) {

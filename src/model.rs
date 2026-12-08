@@ -31,6 +31,9 @@ pub struct Item {
     /// COMPLETED, NOT_PLANNED, MERGED …
     pub state_reason: Option<String>,
     pub milestone: Option<String>,
+    /// Organization issue type (Bug, Feature, …); issues only
+    #[serde(default)]
+    pub issue_type: Option<String>,
     pub labels: Vec<Label>,
     pub assignees: Vec<String>,
     pub author: Option<String>,
@@ -72,6 +75,15 @@ pub struct Milestone {
     pub number: u64,
 }
 
+/// An organization-level issue type (Bug, Feature, …).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IssueTypeDef {
+    pub id: String,
+    pub name: String,
+    /// GitHub color name: RED, BLUE, GREEN, GRAY, …
+    pub color: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LabelDef {
     pub id: String,
@@ -98,6 +110,8 @@ pub struct Project {
     /// Login of the authenticated user.
     #[serde(default)]
     pub viewer: String,
+    #[serde(default)]
+    pub issue_types: Vec<IssueTypeDef>,
 }
 
 #[derive(Clone, Debug)]

@@ -176,6 +176,7 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
             Focus::Milestones => ("Milestones", ic.milestone),
             Focus::Status => ("Status", ic.status),
             Focus::State => ("State", ic.state),
+            Focus::Type => ("Type", ic.tag),
             _ => ("Labels", ic.tag),
         };
         let hit = draw_section(f, parts[i + 1], app, *panel, i + 1, name, icon, e);
@@ -254,7 +255,7 @@ fn draw_section(
             // Status / label entries keep their color; milestones are plain text.
             let base = if e.dim {
                 OVERLAY0
-            } else if panel == Focus::Status || panel == Focus::Labels {
+            } else if matches!(panel, Focus::Status | Focus::Labels | Focus::Type) {
                 e.color
             } else {
                 TEXT
@@ -329,17 +330,29 @@ fn item_row(app: &App, it: &Item, show_ms: bool) -> Row<'static> {
     let is_sel = app.selected.contains(&it.id);
     let (icon, icol) = item_icon(it);
     let tcol = if is_sel {
-        MAUVE
+        YELLOW
     } else if it.closed {
         OVERLAY0
     } else {
         TEXT
     };
     let mut cells = vec![
-        Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(MAUVE))),
+        Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(YELLOW).bold())),
         Cell::from(Span::styled(icon, fg(icol))),
-        Cell::from(Span::styled(it.number.map(|n| format!("#{n}")).unwrap_or_default(), fg(OVERLAY0))),
-        Cell::from(Span::styled(clean(&it.title), fg(tcol))),
+        Cell::from(Span::styled(
+            match it.number {
+                Some(n) => format!("#{n}"),
+                None if it.id.starts_with("tmp:") => "#…".into(),
+                None => String::new(),
+            },
+            fg(OVERLAY0),
+        )),
+        // issue type as a colored dot (legend: Type panel)
+        Cell::from(match &it.issue_type {
+            Some(t) => Span::styled("●", fg(type_col(app, t))),
+            None => Span::raw(" "),
+        }),
+        Cell::from(Span::styled(clean(&it.title), if is_sel { fg(tcol).bold() } else { fg(tcol) })),
         Cell::from(Line::from(label_spans(&it.labels))),
         Cell::from(Span::styled(it.status.clone().unwrap_or_default(), fg(status_color(it.status.as_deref())))),
         Cell::from(Span::styled(
@@ -350,8 +363,16 @@ fn item_row(app: &App, it: &Item, show_ms: bool) -> Row<'static> {
     if show_ms {
         cells.push(Cell::from(Span::styled(clean(&it.milestone.clone().unwrap_or_default()), fg(BLUE))));
     }
-    Row::new(cells)
+    if is_sel {
+        // faint yellow tint across the whole row
+        Row::new(cells).style(Style::default().bg(blend(YELLOW, BASE, SELECT_TINT)))
+    } else {
+        Row::new(cells)
+    }
 }
+
+/// Background tint of selected rows (share of YELLOW over BASE).
+const SELECT_TINT: f32 = 0.13;
 
 fn label_spans(labels: &[Label]) -> Vec<Span<'static>> {
     let mut v = Vec::new();
@@ -387,7 +408,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let sel = app.selected.len();
     let mut bottom = vec![("manual order".to_string(), SUBTEXT)];
     if sel > 0 {
-        bottom.push((format!("{} {sel} selected", ic.selected), MAUVE));
+        bottom.push((format!("{} {sel} selected", ic.selected), YELLOW));
     }
     let pos = if vis.is_empty() { 0 } else { app.list_cursor + 1 };
     bottom.push((format!("{pos}/{}", vis.len()), SUBTEXT));
@@ -479,13 +500,14 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     // Title gets the space; labels only show while the title keeps >= 40 columns.
-    let fixed = 1 + 1 + 5 + 11 + 3 + if show_ms { 8 } else { 0 } + 8;
+    let fixed = 1 + 1 + 5 + 1 + 11 + 3 + if show_ms { 8 } else { 0 } + 9;
     let labels_w = (table_area.width as i32 - fixed - 40).clamp(0, 18) as u16;
     let labels_w = if labels_w < 8 { 0 } else { labels_w };
     let mut widths = vec![
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(5),
+        Constraint::Length(1),
         Constraint::Fill(1),
         Constraint::Length(labels_w),
         Constraint::Length(11),
@@ -735,7 +757,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         .map(|it| it.number.map(|n| format!("#{n}")).unwrap_or_else(|| "draft".into()))
         .unwrap_or_default();
     let head = format!("{num} ");
-    let tail = " 5";
+    let tail = " 6";
     let fill = (area.width as usize).saturating_sub(head.width() + tail.width());
     f.render_widget(
         Paragraph::new(Line::from(vec![
@@ -778,6 +800,12 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
             fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
         ),
     ]));
+    if it.kind == Kind::Issue {
+        lines.push(Line::from(match &it.issue_type {
+            Some(t) => vec![key("Type"), Span::styled(clean(t), fg(type_col(app, t)))],
+            None => vec![key("Type"), Span::styled("—", fg(OVERLAY0))],
+        }));
+    }
     lines.push(Line::from(vec![
         key("Milestone"),
         Span::styled(clean(&it.milestone.clone().unwrap_or("—".into())), fg(BLUE)),
@@ -1055,8 +1083,8 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
 fn draw_help(f: &mut Frame, area: Rect) {
     let keys: &[(&str, &str)] = &[
         ("", "Navigation"),
-        ("1 2 3 4", "Milestones / Status / State / Labels (again: list)"),
-        ("0  5", "Issue list / detail panel"),
+        ("1 2 3 4 5", "Milestones / Status / State / Labels / Type (again: list)"),
+        ("0  6", "Issue list / detail panel"),
         ("tab  h l", "Cycle / move between panels"),
         ("j k  g G", "Move, top, bottom"),
         ("ctrl-d/u", "Half page down / up"),
@@ -1066,7 +1094,7 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("V", "Select / unselect all visible"),
         ("esc", "Clear selection, then search"),
         ("", "Actions (apply to selection or focused)"),
-        ("J K  shift-↓↑", "Move issue / separator down / up"),
+        ("J K  shift-↓↑", "Move down / up (selection: gather, then move as block)"),
         ("ctrl-kj ctrl-↑↓", "Move to top / bottom of its group"),
         ("ctrl-k/j (sep)", "On a separator: move the whole group up / down"),
         ("-", "Insert separator above (on a separator: remove it)"),
@@ -1079,7 +1107,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("m", "Set milestone (→ pick a group in it)"),
         ("M  >  <", "Next / next / previous open milestone"),
         ("t", "Labels"),
+        ("T", "Type (Bug, Feature, …)"),
         ("s  z", "Status / Size"),
+        ("n  a", "New issue below (on a separator: top of group)"),
         ("r", "Rename (edit title inline)"),
         ("c", "Comment (ctrl/alt-enter or ctrl-s sends)"),
         ("e", "Edit description inline (ctrl-s save, ctrl-e $EDITOR)"),
@@ -1159,7 +1189,13 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
     let comment = ip.kind == InputKind::Comment;
     let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
     let w = area.width.saturating_sub(4).min(76);
-    let h = if comment { 12 } else { 4 };
+    let h = if comment {
+        12
+    } else if ip.kind == InputKind::NewIssue {
+        (ip.input.text().lines().count().max(1) as u16 + 2).clamp(4, 16)
+    } else {
+        4
+    };
     let r = centered(area, w, h);
     // inner text width: borders (2) + left pad (1) + room for the end-of-line cursor (1)
     let width = (w as usize).saturating_sub(4).max(1);
@@ -1184,25 +1220,47 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
         } else if cur_row >= app.editor_scroll + view {
             app.editor_scroll = cur_row + 1 - view;
         }
+        // New issue as "one issue": 1st line = title (bold), the rest = description (shaded)
+        let title_and_body =
+            ip.kind == InputKind::NewIssue && app.new_issue_plan(&ip.input.text()).is_err() && chars.contains(&'\n');
+        let first_nl = chars.iter().position(|&c| c == '\n').unwrap_or(chars.len());
         for (row, &(s, e, _)) in rows.iter().enumerate().skip(app.editor_scroll).take(view) {
+            let style = if !title_and_body {
+                fg(TEXT)
+            } else if s <= first_nl && first_nl > 0 && chars[..s].iter().all(|&c| c != '\n') {
+                fg(TEXT).bold()
+            } else {
+                fg(SUBTEXT)
+            };
             let mut spans = vec![Span::raw(" ")];
             if row == cur_row {
-                spans.push(Span::styled(chars[s..cursor].iter().collect::<String>(), fg(TEXT)));
+                spans.push(Span::styled(chars[s..cursor].iter().collect::<String>(), style));
                 if cursor < e {
                     spans.push(Span::styled(chars[cursor].to_string(), cursor_style));
-                    spans.push(Span::styled(chars[cursor + 1..e].iter().collect::<String>(), fg(TEXT)));
+                    spans.push(Span::styled(chars[cursor + 1..e].iter().collect::<String>(), style));
                 } else {
                     spans.push(Span::styled(" ", cursor_style));
                 }
             } else {
-                spans.push(Span::styled(chars[s..e].iter().collect::<String>(), fg(TEXT)));
+                spans.push(Span::styled(chars[s..e].iter().collect::<String>(), style));
             }
             lines.push(Line::from(spans));
         }
     }
     app.input_wrap = width;
     let ip = app.input.as_ref().unwrap();
-    let hint = match ip.kind {
+    let new_issue_hint = if ip.kind == InputKind::NewIssue {
+        let text = ip.input.text();
+        let multi = text.trim().lines().filter(|l| !l.trim().is_empty()).count() >= 2;
+        match app.new_issue_plan(&text) {
+            Ok(t) => format!("enter: create {} issues · tab: one issue with description · esc", t.len()),
+            Err((_, b)) if multi && !b.is_empty() => "enter: create 1 issue (1st line = title) · tab: one per line · esc".into(),
+            Err(_) => "enter create · alt-enter new line · esc cancel".into(),
+        }
+    } else {
+        String::new()
+    };
+    let hint: &str = match ip.kind {
         InputKind::Comment if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) => {
             "ctrl-enter send · enter newline · ctrl-e editor"
         }
@@ -1211,6 +1269,7 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
         InputKind::MilestoneDue => "YYYY-MM-DD or empty · enter create",
         InputKind::Rename => "enter save · esc cancel",
         InputKind::Separator => "enter save (empty = plain line) · esc cancel",
+        InputKind::NewIssue => &new_issue_hint,
         InputKind::Body => "",
     };
     f.render_widget(Clear, r);
@@ -1443,4 +1502,12 @@ fn blend(a: Color, b: Color, k: f32) -> Color {
         }
         _ => if k > 0.5 { a } else { b },
     }
+}
+
+/// Color of an issue type by name (from the organization's type definitions).
+fn type_col(app: &App, name: &str) -> Color {
+    app.project
+        .as_ref()
+        .and_then(|p| p.issue_types.iter().find(|t| t.name == name))
+        .map_or(SUBTEXT, |t| type_color(&t.color))
 }

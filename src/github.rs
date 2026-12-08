@@ -8,8 +8,25 @@ pub struct Client {
 }
 
 /// Remote mutations. Executed sequentially by the sync worker.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RemoteOp {
+    /// Create an issue, add it to the project, set its status and position.
+    /// `temp_item` / `temp_content` are local placeholder ids; later ops may use
+    /// them and are translated by the worker once the issue exists.
+    CreateIssue {
+        temp_item: String,
+        temp_content: String,
+        repo_id: String,
+        title: String,
+        body: String,
+        milestone_id: Option<String>,
+        issue_type_id: Option<String>,
+        label_ids: Vec<String>,
+        project_id: String,
+        /// (field id, option id)
+        status: Option<(String, String)>,
+        after_id: Option<String>,
+    },
     SetSelect {
         project_id: String,
         item_id: String,
@@ -20,6 +37,11 @@ pub enum RemoteOp {
         content_id: String,
         is_pr: bool,
         milestone_id: Option<String>,
+    },
+    /// Organization issue type (None clears it). Issues only.
+    SetIssueType {
+        content_id: String,
+        type_id: Option<String>,
     },
     AddLabels {
         content_id: String,
@@ -108,7 +130,7 @@ query($org:String!,$num:Int!,$after:String){
         fieldValues(first:30){ nodes{ ... on ProjectV2ItemFieldSingleSelectValue{
           name field{ ... on ProjectV2FieldCommon{ name } } } } }
         content{
-          ... on Issue{ id number title body url state stateReason updatedAt createdAt
+          ... on Issue{ id number title body url state stateReason updatedAt createdAt issueType{name}
             author{login} repository{nameWithOwner} milestone{title}
             labels(first:30){nodes{name color}} assignees(first:10){nodes{login}}
             parent{number title} subIssuesSummary{total completed} comments{totalCount} }
@@ -300,6 +322,24 @@ impl Client {
             });
         }
 
+        // Organization issue types (not available for user-owned projects → none).
+        let issue_types = self
+            .graphql(
+                "query($org:String!){organization(login:$org){issueTypes(first:50){nodes{id name color isEnabled}}}}",
+                json!({"org": org}),
+            )
+            .await
+            .map(|d| {
+                nodes(&d["organization"], "issueTypes")
+                    .filter(|t| t["isEnabled"].as_bool() != Some(false))
+                    .map(|t| IssueTypeDef {
+                        id: s(t, "id").unwrap_or_default(),
+                        name: s(t, "name").unwrap_or_default(),
+                        color: s(t, "color").unwrap_or_default(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         Ok(Project {
             id: s(p, "id").unwrap_or_default(),
             title: s(p, "title").unwrap_or_default(),
@@ -308,6 +348,7 @@ impl Client {
             repos,
             items,
             viewer: meta["viewer"]["login"].as_str().unwrap_or("me").to_string(),
+            issue_types,
         })
     }
 
@@ -320,6 +361,43 @@ impl Client {
                 created_at: s(c, "createdAt").unwrap_or_default(),
             })
             .collect())
+    }
+
+    /// Runs a CreateIssue op. Returns the real ids and number.
+    pub async fn create_issue(&self, op: &RemoteOp) -> Result<Created> {
+        let RemoteOp::CreateIssue { repo_id, title, body, milestone_id, issue_type_id, label_ids, project_id, status, after_id, .. } = op else {
+            anyhow::bail!("not a CreateIssue op");
+        };
+        let d = self
+            .graphql(
+                "mutation($r:ID!,$t:String!,$b:String,$m:ID,$y:ID,$l:[ID!]){createIssue(input:{repositoryId:$r,title:$t,body:$b,milestoneId:$m,issueTypeId:$y,labelIds:$l}){issue{id number url}}}",
+                json!({"r": repo_id, "t": title, "b": body, "m": milestone_id, "y": issue_type_id, "l": label_ids}),
+            )
+            .await?;
+        let issue = &d["createIssue"]["issue"];
+        let content_id = s(issue, "id").ok_or_else(|| anyhow::anyhow!("createIssue returned no id"))?;
+        let number = issue["number"].as_u64().unwrap_or(0);
+        let url = s(issue, "url").unwrap_or_default();
+        let d = self
+            .graphql(
+                "mutation($p:ID!,$c:ID!){addProjectV2ItemById(input:{projectId:$p,contentId:$c}){item{id}}}",
+                json!({"p": project_id, "c": content_id}),
+            )
+            .await?;
+        let item_id = s(&d["addProjectV2ItemById"]["item"], "id")
+            .ok_or_else(|| anyhow::anyhow!("issue #{number} created, but adding it to the project failed"))?;
+        if let Some((field, option)) = status {
+            self.execute(&RemoteOp::SetSelect {
+                project_id: project_id.clone(),
+                item_id: item_id.clone(),
+                field_id: field.clone(),
+                option_id: Some(option.clone()),
+            })
+            .await?;
+        }
+        self.execute(&RemoteOp::Move { project_id: project_id.clone(), item_id: item_id.clone(), after_id: after_id.clone() })
+            .await?;
+        Ok(Created { item_id, content_id, number, url })
     }
 
     pub async fn execute(&self, op: &RemoteOp) -> Result<()> {
@@ -345,6 +423,10 @@ impl Client {
             RemoteOp::SetMilestone { content_id, is_pr: true, milestone_id } => (
                 "mutation($id:ID!,$m:ID){updatePullRequest(input:{pullRequestId:$id,milestoneId:$m}){clientMutationId}}",
                 json!({"id": content_id, "m": milestone_id}),
+            ),
+            RemoteOp::SetIssueType { content_id, type_id } => (
+                "mutation($id:ID!,$t:ID){updateIssueIssueType(input:{issueId:$id,issueTypeId:$t}){clientMutationId}}",
+                json!({"id": content_id, "t": type_id}),
             ),
             RemoteOp::AddLabels { content_id, label_ids } => (
                 "mutation($id:ID!,$l:[ID!]!){addLabelsToLabelable(input:{labelableId:$id,labelIds:$l}){clientMutationId}}",
@@ -383,6 +465,7 @@ impl Client {
                 json!({"id": content_id, "t": title, "b": body}),
             ),
             RemoteOp::SetMilestoneOpen { .. } => unreachable!(),
+            RemoteOp::CreateIssue { .. } => anyhow::bail!("CreateIssue must go through create_issue"),
             RemoteOp::AddComment { content_id, body } => (
                 "mutation($id:ID!,$b:String!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}",
                 json!({"id": content_id, "b": body}),
@@ -429,6 +512,7 @@ fn parse_item(n: &Value) -> Item {
         closed,
         state_reason,
         milestone: c["milestone"]["title"].as_str().map(String::from),
+        issue_type: s(&c["issueType"], "name"),
         labels: nodes(c, "labels")
             .map(|l| Label {
                 name: s(l, "name").unwrap_or_default(),
@@ -449,5 +533,38 @@ fn parse_item(n: &Value) -> Item {
         comment_count: c["comments"]["totalCount"].as_u64().unwrap_or(0) as u32,
         updated_at: s(c, "updatedAt").unwrap_or_default(),
         created_at: s(c, "createdAt").unwrap_or_default(),
+    }
+}
+
+/// Result of creating an issue.
+#[derive(Clone, Debug)]
+pub struct Created {
+    pub item_id: String,
+    pub content_id: String,
+    pub number: u64,
+    pub url: String,
+}
+
+impl RemoteOp {
+    /// Replace placeholder ids (from issues created earlier in this session) by real ones.
+    pub fn translate(self, ids: &std::collections::HashMap<String, String>) -> RemoteOp {
+        if ids.is_empty() {
+            return self;
+        }
+        fn walk(v: &mut Value, ids: &std::collections::HashMap<String, String>) {
+            match v {
+                Value::String(s) => {
+                    if let Some(real) = ids.get(s.as_str()) {
+                        *s = real.clone();
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, ids)),
+                Value::Object(o) => o.values_mut().for_each(|x| walk(x, ids)),
+                _ => {}
+            }
+        }
+        let Ok(mut v) = serde_json::to_value(&self) else { return self };
+        walk(&mut v, ids);
+        serde_json::from_value(v).unwrap_or(self)
     }
 }

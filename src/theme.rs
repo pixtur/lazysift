@@ -41,6 +41,19 @@ pub fn size_color(s: &str) -> Color {
 }
 
 /// GitHub label hex color, lifted a bit so dark labels stay readable on the dark background.
+/// Color of a GitHub issue type (named colors).
+pub fn type_color(name: &str) -> Color {
+    match name {
+        "RED" => RED,
+        "BLUE" => BLUE,
+        "GREEN" => GREEN,
+        "YELLOW" => YELLOW,
+        "ORANGE" => PEACH,
+        "PINK" | "PURPLE" => MAUVE,
+        _ => SUBTEXT,
+    }
+}
+
 pub fn label_color(hex: &str) -> Color {
     let p = |i: usize| u8::from_str_radix(hex.get(i..i + 2).unwrap_or("aa"), 16).unwrap_or(0xaa);
     let (r, g, b) = (p(0), p(2), p(4));
