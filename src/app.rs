@@ -1,0 +1,3373 @@
+use crate::github::{Client, RemoteOp};
+use crate::model::*;
+use crate::theme;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::{Position, Rect};
+use ratatui::style::Color;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+
+pub enum Msg {
+    Loaded(Result<Project, String>),
+    Comments(String, Result<Vec<Comment>, String>),
+    OpDone(Result<(), String>),
+    MilestoneCreated(String, Result<Milestone, String>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Focus {
+    Milestones,
+    Status,
+    State,
+    Labels,
+    List,
+    Detail,
+}
+
+pub const SIDEBAR: [Focus; 4] = [Focus::Milestones, Focus::Status, Focus::State, Focus::Labels];
+const CYCLE: [Focus; 6] = [
+    Focus::Milestones,
+    Focus::Status,
+    Focus::State,
+    Focus::Labels,
+    Focus::List,
+    Focus::Detail,
+];
+
+#[derive(Clone, PartialEq, Debug)]
+pub enum Filt {
+    Any,
+    Missing,
+    Is(String),
+}
+
+#[derive(Clone)]
+pub struct Entry {
+    pub label: String,
+    pub filter: Filt,
+    pub color: Color,
+    #[allow(dead_code)] // sidebar is icon-free now; kept for a possible compact mode
+    pub icon: &'static str,
+    pub dim: bool,
+}
+
+#[derive(Clone, Debug)]
+pub enum Change {
+    Status { item: String, to: Option<String> },
+    Size { item: String, to: Option<String> },
+    Milestone { item: String, to: Option<String> },
+    Labels { item: String, to: Vec<String> },
+    /// Close (with reason) or reopen an issue / PR.
+    Closed { item: String, closed: bool, not_planned: bool },
+    Move { item: String, after: Option<String> },
+    Text { item: String, title: String, body: String },
+    MilestoneOpen { title: String, open: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PopupKind {
+    /// Pick a milestone, then mark as done (D)
+    MilestoneDone,
+    Status,
+    Size,
+    Milestone,
+    Labels,
+    CloseMilestone,
+}
+
+pub struct PopOpt {
+    pub name: String,
+    pub value: Option<String>,
+    pub color: Color,
+    pub checked: bool,
+}
+
+pub struct Popup {
+    pub kind: PopupKind,
+    pub title: String,
+    pub options: Vec<PopOpt>,
+    pub filter: String,
+    pub cursor: usize,
+    pub targets: Vec<String>,
+    pub initial: HashSet<String>,
+    /// Milestone popup: 0 = milestone column, 1 = group column
+    pub col: u8,
+    /// Milestone popup: 0 = keep position, 1 + n = group n
+    pub gcursor: usize,
+}
+
+impl Popup {
+    pub fn multi(&self) -> bool {
+        self.kind == PopupKind::Labels
+    }
+    /// Substring matches first, then looser fuzzy (subsequence) matches.
+    pub fn visible(&self) -> Vec<usize> {
+        let f = self.filter.to_lowercase();
+        let (mut exact, mut loose) = (Vec::new(), Vec::new());
+        for (i, o) in self.options.iter().enumerate() {
+            if o.name.to_lowercase().contains(&f) {
+                exact.push(i);
+            } else if fuzzy(&f, &o.name) {
+                loose.push(i);
+            }
+        }
+        exact.extend(loose);
+        exact
+    }
+}
+
+/// Screen regions from the last frame, for mouse hit-testing.
+#[derive(Default, Clone)]
+pub struct Hits {
+    /// (panel, whole section, entry list area, scroll offset)
+    pub sidebar: Vec<(Focus, Rect, Rect, usize)>,
+    pub list: Rect,
+    pub search: Rect,
+    pub table: Rect,
+    pub detail: Rect,
+    pub popup: Rect,
+    pub popup_list: Rect,
+}
+
+/// Issues gliding from their old screen row to their new one after a move.
+/// Split text into displayed rows of at most `width` columns:
+/// (start, end, ends_logical_line). A wrapped row's `end` is the next row's start.
+pub fn wrap_rows(chars: &[char], width: usize) -> Vec<(usize, usize, bool)> {
+    let width = width.max(1);
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start <= chars.len() {
+        let end = (start..chars.len()).find(|&i| chars[i] == '\n').unwrap_or(chars.len());
+        let (mut s, mut w) = (start, 0);
+        for i in start..end {
+            let cw = unicode_width::UnicodeWidthChar::width(chars[i]).unwrap_or(0);
+            if w + cw > width && i > s {
+                out.push((s, i, false));
+                s = i;
+                w = 0;
+            }
+            w += cw;
+        }
+        out.push((s, end, true));
+        start = end + 1;
+    }
+    out
+}
+
+pub struct MoveAnim {
+    pub start: Instant,
+    /// (item id, old row on screen relative to the list's first visible row)
+    pub items: Vec<(String, i32)>,
+}
+
+pub const ANIM_DURATION: Duration = Duration::from_millis(250);
+/// After landing, moved issues stay highlighted and fade out over this time.
+pub const LAND_FADE: Duration = Duration::from_millis(1500);
+pub const FLASH_DURATION: Duration = Duration::from_millis(1500);
+
+pub struct Drag {
+    pub from_row: usize,
+    pub over: Option<usize>,
+}
+
+/// Minimal single-buffer text editor (cursor in chars).
+#[derive(Default)]
+pub struct TextInput {
+    pub chars: Vec<char>,
+    pub cursor: usize,
+}
+
+impl TextInput {
+    pub fn new(s: &str) -> Self {
+        let chars: Vec<char> = s.chars().collect();
+        Self { cursor: chars.len(), chars }
+    }
+    pub fn text(&self) -> String {
+        self.chars.iter().collect()
+    }
+    /// Returns true if the key was consumed.
+    fn key(&mut self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        match k.code {
+            KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
+            KeyCode::Right => self.cursor = (self.cursor + 1).min(self.chars.len()),
+            KeyCode::Home => self.cursor = self.line_start(self.cursor),
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(self.cursor),
+            KeyCode::End => self.cursor = self.line_end(self.cursor),
+            KeyCode::Backspace => {
+                if self.cursor > 0 {
+                    self.cursor -= 1;
+                    self.chars.remove(self.cursor);
+                }
+            }
+            KeyCode::Delete => {
+                if self.cursor < self.chars.len() {
+                    self.chars.remove(self.cursor);
+                }
+            }
+            KeyCode::Char('w') if ctrl => {
+                let mut i = self.cursor;
+                while i > 0 && self.chars[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                while i > 0 && !self.chars[i - 1].is_whitespace() {
+                    i -= 1;
+                }
+                self.chars.drain(i..self.cursor);
+                self.cursor = i;
+            }
+            KeyCode::Char('u') if ctrl => {
+                let ls = self.line_start(self.cursor);
+                self.chars.drain(ls..self.cursor);
+                self.cursor = ls;
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.chars.insert(self.cursor, c);
+                self.cursor += 1;
+            }
+            _ => return false,
+        }
+        true
+    }
+    pub fn line_start(&self, pos: usize) -> usize {
+        (0..pos).rev().find(|&i| self.chars[i] == '\n').map_or(0, |i| i + 1)
+    }
+    pub fn line_end(&self, pos: usize) -> usize {
+        (pos..self.chars.len()).find(|&i| self.chars[i] == '\n').unwrap_or(self.chars.len())
+    }
+    /// Row (index into `wrap_rows`) that holds the cursor.
+    fn visual_row(&self, rows: &[(usize, usize, bool)]) -> usize {
+        let c = self.cursor;
+        rows.iter().position(|&(s, e, last)| s <= c && (c < e || (c == e && last))).unwrap_or(0)
+    }
+    fn col_to_pos(&self, (s, e, last): (usize, usize, bool), col: usize) -> usize {
+        let max = if last { e } else { e - 1 };
+        let mut w = 0;
+        for i in s..max {
+            let cw = unicode_width::UnicodeWidthChar::width(self.chars[i]).unwrap_or(0);
+            if w + cw > col {
+                return i;
+            }
+            w += cw;
+        }
+        max
+    }
+    fn col_of(&self, s: usize) -> usize {
+        self.chars[s..self.cursor].iter().map(|&c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum()
+    }
+    /// Up/down by displayed (wrapped) line, keeping the column.
+    pub fn up_visual(&mut self, width: usize) {
+        let rows = wrap_rows(&self.chars, width);
+        let r = self.visual_row(&rows);
+        if r == 0 {
+            self.cursor = 0;
+            return;
+        }
+        let col = self.col_of(rows[r].0);
+        self.cursor = self.col_to_pos(rows[r - 1], col);
+    }
+    pub fn down_visual(&mut self, width: usize) {
+        let rows = wrap_rows(&self.chars, width);
+        let r = self.visual_row(&rows);
+        if r + 1 >= rows.len() {
+            self.cursor = self.chars.len();
+            return;
+        }
+        let col = self.col_of(rows[r].0);
+        self.cursor = self.col_to_pos(rows[r + 1], col);
+    }
+    fn newline(&mut self) {
+        self.chars.insert(self.cursor, '\n');
+        self.cursor += 1;
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum InputKind {
+    Rename,
+    Comment,
+    /// New milestone title
+    NewMilestone,
+    /// Due date for the new milestone (title kept in `item_id`)
+    MilestoneDue,
+    /// New separator (item_id empty) or rename (item_id = separator id)
+    Separator,
+    /// Inline description editor
+    Body,
+}
+
+pub struct InputPopup {
+    pub kind: InputKind,
+    pub item_id: String,
+    pub title: String,
+    pub input: TextInput,
+}
+
+/// A row of the issue list: an item (index into project.items) or a separator id.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum RowRef {
+    Item(usize),
+    Sep(u64),
+}
+
+/// Stable identity of a row across reorders.
+#[derive(Clone, PartialEq, Debug)]
+enum RowKey {
+    Item(String),
+    Sep(u64),
+}
+
+pub enum CommentState {
+    Loading,
+    Loaded(Vec<Comment>),
+    Failed(String),
+}
+
+pub struct App {
+    pub org: String,
+    pub num: i64,
+    pub project: Option<Project>,
+    pub loading: bool,
+    pub load_error: Option<String>,
+    pub last_loaded: Option<Instant>,
+    need_reload: bool,
+
+    pub focus: Focus,
+    last_sidebar: Focus,
+    pub cursors: HashMap<Focus, usize>,
+    pub list_cursor: usize,
+    pub list_height: usize,
+    pub selected: HashSet<String>,
+    pub search: String,
+    pub search_active: bool,
+    pub detail_scroll: u16,
+    pub popup: Option<Popup>,
+    pub help: bool,
+    pub message: Option<(String, bool, Instant)>,
+    pub pending: usize,
+    undo: Vec<Vec<Change>>,
+    pub comments: HashMap<String, CommentState>,
+    last_focus_id: Option<String>,
+    focus_since: Instant,
+    pub quit: bool,
+    quit_armed: bool,
+    pub editor_for: Option<String>,
+    pub input: Option<InputPopup>,
+    /// Main loop should open $EDITOR on the input popup's text.
+    pub compose_external: bool,
+    clipboard: Option<arboard::Clipboard>,
+    pub hits: Hits,
+    pub list_offset: usize,
+    pub sidebar_offsets: HashMap<Focus, usize>,
+    pub popup_offset: usize,
+    pub drag: Option<Drag>,
+    pub anim: Option<MoveAnim>,
+    /// Sidebar entries (panel, label) an edit just moved issues into, and when.
+    pub flash: Vec<(Focus, String)>,
+    pub flash_start: Option<Instant>,
+    /// Inline editor scroll position / visible height (set by the renderer).
+    pub editor_scroll: usize,
+    /// Wrap width of the multi-line input currently shown (set by the renderer).
+    pub input_wrap: usize,
+    pub editor_height: usize,
+    /// Esc pressed once on a modified editor.
+    editor_esc_armed: bool,
+    /// Original text of the body being edited (to detect changes).
+    editor_original: String,
+    /// `,` was pressed; the next digit (or j/k + Enter) picks a group.
+    pub group_prefix: bool,
+    pub group_cursor: usize,
+    pub seps: SeparatorFile,
+    /// mtime of the separators file as last read/written by us
+    seps_mtime: Option<std::time::SystemTime>,
+    seps_checked: Instant,
+    /// separator ids we have seen (to tell "deleted here" from "added elsewhere")
+    known_sep_ids: HashSet<u64>,
+    /// Saved filters/focus waiting for project data to be applied.
+    restore: Option<UiState>,
+
+    rt: tokio::runtime::Handle,
+    client: Arc<Client>,
+    msg_tx: UnboundedSender<Msg>,
+    op_tx: UnboundedSender<RemoteOp>,
+}
+
+pub fn fuzzy(pattern: &str, text: &str) -> bool {
+    let text = text.to_lowercase();
+    let mut it = text.chars();
+    pattern
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .all(|pc| it.any(|tc| tc == pc))
+}
+
+impl App {
+    pub fn new(
+        org: String,
+        num: i64,
+        rt: tokio::runtime::Handle,
+        client: Arc<Client>,
+        msg_tx: UnboundedSender<Msg>,
+        op_tx: UnboundedSender<RemoteOp>,
+    ) -> Self {
+        let project = crate::cache::load(&org, num);
+        let seps = crate::cache::load_separators(&org, num);
+        let org_for_state = org.clone();
+        let mut app = Self {
+            org,
+            num,
+            project,
+            loading: false,
+            load_error: None,
+            last_loaded: None,
+            need_reload: false,
+            focus: Focus::List,
+            last_sidebar: Focus::Milestones,
+            cursors: HashMap::new(),
+            list_cursor: 0,
+            list_height: 20,
+            selected: HashSet::new(),
+            search: String::new(),
+            search_active: false,
+            detail_scroll: 0,
+            popup: None,
+            help: false,
+            message: None,
+            pending: 0,
+            undo: Vec::new(),
+            comments: HashMap::new(),
+            last_focus_id: None,
+            focus_since: Instant::now(),
+            quit: false,
+            quit_armed: false,
+            editor_for: None,
+            input: None,
+            compose_external: false,
+            clipboard: None,
+            hits: Hits::default(),
+            list_offset: 0,
+            sidebar_offsets: HashMap::new(),
+            popup_offset: 0,
+            drag: None,
+            anim: None,
+            flash: Vec::new(),
+            flash_start: None,
+            editor_scroll: 0,
+            input_wrap: 60,
+            editor_height: 20,
+            editor_esc_armed: false,
+            editor_original: String::new(),
+            group_prefix: false,
+            group_cursor: 0,
+            seps,
+            restore: crate::cache::load_state(&org_for_state, num),
+            seps_mtime: crate::cache::separators_mtime(&org_for_state, num),
+            seps_checked: Instant::now(),
+            known_sep_ids: HashSet::new(),
+            rt,
+            client,
+            msg_tx,
+            op_tx,
+        };
+        app.known_sep_ids = app.seps.list.iter().map(|s| s.id).collect();
+        if app.project.is_some() {
+            if let Some(st) = app.restore.take() {
+                app.apply_state(st);
+            }
+        }
+        app
+    }
+
+    fn panel_name(f: Focus) -> &'static str {
+        match f {
+            Focus::Milestones => "milestones",
+            Focus::Status => "status",
+            Focus::State => "state",
+            _ => "labels",
+        }
+    }
+
+    fn apply_state(&mut self, st: UiState) {
+        for &f in &SIDEBAR {
+            if let Some(label) = st.filters.get(Self::panel_name(f)) {
+                if let Some(i) = self.entries(f).iter().position(|e| &e.label == label) {
+                    self.cursors.insert(f, i);
+                }
+            }
+        }
+        self.list_cursor = st
+            .focused
+            .and_then(|id| self.row_index(&RowKey::Item(id)))
+            .unwrap_or(0);
+        self.clamp_cursor();
+    }
+
+    /// Persist sidebar filters and the focused issue (called on quit).
+    pub fn save_state(&self) {
+        if self.project.is_none() {
+            return;
+        }
+        let filters = SIDEBAR
+            .iter()
+            .filter_map(|&f| {
+                let label = self.entries(f).get(self.cursor(f))?.label.clone();
+                Some((Self::panel_name(f).to_string(), label))
+            })
+            .collect();
+        crate::cache::save_state(&self.org, self.num, &UiState { filters, focused: self.focused_id() });
+    }
+
+    // ───────────────────────── messages / background ─────────────────────────
+
+    pub fn info(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), false, Instant::now()));
+    }
+    pub fn error(&mut self, m: impl Into<String>) {
+        self.message = Some((m.into(), true, Instant::now()));
+    }
+
+    pub fn reload(&mut self) {
+        if self.loading {
+            return;
+        }
+        self.loading = true;
+        let (client, tx, org, num) = (self.client.clone(), self.msg_tx.clone(), self.org.clone(), self.num);
+        self.rt.spawn(async move {
+            let r = client.load_project(&org, num).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Loaded(r));
+        });
+    }
+
+    fn send_op(&mut self, op: RemoteOp) {
+        self.pending += 1;
+        let _ = self.op_tx.send(op);
+    }
+
+    pub fn on_msg(&mut self, msg: Msg) {
+        match msg {
+            Msg::Loaded(Ok(p)) => {
+                self.loading = false;
+                self.load_error = None;
+                if self.pending > 0 {
+                    // Local edits still in flight; fetch again once they're done.
+                    self.need_reload = true;
+                    return;
+                }
+                let focused = self.focused_id();
+                let labels: Vec<(Focus, Option<String>)> = SIDEBAR
+                    .iter()
+                    .map(|&f| (f, self.entries(f).get(self.cursor(f)).map(|e| e.label.clone())))
+                    .collect();
+                crate::cache::save(&self.org, self.num, &p);
+                self.project = Some(p);
+                if let Some(st) = self.restore.take() {
+                    self.apply_state(st);
+                    self.comments.clear();
+                    self.last_loaded = Some(Instant::now());
+                    return;
+                }
+                for (f, label) in labels {
+                    let entries = self.entries(f);
+                    let idx = label
+                        .and_then(|l| entries.iter().position(|e| e.label == l))
+                        .unwrap_or(0);
+                    self.cursors.insert(f, idx);
+                }
+                if let Some(id) = focused {
+                    if let Some(pos) = self.row_index(&RowKey::Item(id)) {
+                        self.list_cursor = pos;
+                    }
+                }
+                self.comments.clear();
+                self.last_loaded = Some(Instant::now());
+                self.clamp_cursor();
+            }
+            Msg::Loaded(Err(e)) => {
+                self.loading = false;
+                self.last_loaded = Some(Instant::now());
+                self.load_error = Some(e.clone());
+                self.error(format!("Load failed: {e}"));
+            }
+            Msg::Comments(id, r) => {
+                let st = match r {
+                    Ok(c) => CommentState::Loaded(c),
+                    Err(e) => CommentState::Failed(e),
+                };
+                self.comments.insert(id, st);
+            }
+            Msg::MilestoneCreated(repo, r) => match r {
+                Ok(m) => {
+                    let title = m.title.clone();
+                    if let Some(r) = self.project.as_mut().and_then(|p| p.repos.iter_mut().find(|r| r.name == repo)) {
+                        r.milestones.push(m);
+                    }
+                    if let Some(i) = self.entries(Focus::Milestones).iter().position(|e| e.label == title) {
+                        self.cursors.insert(Focus::Milestones, i);
+                        self.list_cursor = 0;
+                    }
+                    self.info(format!("Created milestone {title}"));
+                }
+                Err(e) => self.error(format!("Creating milestone failed: {e}")),
+            },
+            Msg::OpDone(r) => {
+                self.pending = self.pending.saturating_sub(1);
+                if let Err(e) = r {
+                    self.error(format!("Sync failed: {e} — reloading"));
+                    self.need_reload = true;
+                }
+            }
+        }
+    }
+
+    pub fn animating(&self) -> bool {
+        self.anim.as_ref().is_some_and(|a| a.start.elapsed() < ANIM_DURATION + LAND_FADE) || self.flash_t().is_some()
+    }
+
+    /// Progress 0..1 of the sidebar flash, if one is running.
+    pub fn flash_t(&self) -> Option<f32> {
+        let t = self.flash_start?.elapsed().as_secs_f32() / FLASH_DURATION.as_secs_f32();
+        (t < 1.0).then_some(t)
+    }
+
+    /// Sidebar entries (excluding "All"-style ones) that match the given items.
+    fn matched_entries(&self, ids: &[String]) -> HashSet<(Focus, String)> {
+        let mut out = HashSet::new();
+        let Some(p) = &self.project else { return out };
+        for id in ids {
+            let Some(it) = p.items.iter().find(|i| &i.id == id) else { continue };
+            for f in SIDEBAR {
+                for e in self.entries(f) {
+                    if e.filter != Filt::Any && Self::panel_match(f, &e.filter, it) {
+                        out.insert((f, e.label.clone()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn tick(&mut self) {
+        if self.anim.is_some() && !self.animating() {
+            self.anim = None;
+        }
+        self.sync_seps_from_disk();
+        // Lazily load comments for the focused item once the cursor rests on it.
+        let fid = self.focused_id();
+        if fid != self.last_focus_id {
+            self.last_focus_id = fid;
+            self.focus_since = Instant::now();
+            self.detail_scroll = 0;
+        } else if let Some(id) = fid {
+            if self.focus_since.elapsed() > Duration::from_millis(250) && !self.comments.contains_key(&id) {
+                let cid = self
+                    .project
+                    .as_ref()
+                    .and_then(|p| p.items.iter().find(|i| i.id == id))
+                    .filter(|i| i.comment_count > 0)
+                    .and_then(|i| i.content_id.clone());
+                if let Some(cid) = cid {
+                    self.comments.insert(id.clone(), CommentState::Loading);
+                    let (client, tx) = (self.client.clone(), self.msg_tx.clone());
+                    self.rt.spawn(async move {
+                        let r = client.comments(&cid).await.map_err(|e| format!("{e:#}"));
+                        let _ = tx.send(Msg::Comments(id, r));
+                    });
+                }
+            }
+        }
+        if self.pending == 0 && !self.loading {
+            let stale = self
+                .last_loaded
+                .map_or(true, |t| t.elapsed() > Duration::from_secs(300));
+            if self.need_reload || stale {
+                self.need_reload = false;
+                self.reload();
+            }
+        }
+        if let Some((_, err, t)) = &self.message {
+            if t.elapsed() > Duration::from_secs(if *err { 6 } else { 3 }) {
+                self.message = None;
+            }
+        }
+    }
+
+    // ───────────────────────── filtering ─────────────────────────
+
+    pub fn cursor(&self, f: Focus) -> usize {
+        *self.cursors.get(&f).unwrap_or(&0)
+    }
+
+    pub fn entries(&self, f: Focus) -> Vec<Entry> {
+        let ic = theme::icons();
+        let Some(p) = &self.project else { return vec![] };
+        let e = |label: &str, filter: Filt, color: Color, icon: &'static str| Entry {
+            label: label.to_string(),
+            filter,
+            color,
+            icon,
+            dim: false,
+        };
+        match f {
+            Focus::Milestones => {
+                let mut v = vec![
+                    e("All", Filt::Any, theme::TEXT, ic.all),
+                    e("Inbox", Filt::Missing, theme::PEACH, ic.inbox),
+                ];
+                for (t, open) in p.milestones() {
+                    v.push(Entry {
+                        dim: !open,
+                        ..e(&t, Filt::Is(t.clone()), theme::BLUE, ic.milestone)
+                    });
+                }
+                v
+            }
+            Focus::Status => {
+                let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
+                if let Some(sf) = &p.status_field {
+                    for n in sf.names() {
+                        v.push(e(&n, Filt::Is(n.clone()), theme::status_color(Some(&n)), "●"));
+                    }
+                }
+                v.push(e("No status", Filt::Missing, theme::OVERLAY0, "○"));
+                v
+            }
+            Focus::State => vec![
+                e("Open", Filt::Is("open".into()), theme::GREEN, ic.open),
+                e("Closed", Filt::Is("closed".into()), theme::MAUVE, ic.closed),
+                e("All", Filt::Any, theme::TEXT, ic.all),
+                e("Mismatch", Filt::Is("mismatch".into()), theme::PEACH, ic.warn),
+            ],
+            Focus::Labels => {
+                let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
+                for l in p.labels() {
+                    v.push(e(&l.name, Filt::Is(l.name.clone()), theme::label_color(&l.color), ic.tag));
+                }
+                v.push(e("No labels", Filt::Missing, theme::OVERLAY0, ic.tag));
+                v
+            }
+            _ => vec![],
+        }
+    }
+
+    pub fn filter_of(&self, f: Focus) -> Filt {
+        self.entries(f)
+            .get(self.cursor(f))
+            .map(|e| e.filter.clone())
+            .unwrap_or(Filt::Any)
+    }
+
+    pub fn panel_match(f: Focus, filt: &Filt, it: &Item) -> bool {
+        match (f, filt) {
+            (_, Filt::Any) => true,
+            (Focus::Milestones, Filt::Missing) => it.milestone.is_none(),
+            (Focus::Milestones, Filt::Is(t)) => it.milestone.as_deref() == Some(t),
+            (Focus::Status, Filt::Missing) => it.status.is_none(),
+            (Focus::Status, Filt::Is(t)) => it.status.as_deref() == Some(t),
+            (Focus::Labels, Filt::Missing) => it.labels.is_empty(),
+            (Focus::Labels, Filt::Is(t)) => it.labels.iter().any(|l| &l.name == t),
+            (Focus::State, Filt::Is(t)) => match t.as_str() {
+                "open" => !it.closed,
+                "closed" => it.closed,
+                _ => is_mismatch(it),
+            },
+            _ => true,
+        }
+    }
+
+    fn search_match(&self, it: &Item) -> bool {
+        if self.search.trim().is_empty() {
+            return true;
+        }
+        let hay = format!(
+            "#{} {} {} {} {}",
+            it.number.unwrap_or(0),
+            it.title,
+            it.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" "),
+            it.assignees.join(" "),
+            it.author.clone().unwrap_or_default()
+        )
+        .to_lowercase();
+        self.search
+            .to_lowercase()
+            .split_whitespace()
+            .all(|t| hay.contains(t))
+    }
+
+    /// Does the item pass all filters, except the one of panel `skip`?
+    pub fn matches(&self, it: &Item, skip: Option<Focus>, filters: &[(Focus, Filt)]) -> bool {
+        filters
+            .iter()
+            .filter(|(f, _)| Some(*f) != skip)
+            .all(|(f, filt)| Self::panel_match(*f, filt, it))
+            && self.search_match(it)
+    }
+
+    /// (closed, total) issues in a milestone entry, regardless of other filters
+    /// (like GitHub's milestone progress).
+    pub fn milestone_progress(&self, filter: &Filt) -> (usize, usize) {
+        let Some(p) = &self.project else { return (0, 0) };
+        p.items
+            .iter()
+            .filter(|i| matches!(i.kind, Kind::Issue | Kind::PullRequest))
+            .filter(|i| Self::panel_match(Focus::Milestones, filter, i))
+            .fold((0, 0), |(d, t), i| (d + i.closed as usize, t + 1))
+    }
+
+    pub fn active_filters(&self) -> Vec<(Focus, Filt)> {
+        SIDEBAR.iter().map(|&f| (f, self.filter_of(f))).collect()
+    }
+
+    pub fn visible(&self) -> Vec<usize> {
+        let Some(p) = &self.project else { return vec![] };
+        let filters = self.active_filters();
+        (0..p.items.len())
+            .filter(|&i| self.matches(&p.items[i], None, &filters))
+            .collect()
+    }
+
+    /// Count per sidebar entry (respecting the other panels' filters).
+    pub fn counts(&self, f: Focus, entries: &[Entry]) -> Vec<usize> {
+        let Some(p) = &self.project else { return vec![0; entries.len()] };
+        let filters = self.active_filters();
+        let base: Vec<&Item> = p
+            .items
+            .iter()
+            .filter(|it| self.matches(it, Some(f), &filters))
+            .collect();
+        entries
+            .iter()
+            .map(|e| base.iter().filter(|it| Self::panel_match(f, &e.filter, it)).count())
+            .collect()
+    }
+
+    pub fn item(&self, idx: usize) -> &Item {
+        &self.project.as_ref().unwrap().items[idx]
+    }
+
+    /// List rows: visible items with separators interleaved.
+    pub fn rows(&self) -> Vec<RowRef> {
+        self.rows_for(&self.active_filters(), &[])
+    }
+
+    /// Rows (issues + separators) for the given filters, leaving out `exclude`d items.
+    pub fn rows_for(&self, filters: &[(Focus, Filt)], exclude: &[String]) -> Vec<RowRef> {
+        let Some(p) = &self.project else { return vec![] };
+        let vis: Vec<usize> = (0..p.items.len())
+            .filter(|&i| self.matches(&p.items[i], None, filters) && !exclude.contains(&p.items[i].id))
+            .collect();
+        let mut out = Vec::with_capacity(vis.len() + self.seps.list.len());
+        let mut seen = HashSet::new();
+        for &i in &vis {
+            let id = &p.items[i].id;
+            if !seen.insert(id.as_str()) {
+                continue; // never show an item (and its separators) twice
+            }
+            for s in &self.seps.list {
+                if s.before.as_deref() == Some(id.as_str()) {
+                    out.push(RowRef::Sep(s.id));
+                }
+            }
+            out.push(RowRef::Item(i));
+        }
+        for s in &self.seps.list {
+            if s.before.is_none() {
+                out.push(RowRef::Sep(s.id));
+            }
+        }
+        out
+    }
+
+    fn key(&self, r: RowRef) -> RowKey {
+        match r {
+            RowRef::Item(i) => RowKey::Item(self.item(i).id.clone()),
+            RowRef::Sep(s) => RowKey::Sep(s),
+        }
+    }
+
+    /// Issues of the group whose separator is under the cursor (empty otherwise).
+    pub fn group_ids_at_cursor(&self) -> Vec<String> {
+        if self.focused_sep().is_none() {
+            return vec![];
+        }
+        self.rows()
+            .iter()
+            .skip(self.list_cursor + 1)
+            .map_while(|&r| if let RowRef::Item(i) = r { Some(self.item(i).id.clone()) } else { None })
+            .collect()
+    }
+
+    /// Clear the search but keep the cursor on the issue it was on.
+    fn clear_search(&mut self) {
+        let focused = self.rows().get(self.list_cursor).map(|&r| self.key(r));
+        self.search.clear();
+        self.list_cursor = focused.and_then(|k| self.row_index(&k)).unwrap_or(0);
+        self.list_offset = self.list_cursor.saturating_sub(self.list_height / 2);
+    }
+
+    fn row_index(&self, k: &RowKey) -> Option<usize> {
+        self.rows().iter().position(|&r| self.key(r) == *k)
+    }
+
+    pub fn sep(&self, id: u64) -> Option<&Separator> {
+        self.seps.list.iter().find(|s| s.id == id)
+    }
+
+    pub fn focused_sep(&self) -> Option<u64> {
+        match self.rows().get(self.list_cursor) {
+            Some(RowRef::Sep(s)) => Some(*s),
+            _ => None,
+        }
+    }
+
+    pub fn focused_id(&self) -> Option<String> {
+        match self.rows().get(self.list_cursor) {
+            Some(RowRef::Item(i)) => Some(self.item(*i).id.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn focused(&self) -> Option<&Item> {
+        match self.rows().get(self.list_cursor) {
+            Some(RowRef::Item(i)) => Some(self.item(*i)),
+            _ => None,
+        }
+    }
+
+    fn save_seps(&mut self) {
+        // Merge-safe-ish: if another instance changed the file since we read it,
+        // keep its separators that we don't know about.
+        let disk_mtime = crate::cache::separators_mtime(&self.org, self.num);
+        if disk_mtime.is_some() && disk_mtime != self.seps_mtime {
+            let disk = crate::cache::load_separators(&self.org, self.num);
+            for s in disk.list {
+                if s.id > self.seps.next_id || !self.known_sep_ids.contains(&s.id) {
+                    if !self.seps.list.iter().any(|x| x.id == s.id) {
+                        self.seps.list.push(s);
+                    }
+                }
+            }
+            self.seps.next_id = self.seps.next_id.max(disk.next_id);
+        }
+        crate::cache::save_separators(&self.org, self.num, &self.seps);
+        self.seps_mtime = crate::cache::separators_mtime(&self.org, self.num);
+        self.known_sep_ids = self.seps.list.iter().map(|s| s.id).collect();
+    }
+
+    /// Pick up separator changes made by another running instance.
+    fn sync_seps_from_disk(&mut self) {
+        if self.seps_checked.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.seps_checked = Instant::now();
+        let m = crate::cache::separators_mtime(&self.org, self.num);
+        if m.is_some() && m != self.seps_mtime {
+            self.seps = crate::cache::load_separators(&self.org, self.num);
+            self.seps_mtime = m;
+            self.known_sep_ids = self.seps.list.iter().map(|s| s.id).collect();
+            self.clamp_cursor();
+        }
+    }
+
+    /// After a change, separators whose anchor item left the list are re-anchored
+    /// to the next item that is still visible, so they stay where they were.
+    fn fix_anchors(&mut self, before: &[RowKey]) {
+        let visible: HashSet<String> = self.rows().iter().filter_map(|&r| match r {
+            RowRef::Item(i) => Some(self.item(i).id.clone()),
+            _ => None,
+        }).collect();
+        let mut changed = false;
+        for (k, key) in before.iter().enumerate() {
+            let RowKey::Sep(sid) = key else { continue };
+            let Some(s) = self.seps.list.iter().find(|s| s.id == *sid) else { continue };
+            if s.before.as_ref().is_none_or(|a| visible.contains(a)) {
+                continue;
+            }
+            let anchor = before[k + 1..].iter().find_map(|r| match r {
+                RowKey::Item(id) if visible.contains(id) => Some(id.clone()),
+                _ => None,
+            });
+            if let Some(s) = self.seps.list.iter_mut().find(|s| s.id == *sid) {
+                s.before = anchor;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_seps();
+        }
+    }
+
+    /// Rearrange list rows: re-anchor separators to the new order and send
+    /// GitHub moves for the items in `moved` (only if item order changed).
+    fn apply_sequence(&mut self, new_rows: Vec<RowRef>, moved: &HashSet<String>, focus: Option<RowKey>) {
+        let Some(p) = &self.project else { return };
+        let id_of = |r: &RowRef| match r {
+            RowRef::Item(i) => Some(p.items[*i].id.clone()),
+            _ => None,
+        };
+        // separators: anchor to the next item below them
+        let mut new_list: Vec<Separator> = Vec::new();
+        for (k, r) in new_rows.iter().enumerate() {
+            if let RowRef::Sep(sid) = r {
+                if let Some(mut s) = self.seps.list.iter().find(|s| s.id == *sid).cloned() {
+                    s.before = new_rows[k + 1..].iter().find_map(id_of);
+                    new_list.push(s);
+                }
+            }
+        }
+        for s in &self.seps.list {
+            if !new_list.iter().any(|x| x.id == s.id) {
+                new_list.push(s.clone());
+            }
+        }
+        // remember where moved items are on screen now (for the glide animation)
+        let old_rows = self.rows();
+        let old_screen: Vec<(String, i32)> = old_rows
+            .iter()
+            .enumerate()
+            .filter_map(|(k, r)| id_of(r).filter(|id| moved.contains(id)).map(|id| (id, k as i32 - self.list_offset as i32)))
+            .collect();
+        // items
+        let old_items: Vec<String> = old_rows.iter().filter_map(id_of).collect();
+        let new_items: Vec<String> = new_rows.iter().filter_map(id_of).collect();
+        let mut changes = Vec::new();
+        if old_items != new_items {
+            let anchor: Option<Option<String>> = new_items
+                .iter()
+                .find(|id| !moved.contains(*id))
+                .and_then(|f| p.index_of(f))
+                .map(|ix| if ix == 0 { None } else { Some(p.items[ix - 1].id.clone()) });
+            for (k, id) in new_items.iter().enumerate() {
+                if !moved.contains(id) {
+                    continue;
+                }
+                let after = if k > 0 {
+                    Some(new_items[k - 1].clone())
+                } else {
+                    match &anchor {
+                        Some(a) => a.clone(),
+                        None => continue,
+                    }
+                };
+                changes.push(Change::Move { item: id.clone(), after });
+            }
+        }
+        self.seps.list = new_list;
+        self.save_seps();
+        if !changes.is_empty() {
+            self.apply_group(changes, true);
+        }
+        if let Some(i) = focus.and_then(|f| self.row_index(&f)) {
+            self.list_cursor = i;
+        }
+        // Animate items that travelled more than one row.
+        let rows = self.rows();
+        let far: Vec<(String, i32)> = old_screen
+            .into_iter()
+            .filter(|(id, old)| {
+                rows.iter()
+                    .position(|&r| self.key(r) == RowKey::Item(id.clone()))
+                    .is_some_and(|k| (k as i32 - self.list_offset as i32 - old).abs() > 1)
+            })
+            .collect();
+        if !far.is_empty() {
+            self.anim = Some(MoveAnim { start: Instant::now(), items: far });
+        }
+    }
+
+    fn clamp_cursor(&mut self) {
+        let n = self.rows().len();
+        if self.list_cursor >= n {
+            self.list_cursor = n.saturating_sub(1);
+        }
+    }
+
+    /// Selected items (in project order), or the focused one.
+    fn targets(&self) -> Vec<String> {
+        let Some(p) = &self.project else { return vec![] };
+        if !self.selected.is_empty() {
+            return p
+                .items
+                .iter()
+                .filter(|i| self.selected.contains(&i.id))
+                .map(|i| i.id.clone())
+                .collect();
+        }
+        self.focused_id().into_iter().collect()
+    }
+
+    // ───────────────────────── changes ─────────────────────────
+
+    fn apply_group(&mut self, changes: Vec<Change>, record_undo: bool) -> usize {
+        let before: Vec<RowKey> = self.rows().into_iter().map(|r| self.key(r)).collect();
+        // Remember which filter entries the edited issues matched, to flash new ones.
+        let ids: Vec<String> = changes
+            .iter()
+            .filter_map(|c| match c {
+                Change::Status { item, .. }
+                | Change::Milestone { item, .. }
+                | Change::Labels { item, .. }
+                | Change::Closed { item, .. } => Some(item.clone()),
+                _ => None,
+            })
+            .collect();
+        let was = self.matched_entries(&ids);
+        let n = self.apply_group_inner(changes, record_undo);
+        if !ids.is_empty() {
+            let now = self.matched_entries(&ids);
+            let new: Vec<(Focus, String)> = now.difference(&was).cloned().collect();
+            if !new.is_empty() {
+                self.flash = new;
+                self.flash_start = Some(Instant::now());
+            }
+        }
+        self.fix_anchors(&before);
+        self.clamp_cursor();
+        n
+    }
+
+    fn apply_group_inner(&mut self, changes: Vec<Change>, record_undo: bool) -> usize {
+        let mut inverses = Vec::new();
+        for c in changes {
+            let Some(p) = self.project.as_mut() else { return 0 };
+            match apply_change(p, c) {
+                Ok(Some((inv, ops))) => {
+                    inverses.push(inv);
+                    for op in ops {
+                        self.send_op(op);
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => self.error(e),
+            }
+        }
+        let n = inverses.len();
+        if record_undo && n > 0 {
+            inverses.reverse();
+            self.undo.push(inverses);
+        }
+        self.clamp_cursor();
+        n
+    }
+
+    fn undo(&mut self) {
+        match self.undo.pop() {
+            Some(group) => {
+                let n = self.apply_group(group, false);
+                self.info(format!("Undone ({n} change{})", if n == 1 { "" } else { "s" }));
+            }
+            None => self.info("Nothing to undo"),
+        }
+    }
+
+    /// `d` (not_planned=false) / `x` (not_planned=true): make the targets fully
+    /// resolved — closed with that reason AND matching Status (Done / Closed).
+    /// If they all already are, reopen them (Status Todo).
+    fn resolve(&mut self, not_planned: bool) {
+        let targets = self.targets();
+        let Some((changes, reopen)) = self.resolve_changes(&targets, not_planned) else { return };
+        let subject = self.subject(&targets);
+        if self.apply_group(changes, true) > 0 {
+            self.info(match (reopen, not_planned) {
+                (true, _) => format!("Reopened {subject}"),
+                (false, false) => format!("Done: {subject}"),
+                (false, true) => format!("Closed {subject} as not planned"),
+            });
+        }
+    }
+
+    /// Changes that close `targets` as done / not planned — or reopen them if they
+    /// all already are. Returns (changes, reopen).
+    fn resolve_changes(&self, targets: &[String], not_planned: bool) -> Option<(Vec<Change>, bool)> {
+        let p = self.project.as_ref()?;
+        let status = if not_planned { "Closed" } else { "Done" };
+        let has_status = p.status_field.as_ref().is_some_and(|f| f.option_id(status).is_some());
+        let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
+        let reason = if not_planned { "NOT_PLANNED" } else { "COMPLETED" };
+        let resolved = |i: &Item| {
+            i.closed
+                && (i.kind == Kind::PullRequest || i.state_reason.as_deref() == Some(reason))
+                && (!has_status || i.status.as_deref() == Some(status))
+        };
+        let reopen = !items.is_empty() && items.iter().all(|i| resolved(i));
+        let mut changes = Vec::new();
+        for it in &items {
+            if matches!(it.kind, Kind::Draft | Kind::Other) {
+                continue;
+            }
+            // A different close reason on GitHub needs reopen + close.
+            if !reopen && it.closed && it.kind == Kind::Issue && it.state_reason.as_deref() != Some(reason) {
+                changes.push(Change::Closed { item: it.id.clone(), closed: false, not_planned: false });
+            }
+            changes.push(Change::Closed { item: it.id.clone(), closed: !reopen, not_planned });
+            if has_status || reopen {
+                changes.push(Change::Status {
+                    item: it.id.clone(),
+                    to: Some(if reopen { "Todo" } else { status }.into()),
+                });
+            }
+        }
+        Some((changes, reopen))
+    }
+
+    /// "#1162" for one item, "3 issues" for several.
+    fn subject(&self, ids: &[String]) -> String {
+        match ids {
+            [one] => self
+                .project
+                .as_ref()
+                .and_then(|p| p.items.iter().find(|i| &i.id == one))
+                .and_then(|i| i.number)
+                .map(|n| format!("#{n}"))
+                .unwrap_or_else(|| "1 item".into()),
+            _ => format!("{} issues", ids.len()),
+        }
+    }
+
+    fn step_milestone(&mut self, dir: i32) {
+        let Some(p) = &self.project else { return };
+        let ms = p.milestones();
+        let mut changes = Vec::new();
+        for id in self.targets() {
+            let Some(it) = p.items.iter().find(|i| i.id == id) else { continue };
+            let cur = it.milestone.as_ref().and_then(|m| ms.iter().position(|(t, _)| t == m));
+            let next = match (cur, dir > 0) {
+                (None, true) => ms.iter().position(|(_, o)| *o),
+                (None, false) => ms.iter().rposition(|(_, o)| *o),
+                (Some(c), true) => (c + 1..ms.len()).find(|&i| ms[i].1),
+                (Some(c), false) => (0..c).rev().find(|&i| ms[i].1),
+            };
+            if let Some(n) = next {
+                changes.push(Change::Milestone { item: id, to: Some(ms[n].0.clone()) });
+            }
+        }
+        let ids: Vec<String> = changes
+            .iter()
+            .filter_map(|c| if let Change::Milestone { item, .. } = c { Some(item.clone()) } else { None })
+            .collect();
+        let mut dests: Vec<String> = changes
+            .iter()
+            .filter_map(|c| if let Change::Milestone { to, .. } = c { to.clone() } else { None })
+            .collect();
+        dests.dedup();
+        let subject = self.subject(&ids);
+        let n = self.apply_group(changes, true);
+        match (n, dests.as_slice()) {
+            (0, _) => self.info(format!("No {} open milestone", if dir > 0 { "later" } else { "earlier" })),
+            (_, [d]) => self.info(format!("Moved {subject} to {d}")),
+            _ => self.info(format!("Moved {subject} to their {} milestone", if dir > 0 { "next" } else { "previous" })),
+        }
+    }
+
+    /// Move the item at visible row `from` to visible row `to` (drag & drop).
+    fn move_row(&mut self, from: usize, to: usize) {
+        let mut rows = self.rows();
+        if from == to || from >= rows.len() || to >= rows.len() {
+            return;
+        }
+        let r = rows.remove(from);
+        rows.insert(to, r);
+        let key = self.key(r);
+        let moved: HashSet<String> = match &key {
+            RowKey::Item(id) => [id.clone()].into(),
+            _ => HashSet::new(),
+        };
+        self.apply_sequence(rows, &moved, Some(key));
+    }
+
+    // ───────────────────────── mouse ─────────────────────────
+
+    pub fn on_mouse(&mut self, m: MouseEvent) {
+        let pos = Position::new(m.column, m.row);
+        let row_in = |r: Rect, offset: usize| -> Option<usize> {
+            r.contains(pos).then(|| offset + (pos.y - r.y) as usize)
+        };
+        let down = matches!(m.kind, MouseEventKind::Down(MouseButton::Left));
+        let scroll = match m.kind {
+            MouseEventKind::ScrollDown => 1i32,
+            MouseEventKind::ScrollUp => -1,
+            _ => 0,
+        };
+
+        if self.help {
+            if down {
+                self.help = false;
+            }
+            return;
+        }
+        if self.input.is_some() {
+            return; // don't lose typed text to a stray click
+        }
+
+        // Popup is modal: clicks outside close it.
+        if let Some(pp) = self.popup.as_mut() {
+            let n = pp.visible().len();
+            if scroll != 0 && self.hits.popup.contains(pos) {
+                pp.cursor = (pp.cursor as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
+            } else if down {
+                if let Some(row) = row_in(self.hits.popup_list, self.popup_offset).filter(|&r| r < n) {
+                    pp.cursor = row;
+                    if pp.multi() {
+                        let i = pp.visible()[row];
+                        pp.options[i].checked = !pp.options[i].checked;
+                    } else {
+                        self.confirm_popup();
+                    }
+                } else if !self.hits.popup.contains(pos) {
+                    self.popup = None;
+                }
+            }
+            return;
+        }
+
+        // Dragging list rows to reorder.
+        if self.drag.is_some() {
+            match m.kind {
+                MouseEventKind::Drag(MouseButton::Left) => {
+                    let n = self.rows().len();
+                    let t = self.hits.table;
+                    // Clamp to the list; auto-scroll at the edges.
+                    let row = if pos.y < t.y {
+                        self.list_offset.saturating_sub(1)
+                    } else if pos.y >= t.y + t.height {
+                        self.list_offset + t.height as usize
+                    } else {
+                        self.list_offset + (pos.y - t.y) as usize
+                    };
+                    self.drag.as_mut().unwrap().over = Some(row.min(n.saturating_sub(1)));
+                    return;
+                }
+                MouseEventKind::Up(MouseButton::Left) => {
+                    let d = self.drag.take().unwrap();
+                    match d.over {
+                        Some(to) if to != d.from_row => self.move_row(d.from_row, to),
+                        _ => {}
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Sidebar sections
+        for (panel, section, list, offset) in self.hits.sidebar.clone() {
+            if !section.contains(pos) {
+                continue;
+            }
+            let n = self.entries(panel).len();
+            if scroll != 0 {
+                let c = (self.cursor(panel) as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
+                if c != self.cursor(panel) {
+                    self.cursors.insert(panel, c);
+                    self.list_cursor = 0;
+                }
+            } else if down {
+                self.focus = panel;
+                self.last_sidebar = panel;
+                if let Some(row) = row_in(list, offset).filter(|&r| r < n) {
+                    if row != self.cursor(panel) {
+                        self.cursors.insert(panel, row);
+                        self.list_cursor = 0;
+                    }
+                }
+            }
+            return;
+        }
+
+        // Issue list
+        if self.hits.list.contains(pos) {
+            let n = self.rows().len();
+            if scroll != 0 {
+                self.list_cursor = (self.list_cursor as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
+            } else if down {
+                self.focus = Focus::List;
+                if self.hits.search.contains(pos) {
+                    self.search_active = true;
+                } else if let Some(row) = row_in(self.hits.table, self.list_offset).filter(|&r| r < n) {
+                    self.search_active = false;
+                    // Clicking the marker column (or ctrl-click) toggles selection.
+                    if pos.x <= self.hits.table.x + 1 || m.modifiers.contains(KeyModifiers::CONTROL) {
+                        if let Some(&RowRef::Item(i)) = self.rows().get(row) {
+                            let id = self.item(i).id.clone();
+                            if !self.selected.remove(&id) {
+                                self.selected.insert(id);
+                            }
+                        }
+                    }
+                    self.list_cursor = row;
+                    self.drag = Some(Drag { from_row: row, over: None });
+                }
+            }
+            return;
+        }
+
+        // Detail
+        if self.hits.detail.contains(pos) {
+            if scroll > 0 {
+                self.detail_scroll += 3;
+            } else if scroll < 0 {
+                self.detail_scroll = self.detail_scroll.saturating_sub(3);
+            } else if down {
+                self.focus = Focus::Detail;
+            }
+        }
+    }
+
+    /// Ctrl+K / Ctrl+J: move the focused issue, or all selected visible issues
+    /// as a block, to the top / bottom of the cursor's group (between separators).
+    fn move_to_group_edge(&mut self, bottom: bool) {
+        if self.selected.is_empty() {
+            if let Some(sid) = self.focused_sep() {
+                return self.move_group(sid, bottom);
+            }
+        }
+        let rows = self.rows();
+        let cur = self.list_cursor;
+        if rows.is_empty() {
+            return;
+        }
+        let ids: HashSet<String> = if self.selected.is_empty() {
+            self.focused_id().into_iter().collect()
+        } else {
+            self.selected.clone()
+        };
+        let block: Vec<RowRef> = rows
+            .iter()
+            .copied()
+            .filter(|r| matches!(r, RowRef::Item(i) if ids.contains(&self.item(*i).id)))
+            .collect();
+        if block.is_empty() {
+            return;
+        }
+        let sep_above = (0..=cur.min(rows.len() - 1)).rev().find_map(|k| match rows[k] {
+            RowRef::Sep(s) => Some(s),
+            _ => None,
+        });
+        let sep_below = (cur + 1..rows.len()).find_map(|k| match rows[k] {
+            RowRef::Sep(s) => Some(s),
+            _ => None,
+        });
+        let mut rest: Vec<RowRef> = rows.iter().copied().filter(|r| !block.contains(r)).collect();
+        let pos = if bottom {
+            sep_below
+                .and_then(|s| rest.iter().position(|r| *r == RowRef::Sep(s)))
+                .unwrap_or(rest.len())
+        } else {
+            sep_above
+                .and_then(|s| rest.iter().position(|r| *r == RowRef::Sep(s)))
+                .map_or(0, |p| p + 1)
+        };
+        let moved_ids: Vec<String> = block.iter().filter_map(|&r| match r {
+            RowRef::Item(i) => Some(self.item(i).id.clone()),
+            _ => None,
+        }).collect();
+        let focus = self.sift_focus(&rows, &ids);
+        for (k, r) in block.into_iter().enumerate() {
+            rest.insert(pos + k, r);
+        }
+        let group = if bottom { sep_below } else { sep_above }
+            .and_then(|s| self.sep(s))
+            .map(|s| if s.name.is_empty() { "group".to_string() } else { format!("\"{}\"", s.name) });
+        let subject = self.subject(&moved_ids);
+        let moved: HashSet<String> = moved_ids.into_iter().collect();
+        self.apply_sequence(rest, &moved, focus);
+        let edge = if bottom { "bottom" } else { "top" };
+        let has_group = if bottom { sep_below.is_some() } else { sep_above.is_some() };
+        self.info(match group {
+            Some(g) if has_group => format!("Moved {subject} to the {edge} of {g}"),
+            _ => format!("Moved {subject} to the {edge}"),
+        });
+    }
+
+    /// Shift+digit (US symbols) or `,` + digit: move the focused issue / selection
+    /// to the top of group `n` (below the n-th visible separator; 0 = top of list).
+    /// The cursor stays on the same row so you can keep triaging downwards.
+    fn move_to_group(&mut self, n: usize) {
+        let rows = self.rows();
+        let ids: HashSet<String> = if self.selected.is_empty() {
+            self.focused_id().into_iter().collect()
+        } else {
+            self.selected.clone()
+        };
+        let block: Vec<RowRef> = rows
+            .iter()
+            .copied()
+            .filter(|r| matches!(r, RowRef::Item(i) if ids.contains(&self.item(*i).id)))
+            .collect();
+        if block.is_empty() {
+            return;
+        }
+        let seps: Vec<u64> = rows.iter().filter_map(|r| if let RowRef::Sep(s) = r { Some(*s) } else { None }).collect();
+        if n > seps.len() {
+            return self.info(format!("No group {n} — add separators with -"));
+        }
+        let sep = if n == 0 { None } else { Some(seps[n - 1]) };
+        // Group of the (first) moved issue = number of separators above it.
+        let first_row = rows.iter().position(|r| *r == block[0]).unwrap_or(0);
+        let current = rows[..first_row].iter().filter(|r| matches!(r, RowRef::Sep(_))).count();
+        if n == current && block.len() == 1 {
+            return self.info(format!("Already in group {n}"));
+        }
+        let from_below = n < current;
+        let mut rest: Vec<RowRef> = rows.iter().copied().filter(|r| !block.contains(r)).collect();
+        let pos = if from_below {
+            // target is above: append at its end (just above the next separator)
+            seps.get(n)
+                .and_then(|s| rest.iter().position(|r| *r == RowRef::Sep(*s)))
+                .unwrap_or(rest.len())
+        } else {
+            // target is below (or same): insert at its top (just below its separator)
+            sep.and_then(|s| rest.iter().position(|r| *r == RowRef::Sep(s)))
+                .map_or(0, |p| p + 1)
+        };
+        let moved_ids: Vec<String> = block
+            .iter()
+            .filter_map(|&r| if let RowRef::Item(i) = r { Some(self.item(i).id.clone()) } else { None })
+            .collect();
+        for (k, r) in block.into_iter().enumerate() {
+            rest.insert(pos + k, r);
+        }
+        let subject = self.subject(&moved_ids);
+        let edge = if from_below { "end" } else { "top" };
+        let target = match sep.and_then(|s| self.sep(s)) {
+            Some(s) if !s.name.is_empty() => format!("the {edge} of group {n} \"{}\"", s.name),
+            Some(_) => format!("the {edge} of group {n}"),
+            None => format!("the {edge} of the ungrouped issues"),
+        };
+        let focus = self.sift_focus(&rows, &ids);
+        let moved: HashSet<String> = moved_ids.into_iter().collect();
+        self.apply_sequence(rest, &moved, focus);
+        self.info(format!("Moved {subject} to {target}"));
+    }
+
+    /// Where the cursor should go after moving `moved` away: if the focused issue
+    /// is being moved, the next issue below that stays (else the previous one);
+    /// otherwise the cursor keeps its row. Makes "move away" a sifting action.
+    fn sift_focus(&self, rows: &[RowRef], moved: &HashSet<String>) -> Option<RowKey> {
+        let cur = self.list_cursor.min(rows.len().checked_sub(1)?);
+        let key = self.key(rows[cur]);
+        let is_moved = matches!(&key, RowKey::Item(id) if moved.contains(id));
+        if !is_moved {
+            return Some(key);
+        }
+        let stays = |r: &&RowRef| matches!(**r, RowRef::Item(i) if !moved.contains(&self.item(i).id));
+        rows[cur + 1..]
+            .iter()
+            .find(stays)
+            .or_else(|| rows[..cur].iter().rev().find(stays))
+            .map(|r| self.key(*r))
+    }
+
+    /// Ctrl+J / Ctrl+K on a separator: swap its whole group (separator + issues up to
+    /// the next separator) with the group below / above.
+    fn move_group(&mut self, sid: u64, down: bool) {
+        let rows = self.rows();
+        let Some(cur) = rows.iter().position(|r| *r == RowRef::Sep(sid)) else { return };
+        let len = rows.len();
+        let group_end = |start: usize| (start + 1..len).find(|&k| matches!(rows[k], RowRef::Sep(_))).unwrap_or(len);
+        let this = cur..group_end(cur);
+        let other = if down {
+            if this.end == len {
+                return self.info("Group is already at the bottom");
+            }
+            this.end..group_end(this.end)
+        } else {
+            if cur == 0 {
+                return self.info("Group is already at the top");
+            }
+            let start = (0..cur).rev().find(|&k| matches!(rows[k], RowRef::Sep(_))).unwrap_or(0);
+            start..cur
+        };
+        let (first, second) = if down { (this.clone(), other.clone()) } else { (other.clone(), this.clone()) };
+        let mut new_rows: Vec<RowRef> = rows[..first.start].to_vec();
+        new_rows.extend_from_slice(&rows[second.clone()]);
+        new_rows.extend_from_slice(&rows[first.clone()]);
+        new_rows.extend_from_slice(&rows[second.end..]);
+        // Move whichever group has fewer issues; the result is the same order.
+        let items_in = |r: &std::ops::Range<usize>| -> Vec<String> {
+            rows[r.clone()]
+                .iter()
+                .filter_map(|&x| if let RowRef::Item(i) = x { Some(self.item(i).id.clone()) } else { None })
+                .collect()
+        };
+        let (a, b) = (items_in(&this), items_in(&other));
+        let moved: HashSet<String> = if a.len() <= b.len() { a } else { b }.into_iter().collect();
+        let name = self.sep(sid).map(|s| s.name.clone()).unwrap_or_default();
+        self.apply_sequence(new_rows, &moved, Some(RowKey::Sep(sid)));
+        let what = if name.is_empty() { "group".to_string() } else { format!("group \"{name}\"") };
+        self.info(format!("Moved {what} {}", if down { "down" } else { "up" }));
+    }
+
+    /// Groups of the current list: (number, name, issue count). Group 0 is
+    /// everything above the first separator.
+    pub fn groups(&self) -> Vec<(usize, String, usize)> {
+        let mut out = vec![(0, String::new(), 0)];
+        for r in self.rows() {
+            match r {
+                RowRef::Sep(s) => {
+                    let name = self.sep(s).map(|x| x.name.clone()).unwrap_or_default();
+                    out.push((out.len(), name, 0));
+                }
+                RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
+            }
+        }
+        out
+    }
+
+    /// J / K: swap the focused row (issue or separator) with its neighbour.
+    fn move_focused(&mut self, down: bool) {
+        let rows = self.rows();
+        let cur = self.list_cursor;
+        if rows.is_empty() || (down && cur + 1 >= rows.len()) || (!down && cur == 0) {
+            return;
+        }
+        let to = if down { cur + 1 } else { cur - 1 };
+        self.move_row(cur, to);
+    }
+
+    // ───────────────────────── separators ─────────────────────────
+
+    /// `-`: insert a separator above the focused row (or delete the focused separator).
+    fn separator_key(&mut self) {
+        if let Some(sid) = self.focused_sep() {
+            return self.delete_separator(sid);
+        }
+        self.input = Some(InputPopup {
+            kind: InputKind::Separator,
+            item_id: String::new(),
+            title: "New separator (name optional)".into(),
+            input: TextInput::default(),
+        });
+    }
+
+    fn delete_separator(&mut self, sid: u64) {
+        let name = self.sep(sid).map(|s| s.name.clone()).unwrap_or_default();
+        self.seps.list.retain(|s| s.id != sid);
+        self.save_seps();
+        self.clamp_cursor();
+        self.info(if name.is_empty() { "Removed separator".to_string() } else { format!("Removed separator \"{name}\"") });
+    }
+
+    fn rename_separator(&mut self, sid: u64) {
+        let name = self.sep(sid).map(|s| s.name.clone()).unwrap_or_default();
+        self.input = Some(InputPopup {
+            kind: InputKind::Separator,
+            item_id: sid.to_string(),
+            title: "Rename separator".into(),
+            input: TextInput::new(&name),
+        });
+    }
+
+    fn submit_separator(&mut self, ip: InputPopup) {
+        let name = ip.input.text().trim().to_string();
+        if let Ok(sid) = ip.item_id.parse::<u64>() {
+            if let Some(s) = self.seps.list.iter_mut().find(|s| s.id == sid) {
+                s.name = name;
+            }
+            self.save_seps();
+            return;
+        }
+        let rows = self.rows();
+        let (before, insert_at) = match rows.get(self.list_cursor) {
+            Some(RowRef::Item(i)) => (Some(self.item(*i).id.clone()), self.seps.list.len()),
+            Some(RowRef::Sep(s)) => {
+                let at = self.seps.list.iter().position(|x| x.id == *s).unwrap_or(0);
+                (self.seps.list[at].before.clone(), at)
+            }
+            None => (None, self.seps.list.len()),
+        };
+        self.seps.next_id += 1;
+        let id = self.seps.next_id;
+        self.seps.list.insert(insert_at, Separator { id, before, name });
+        self.save_seps();
+        if let Some(i) = self.row_index(&RowKey::Sep(id)) {
+            self.list_cursor = i;
+        }
+    }
+
+    // ───────────────────────── popups ─────────────────────────
+
+    fn open_popup(&mut self, kind: PopupKind) {
+        let targets = self.targets();
+        let Some(p) = &self.project else { return };
+        if targets.is_empty() {
+            return;
+        }
+        let first = p.items.iter().find(|i| i.id == targets[0]).unwrap();
+        let none = |label: &str| PopOpt {
+            name: label.into(),
+            value: None,
+            color: theme::OVERLAY0,
+            checked: false,
+        };
+        let (title, options, current): (&str, Vec<PopOpt>, Option<String>) = match kind {
+            PopupKind::CloseMilestone => return,
+            PopupKind::Status | PopupKind::Size => {
+                let (field, cur, title) = if kind == PopupKind::Status {
+                    (&p.status_field, first.status.clone(), "Status")
+                } else {
+                    (&p.size_field, first.size.clone(), "Size")
+                };
+                let Some(field) = field else {
+                    self.error(format!("Project has no {title} field"));
+                    return;
+                };
+                let mut o = vec![none("(none)")];
+                for n in field.names() {
+                    let color = if kind == PopupKind::Status {
+                        theme::status_color(Some(&n))
+                    } else {
+                        theme::size_color(&n)
+                    };
+                    o.push(PopOpt { name: n.clone(), value: Some(n), color, checked: false });
+                }
+                (title, o, cur)
+            }
+            PopupKind::Milestone | PopupKind::MilestoneDone => {
+                let done = kind == PopupKind::MilestoneDone;
+                let mut o = if done { vec![] } else { vec![none("(none)")] };
+                for (t, open) in p.milestones() {
+                    if open || done || first.milestone.as_deref() == Some(&t) {
+                        o.push(PopOpt {
+                            name: t.clone(),
+                            value: Some(t),
+                            color: if open { theme::BLUE } else { theme::OVERLAY0 },
+                            checked: false,
+                        });
+                    }
+                }
+                (if done { "Mark as done in milestone" } else { "Milestone" }, o, first.milestone.clone())
+            }
+            PopupKind::Labels => {
+                let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
+                let o = p
+                    .labels()
+                    .into_iter()
+                    .map(|l| PopOpt {
+                        checked: items.iter().all(|i| i.labels.iter().any(|x| x.name == l.name)),
+                        name: l.name.clone(),
+                        value: Some(l.name),
+                        color: theme::label_color(&l.color),
+                    })
+                    .collect();
+                ("Labels", o, None)
+            }
+        };
+        let cursor = options
+            .iter()
+            .position(|o| o.value.is_some() && o.value == current)
+            .unwrap_or(0);
+        let initial = options
+            .iter()
+            .filter(|o| o.checked)
+            .filter_map(|o| o.value.clone())
+            .collect();
+        let suffix = if targets.len() > 1 { format!(" · {} items", targets.len()) } else { String::new() };
+        self.popup_offset = 0;
+        self.popup = Some(Popup {
+            kind,
+            title: format!("{title}{suffix}"),
+            options,
+            filter: String::new(),
+            cursor,
+            targets,
+            initial,
+            col: 0,
+            gcursor: 0,
+        });
+    }
+
+    /// Groups of `milestone`'s list (other filters as now, moved issues left out):
+    /// (group number, name, issue count).
+    pub fn milestone_groups(&self, milestone: &Option<String>, exclude: &[String]) -> Vec<(usize, String, usize)> {
+        let rows = self.rows_for(&self.filters_for_milestone(milestone), exclude);
+        let mut out = vec![(0, String::new(), 0)];
+        for r in rows {
+            match r {
+                RowRef::Sep(s) => out.push((out.len(), self.sep(s).map(|x| x.name.clone()).unwrap_or_default(), 0)),
+                RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
+            }
+        }
+        out
+    }
+
+    fn filters_for_milestone(&self, milestone: &Option<String>) -> Vec<(Focus, Filt)> {
+        let mut f = self.active_filters();
+        for (focus, filt) in f.iter_mut() {
+            if *focus == Focus::Milestones {
+                *filt = match milestone {
+                    Some(m) => Filt::Is(m.clone()),
+                    None => Filt::Missing,
+                };
+            }
+        }
+        f
+    }
+
+    /// Set the milestone of `targets` and place them at the top of group `n` of
+    /// that milestone's list (one undo step). Separator `n` is re-anchored to them.
+    fn move_to_milestone_group(&mut self, targets: &[String], milestone: Option<String>, n: usize) {
+        let rows = self.rows_for(&self.filters_for_milestone(&milestone), targets);
+        let seps: Vec<u64> = rows.iter().filter_map(|r| if let RowRef::Sep(s) = r { Some(*s) } else { None }).collect();
+        let start = if n == 0 {
+            0
+        } else {
+            match seps.get(n - 1).and_then(|s| rows.iter().position(|r| *r == RowRef::Sep(*s))) {
+                Some(k) => k + 1,
+                None => return self.error(format!("No group {n} there")),
+            }
+        };
+        let Some(p) = &self.project else { return };
+        let id_at = |r: &RowRef| if let RowRef::Item(i) = r { Some(p.items[*i].id.clone()) } else { None };
+        // first issue at/after the group start → insert before it; else after the last issue
+        let next = rows[start.min(rows.len())..].iter().find_map(id_at);
+        let mut after: Option<String> = match &next {
+            Some(x) => {
+                let order: Vec<&String> = p.items.iter().map(|i| &i.id).filter(|id| !targets.contains(id)).collect();
+                let k = order.iter().position(|id| *id == x).unwrap_or(0);
+                k.checked_sub(1).map(|k| order[k].clone())
+            }
+            None => rows.iter().rev().find_map(id_at),
+        };
+        if next.is_none() && after.is_none() {
+            // empty list: nothing to order against
+            after = None;
+        }
+        let mut changes: Vec<Change> =
+            targets.iter().map(|id| Change::Milestone { item: id.clone(), to: milestone.clone() }).collect();
+        if next.is_some() || after.is_some() {
+            for id in targets {
+                changes.push(Change::Move { item: id.clone(), after: after.clone() });
+                after = Some(id.clone());
+            }
+        }
+        let subj = self.subject(targets);
+        let name = milestone.clone().unwrap_or_else(|| "Inbox".into());
+        let group = if n == 0 {
+            String::new()
+        } else {
+            match seps.get(n - 1).and_then(|s| self.sep(*s)) {
+                Some(s) if !s.name.is_empty() => format!(" › {}", s.name),
+                _ => format!(" › group {n}"),
+            }
+        };
+        self.apply_group(changes, true);
+        if n > 0 {
+            if let (Some(sid), Some(first)) = (seps.get(n - 1), targets.first()) {
+                if let Some(s) = self.seps.list.iter_mut().find(|s| s.id == *sid) {
+                    s.before = Some(first.clone());
+                }
+                self.save_seps();
+            }
+        }
+        self.info(format!("Moved {subj} to {name}{group}"));
+    }
+
+    fn confirm_popup(&mut self) {
+        let Some(pp) = self.popup.take() else { return };
+        let vis = pp.visible();
+        if pp.kind == PopupKind::CloseMilestone {
+            let Some(value) = vis.get(pp.cursor).and_then(|&i| pp.options[i].value.clone()) else { return };
+            let title = pp.targets[0].clone();
+            let mut changes = Vec::new();
+            let mut toast = format!("Marked milestone {title} as done");
+            if let Some(next) = value.strip_prefix("move:") {
+                let ids: Vec<String> = self
+                    .project
+                    .as_ref()
+                    .map(|p| {
+                        p.items
+                            .iter()
+                            .filter(|i| !i.closed && i.milestone.as_deref() == Some(title.as_str()))
+                            .map(|i| i.id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                toast = format!("Moved {} to {next}, marked {title} as done", self.subject(&ids));
+                for id in ids {
+                    changes.push(Change::Milestone { item: id, to: Some(next.to_string()) });
+                }
+            }
+            changes.push(Change::MilestoneOpen { title, open: false });
+            if self.apply_group(changes, true) > 0 {
+                self.info(toast);
+            }
+            return;
+        }
+        let mut changes = Vec::new();
+        let toast: String;
+        if pp.multi() {
+            let now: HashSet<String> = pp
+                .options
+                .iter()
+                .filter(|o| o.checked)
+                .filter_map(|o| o.value.clone())
+                .collect();
+            let added: Vec<&String> = now.difference(&pp.initial).collect();
+            let removed: HashSet<&String> = pp.initial.difference(&now).collect();
+            let p = self.project.as_ref().unwrap();
+            for id in &pp.targets {
+                let Some(it) = p.items.iter().find(|i| &i.id == id) else { continue };
+                let mut to: Vec<String> = it
+                    .labels
+                    .iter()
+                    .map(|l| l.name.clone())
+                    .filter(|n| !removed.contains(n))
+                    .collect();
+                for a in &added {
+                    if !to.contains(a) {
+                        to.push((*a).clone());
+                    }
+                }
+                changes.push(Change::Labels { item: id.clone(), to });
+            }
+            let mut parts: Vec<String> = added.iter().map(|a| format!("+{a}")).collect();
+            parts.extend(removed.iter().map(|r| format!("−{r}")));
+            parts.sort_by(|a, b| a[1..].cmp(&b[1..]));
+            toast = if parts.is_empty() {
+                String::new()
+            } else {
+                format!("Labels on {}: {}", self.subject(&pp.targets), parts.join(" "))
+            };
+        } else {
+            let Some(&i) = vis.get(pp.cursor) else { return };
+            let value = pp.options[i].value.clone();
+            if pp.kind == PopupKind::Milestone && pp.gcursor > 0 {
+                return self.move_to_milestone_group(&pp.targets, value, pp.gcursor - 1);
+            }
+            if pp.kind == PopupKind::MilestoneDone {
+                // milestone + done as one undo step; never reopens
+                let mut changes: Vec<Change> = pp
+                    .targets
+                    .iter()
+                    .map(|id| Change::Milestone { item: id.clone(), to: value.clone() })
+                    .collect();
+                if let Some((done, false)) = self.resolve_changes(&pp.targets, false) {
+                    changes.extend(done);
+                }
+                let subj = self.subject(&pp.targets);
+                if self.apply_group(changes, true) > 0 {
+                    self.info(format!("Done in {}: {subj}", value.unwrap_or_default()));
+                } else {
+                    self.info(format!("{subj} already done in {}", value.unwrap_or_default()));
+                }
+                return;
+            }
+            for id in &pp.targets {
+                let (item, to) = (id.clone(), value.clone());
+                changes.push(match pp.kind {
+                    PopupKind::Status => Change::Status { item, to },
+                    PopupKind::Size => Change::Size { item, to },
+                    _ => Change::Milestone { item, to },
+                });
+            }
+            let subj = self.subject(&pp.targets);
+            toast = match (pp.kind, &value) {
+                (PopupKind::Milestone, Some(v)) => format!("Moved {subj} to {v}"),
+                (PopupKind::Milestone, None) => format!("Removed milestone from {subj}"),
+                (PopupKind::Status, Some(v)) => format!("Set {subj} to {v}"),
+                (PopupKind::Status, None) => format!("Cleared status of {subj}"),
+                (_, Some(v)) => format!("Sized {subj} as {v}"),
+                (_, None) => format!("Cleared size of {subj}"),
+            };
+        }
+        let n = self.apply_group(changes, true);
+        if n > 0 && !toast.is_empty() {
+            self.info(toast);
+        }
+    }
+
+    fn popup_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(pp) = self.popup.as_mut() else { return };
+        let n = pp.visible().len();
+        if pp.kind == PopupKind::Milestone {
+            let groups = pp
+                .visible()
+                .get(pp.cursor)
+                .map(|&i| pp.options[i].value.clone())
+                .map(|v| {
+                    let t = pp.targets.clone();
+                    (v, t)
+                });
+            let gcount = groups.map(|(v, t)| self.milestone_groups(&v, &t).len()).unwrap_or(0);
+            let pp = self.popup.as_mut().unwrap();
+            match k.code {
+                KeyCode::Right | KeyCode::Tab if pp.col == 0 => {
+                    pp.col = 1;
+                    pp.gcursor = pp.gcursor.max(1).min(gcount);
+                    return;
+                }
+                KeyCode::Left | KeyCode::BackTab if pp.col == 1 => {
+                    pp.col = 0;
+                    pp.gcursor = 0;
+                    return;
+                }
+                KeyCode::Char('j') | KeyCode::Down if pp.col == 1 => {
+                    pp.gcursor = (pp.gcursor + 1).min(gcount);
+                    return;
+                }
+                KeyCode::Char('k') | KeyCode::Up if pp.col == 1 => {
+                    pp.gcursor = pp.gcursor.saturating_sub(1);
+                    return;
+                }
+                KeyCode::Char('l') if pp.col == 1 => return,
+                KeyCode::Char('h') if pp.col == 1 => {
+                    pp.col = 0;
+                    pp.gcursor = 0;
+                    return;
+                }
+                KeyCode::Char(c @ '0'..='9') if pp.col == 1 => {
+                    let d = c as usize - '0' as usize;
+                    if d < gcount {
+                        pp.gcursor = d + 1;
+                        self.confirm_popup();
+                    }
+                    return;
+                }
+                KeyCode::Char(_) | KeyCode::Backspace if pp.col == 1 => return,
+                KeyCode::Down | KeyCode::Up | KeyCode::Char(_) | KeyCode::Backspace => pp.gcursor = 0,
+                _ => {}
+            }
+        }
+        let Some(pp) = self.popup.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => self.popup = None,
+            KeyCode::Enter => self.confirm_popup(),
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Char('n') if ctrl || k.code == KeyCode::Down => {
+                if n > 0 {
+                    pp.cursor = (pp.cursor + 1).min(n - 1)
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('p') if ctrl || k.code == KeyCode::Up => {
+                pp.cursor = pp.cursor.saturating_sub(1)
+            }
+            KeyCode::Tab | KeyCode::Char(' ') if pp.multi() => {
+                if let Some(&i) = pp.visible().get(pp.cursor) {
+                    pp.options[i].checked = !pp.options[i].checked;
+                }
+            }
+            KeyCode::Backspace => {
+                pp.filter.pop();
+                pp.cursor = 0;
+            }
+            KeyCode::Char('j') if pp.kind == PopupKind::CloseMilestone => {
+                pp.cursor = (pp.cursor + 1).min(n.saturating_sub(1))
+            }
+            KeyCode::Char('k') if pp.kind == PopupKind::CloseMilestone => pp.cursor = pp.cursor.saturating_sub(1),
+            KeyCode::Char(c) if !ctrl && pp.kind != PopupKind::CloseMilestone => {
+                pp.filter.push(c);
+                pp.cursor = 0;
+            }
+            _ => {}
+        }
+    }
+
+    // ───────────────────────── clipboard / external ─────────────────────────
+
+    pub fn markdown_for(&self, it: &Item) -> String {
+        let mut s = String::new();
+        let num = it.number.map(|n| format!("#{n} ")).unwrap_or_default();
+        s += &format!("## {num}{}\n", it.title);
+        if let Some(u) = &it.url {
+            s += &format!("{u}\n");
+        }
+        let mut meta = vec![format!("State: {}", if it.closed { "closed" } else { "open" })];
+        if let Some(m) = &it.milestone {
+            meta.push(format!("Milestone: {m}"));
+        }
+        if let Some(st) = &it.status {
+            meta.push(format!("Status: {st}"));
+        }
+        if let Some(sz) = &it.size {
+            meta.push(format!("Size: {sz}"));
+        }
+        if !it.labels.is_empty() {
+            meta.push(format!(
+                "Labels: {}",
+                it.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")
+            ));
+        }
+        if let Some((n, t)) = &it.parent {
+            meta.push(format!("Parent: #{n} {t}"));
+        }
+        s += &format!("{}\n\n", meta.join(" · "));
+        s += it.body.replace("\r\n", "\n").trim();
+        s += "\n";
+        if let Some(CommentState::Loaded(cs)) = self.comments.get(&it.id) {
+            if !cs.is_empty() {
+                s += "\n### Comments\n";
+                for c in cs {
+                    s += &format!(
+                        "\n**@{}** ({}):\n{}\n",
+                        c.author,
+                        c.created_at.get(..10).unwrap_or(""),
+                        c.body.replace("\r\n", "\n").trim()
+                    );
+                }
+            }
+        }
+        s
+    }
+
+    fn copy(&mut self, text: String, what: &str) {
+        if self.clipboard.is_none() {
+            self.clipboard = arboard::Clipboard::new().ok();
+        }
+        let ok = self
+            .clipboard
+            .as_mut()
+            .map(|c| c.set_text(text.clone()).is_ok())
+            .unwrap_or(false);
+        if !ok {
+            // Fallback: OSC 52 (handled by the terminal).
+            use base64::Engine;
+            use std::io::Write;
+            let b = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+            let mut out = std::io::stdout();
+            let _ = write!(out, "\x1b]52;c;{b}\x07");
+            let _ = out.flush();
+        }
+        self.info(format!("Copied {what}"));
+    }
+
+    fn copy_markdown(&mut self) {
+        let targets = self.targets();
+        let Some(p) = &self.project else { return };
+        let parts: Vec<String> = p
+            .items
+            .iter()
+            .filter(|i| targets.contains(&i.id))
+            .map(|i| self.markdown_for(i))
+            .collect();
+        let n = parts.len();
+        if n == 0 {
+            return;
+        }
+        self.copy(parts.join("\n---\n\n"), &format!("{n} issue{} as markdown", if n == 1 { "" } else { "s" }));
+    }
+
+    fn copy_url(&mut self) {
+        let targets = self.targets();
+        let Some(p) = &self.project else { return };
+        let urls: Vec<String> = p
+            .items
+            .iter()
+            .filter(|i| targets.contains(&i.id))
+            .filter_map(|i| i.url.clone())
+            .collect();
+        if !urls.is_empty() {
+            let n = urls.len();
+            self.copy(urls.join("\n"), &format!("{n} URL{}", if n == 1 { "" } else { "s" }));
+        }
+    }
+
+    fn open_browser(&mut self) {
+        if let Some(url) = self.focused().and_then(|i| i.url.clone()) {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&url)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            self.info(format!("Opened {url}"));
+        }
+    }
+
+    /// Called by the main loop after the external editor returns.
+    fn open_input(&mut self, kind: InputKind) {
+        self.editor_scroll = 0;
+        let Some(it) = self.focused() else { return };
+        if !matches!(it.kind, Kind::Issue | Kind::PullRequest) {
+            return self.error("Only issues and PRs support this");
+        }
+        let num = it.number.map(|n| format!("#{n}")).unwrap_or_default();
+        let (title, text) = match kind {
+            InputKind::Rename => (format!("Rename {num}"), it.title.clone()),
+            InputKind::Comment => (format!("Comment on {num}"), String::new()),
+            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body => return,
+        };
+        self.input = Some(InputPopup { kind, item_id: it.id.clone(), title, input: TextInput::new(&text) });
+    }
+
+    fn input_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let Some(ip) = self.input.as_mut() else { return };
+        if ip.kind == InputKind::Body {
+            return self.body_key(k);
+        }
+        match k.code {
+            KeyCode::Esc => self.input = None,
+            // Comment: Enter = newline; Ctrl+Enter (kitty protocol), Alt+Enter or Ctrl+S = send
+            KeyCode::Enter if ip.kind == InputKind::Comment && (ctrl || alt) => self.submit_input(),
+            KeyCode::Char('s') if ctrl && ip.kind == InputKind::Comment => self.submit_input(),
+            KeyCode::Enter if ip.kind == InputKind::Comment => ip.input.newline(),
+            KeyCode::Up if ip.kind == InputKind::Comment => ip.input.up_visual(self.input_wrap),
+            KeyCode::Down if ip.kind == InputKind::Comment => ip.input.down_visual(self.input_wrap),
+            KeyCode::Enter => self.submit_input(),
+            KeyCode::Char('e') if ctrl && ip.kind == InputKind::Comment => self.compose_external = true,
+            _ => {
+                ip.input.key(k);
+            }
+        }
+    }
+
+    fn open_body_editor(&mut self) {
+        let Some(it) = self.focused() else { return };
+        if !matches!(it.kind, Kind::Issue | Kind::PullRequest) {
+            return self.error("Only issues and PRs can be edited");
+        }
+        let body = it.body.replace("\r\n", "\n");
+        let num = it.number.map(|n| format!("#{n}")).unwrap_or_default();
+        let (item_id, title) = (it.id.clone(), format!("Edit description · {num} {}", it.title));
+        let mut input = TextInput::new(&body);
+        input.cursor = 0;
+        self.editor_original = body;
+        self.editor_scroll = 0;
+        self.editor_esc_armed = false;
+        self.input = Some(InputPopup { kind: InputKind::Body, item_id, title, input });
+    }
+
+    fn body_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let page = self.editor_height.saturating_sub(2).max(1);
+        let modified = self.input_text().is_some_and(|t| t != self.editor_original);
+        if k.code != KeyCode::Esc {
+            self.editor_esc_armed = false;
+        }
+        let Some(ip) = self.input.as_mut() else { return };
+        match k.code {
+            KeyCode::Esc => {
+                if modified && !self.editor_esc_armed {
+                    self.editor_esc_armed = true;
+                    self.error("Unsaved changes — Esc again to discard, Ctrl+S to save");
+                } else {
+                    self.input = None;
+                }
+            }
+            KeyCode::Enter if ctrl || alt => self.save_body(),
+            KeyCode::Char('s') if ctrl => self.save_body(),
+            KeyCode::Char('e') if ctrl => self.compose_external = true,
+            KeyCode::Enter => ip.input.newline(),
+            KeyCode::Up => ip.input.up_visual(self.input_wrap),
+            KeyCode::Down => ip.input.down_visual(self.input_wrap),
+            KeyCode::PageUp => (0..page).for_each(|_| ip.input.up_visual(self.input_wrap)),
+            KeyCode::PageDown => (0..page).for_each(|_| ip.input.down_visual(self.input_wrap)),
+            KeyCode::Tab => {
+                ip.input.chars.insert(ip.input.cursor, ' ');
+                ip.input.chars.insert(ip.input.cursor, ' ');
+                ip.input.cursor += 2;
+            }
+            _ => {
+                ip.input.key(k);
+            }
+        }
+    }
+
+    fn save_body(&mut self) {
+        let Some(ip) = self.input.take() else { return };
+        let body = ip.input.text();
+        if body == self.editor_original {
+            return self.info("No changes");
+        }
+        let Some(it) = self.project.as_ref().and_then(|p| p.items.iter().find(|i| i.id == ip.item_id)) else {
+            return;
+        };
+        let title = it.title.clone();
+        let num = it.number.map(|n| format!("#{n}")).unwrap_or_default();
+        self.apply_group(vec![Change::Text { item: ip.item_id, title, body }], true);
+        self.info(format!("Saved description of {num}"));
+    }
+
+    /// Text came back from $EDITOR for the input popup.
+    pub fn set_input_text(&mut self, text: &str) {
+        if let Some(ip) = self.input.as_mut() {
+            ip.input = TextInput::new(text.trim_end());
+        }
+    }
+
+    pub fn input_text(&self) -> Option<String> {
+        self.input.as_ref().map(|ip| ip.input.text())
+    }
+
+    /// Suggest the next version after the highest "vX.Y" milestone.
+    fn suggest_milestone(&self) -> String {
+        let Some(p) = &self.project else { return String::new() };
+        let mut best: Option<Vec<u64>> = None;
+        for (t, _) in p.milestones() {
+            let core = t.trim_start_matches(['v', 'V']);
+            let parts: Option<Vec<u64>> = core.split('.').map(|x| x.parse().ok()).collect();
+            if let Some(v) = parts.filter(|v| !v.is_empty()) {
+                if best.as_ref().map_or(true, |b| v > *b) {
+                    best = Some(v);
+                }
+            }
+        }
+        match best {
+            Some(mut v) => {
+                *v.last_mut().unwrap() += 1;
+                format!("v{}", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join("."))
+            }
+            None => String::new(),
+        }
+    }
+
+    fn new_milestone(&mut self) {
+        if self.project.is_none() {
+            return;
+        }
+        let text = self.suggest_milestone();
+        self.input = Some(InputPopup {
+            kind: InputKind::NewMilestone,
+            item_id: String::new(),
+            title: "New milestone".into(),
+            input: TextInput::new(&text),
+        });
+    }
+
+    fn submit_milestone_input(&mut self, ip: InputPopup) {
+        let text = ip.input.text().trim().to_string();
+        let Some(p) = &self.project else { return };
+        match ip.kind {
+            InputKind::NewMilestone => {
+                if text.is_empty() {
+                    return;
+                }
+                if p.milestones().iter().any(|(t, _)| *t == text) {
+                    self.input = Some(ip);
+                    return self.error(format!("Milestone {text} already exists"));
+                }
+                self.input = Some(InputPopup {
+                    kind: InputKind::MilestoneDue,
+                    title: format!("Due date for {text} (optional)"),
+                    item_id: text,
+                    input: TextInput::default(),
+                });
+            }
+            _ => {
+                let valid = text.is_empty()
+                    || (text.len() == 10
+                        && text.chars().enumerate().all(|(i, c)| if i == 4 || i == 7 { c == '-' } else { c.is_ascii_digit() }));
+                if !valid {
+                    self.input = Some(ip);
+                    return self.error("Use YYYY-MM-DD, or leave empty");
+                }
+                // Create in the repo that holds most of the project's items.
+                let mut counts: HashMap<&str, usize> = HashMap::new();
+                for it in &p.items {
+                    if let Some(r) = &it.repo {
+                        *counts.entry(r.as_str()).or_default() += 1;
+                    }
+                }
+                let Some(repo) = counts.into_iter().max_by_key(|(_, c)| *c).map(|(r, _)| r.to_string()) else {
+                    return self.error("No repository found");
+                };
+                let title = ip.item_id;
+                let due = (!text.is_empty()).then_some(text);
+                let (client, tx) = (self.client.clone(), self.msg_tx.clone());
+                self.info(format!("Creating milestone {title}…"));
+                self.rt.spawn(async move {
+                    let r = client
+                        .create_milestone(&repo, &title, due.as_deref())
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Msg::MilestoneCreated(repo, r));
+                });
+            }
+        }
+    }
+
+    fn submit_input(&mut self) {
+        let Some(ip) = self.input.take() else { return };
+        if matches!(ip.kind, InputKind::NewMilestone | InputKind::MilestoneDue) {
+            return self.submit_milestone_input(ip);
+        }
+        if ip.kind == InputKind::Separator {
+            return self.submit_separator(ip);
+        }
+        let text = ip.input.text().trim().to_string();
+        let Some(p) = self.project.as_mut() else { return };
+        let Some(it) = p.items.iter_mut().find(|i| i.id == ip.item_id) else { return };
+        let num = it.number.map(|n| format!("#{n}")).unwrap_or_default();
+        match ip.kind {
+            InputKind::Rename => {
+                if text.is_empty() || text == it.title {
+                    return;
+                }
+                let body = it.body.clone();
+                self.apply_group(vec![Change::Text { item: ip.item_id, title: text, body }], true);
+                self.info(format!("Renamed {num}"));
+            }
+            InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body => {}
+            InputKind::Comment => {
+                if text.is_empty() {
+                    return;
+                }
+                let Some(cid) = it.content_id.clone() else { return };
+                it.comment_count += 1;
+                let author = if p.viewer.is_empty() { "me".to_string() } else { p.viewer.clone() };
+                if let Some(CommentState::Loaded(cs)) = self.comments.get_mut(&ip.item_id) {
+                    cs.push(Comment { author, body: text.clone(), created_at: "just now".into() });
+                }
+                self.send_op(RemoteOp::AddComment { content_id: cid, body: text });
+                self.info(format!("Commented on {num}"));
+            }
+        }
+    }
+
+    pub fn finish_edit(&mut self, id: &str, original: &str, edited: &str) {
+        if edited.trim_end() == original.trim_end() {
+            self.info("No changes");
+            return;
+        }
+        let mut lines = edited.splitn(2, '\n');
+        let title = lines.next().unwrap_or("").trim().to_string();
+        let body = lines.next().unwrap_or("").trim_start_matches('\n').trim_end().to_string();
+        if title.is_empty() {
+            self.error("Empty title — edit discarded");
+            return;
+        }
+        self.apply_group(vec![Change::Text { item: id.to_string(), title, body }], true);
+        self.info("Saved title/body");
+    }
+
+    // ───────────────────────── keys ─────────────────────────
+
+    pub fn on_key(&mut self, k: KeyEvent) {
+        if self.input.is_some() {
+            return self.input_key(k);
+        }
+        if self.popup.is_some() {
+            return self.popup_key(k);
+        }
+        if self.help {
+            self.help = false;
+            return;
+        }
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && k.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.group_prefix {
+            let n = self.groups().len();
+            match k.code {
+                KeyCode::Char(c @ '0'..='9') => {
+                    self.group_prefix = false;
+                    self.move_to_group(c as usize - '0' as usize);
+                }
+                KeyCode::Char('j') | KeyCode::Down => self.group_cursor = (self.group_cursor + 1).min(n.saturating_sub(1)),
+                KeyCode::Char('k') | KeyCode::Up => self.group_cursor = self.group_cursor.saturating_sub(1),
+                KeyCode::Enter => {
+                    self.group_prefix = false;
+                    self.move_to_group(self.group_cursor);
+                }
+                _ => self.group_prefix = false,
+            }
+            return;
+        }
+        if self.search_active {
+            match k.code {
+                KeyCode::Esc => {
+                    self.search_active = false;
+                    self.clear_search();
+                    return;
+                }
+                KeyCode::Enter | KeyCode::Down | KeyCode::Up => self.search_active = false,
+                KeyCode::Backspace => {
+                    self.search.pop();
+                }
+                KeyCode::Char(c) => self.search.push(c),
+                _ => {}
+            }
+            self.list_cursor = 0;
+            return;
+        }
+        if k.code != KeyCode::Char('q') {
+            self.quit_armed = false;
+        }
+
+        // Global keys
+        match k.code {
+            KeyCode::Char('q') => {
+                if self.pending > 0 && !self.quit_armed {
+                    self.quit_armed = true;
+                    self.error(format!("{} change(s) still syncing — press q again to quit anyway", self.pending));
+                } else {
+                    self.quit = true;
+                }
+                return;
+            }
+            KeyCode::Char('?') => {
+                self.help = true;
+                return;
+            }
+            KeyCode::Char('R') => {
+                self.reload();
+                self.info("Refreshing…");
+                return;
+            }
+            KeyCode::Char('/') => {
+                self.focus = Focus::List;
+                self.search_active = true;
+                return;
+            }
+            // Pressing a panel's number again jumps back to the issue list.
+            KeyCode::Char(c @ '1'..='4') => {
+                let panel = SIDEBAR[c as usize - '1' as usize];
+                if self.focus == panel {
+                    self.focus = Focus::List;
+                } else {
+                    self.focus = panel;
+                    self.last_sidebar = panel;
+                }
+                return;
+            }
+            KeyCode::Char('0') => {
+                self.focus = Focus::List;
+                return;
+            }
+            KeyCode::Char('5') => {
+                self.focus = if self.focus == Focus::Detail { Focus::List } else { Focus::Detail };
+                return;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                let i = CYCLE.iter().position(|&f| f == self.focus).unwrap_or(0);
+                let n = CYCLE.len();
+                let j = if k.code == KeyCode::Tab { (i + 1) % n } else { (i + n - 1) % n };
+                self.focus = CYCLE[j];
+                if SIDEBAR.contains(&self.focus) {
+                    self.last_sidebar = self.focus;
+                }
+                return;
+            }
+            _ => {}
+        }
+
+        match self.focus {
+            f if SIDEBAR.contains(&f) => self.sidebar_key(f, k),
+            Focus::Detail => self.detail_key(k),
+            _ => self.list_key(k),
+        }
+    }
+
+    /// `d` on a milestone: close it (with confirmation), or reopen a closed one.
+    fn milestone_done(&mut self) {
+        let Some(Filt::Is(title)) = self
+            .entries(Focus::Milestones)
+            .get(self.cursor(Focus::Milestones))
+            .map(|e| e.filter.clone())
+        else {
+            return self.info("Pick a milestone to mark as done");
+        };
+        let Some(p) = &self.project else { return };
+        let ms = p.milestones();
+        let Some(pos) = ms.iter().position(|(t, _)| *t == title) else { return };
+        if !ms[pos].1 {
+            if self.apply_group(vec![Change::MilestoneOpen { title: title.clone(), open: true }], true) > 0 {
+                self.info(format!("Reopened milestone {title}"));
+            }
+            return;
+        }
+        let open_issues = p
+            .items
+            .iter()
+            .filter(|i| !i.closed && i.milestone.as_deref() == Some(title.as_str()))
+            .count();
+        let next = (pos + 1..ms.len()).find(|&i| ms[i].1).map(|i| ms[i].0.clone());
+        let opt = |name: String, value: String, color| PopOpt { name, value: Some(value), color, checked: false };
+        let mut options = Vec::new();
+        if open_issues == 0 {
+            options.push(opt("Mark as done".into(), "close".into(), theme::GREEN));
+        } else {
+            let s = if open_issues == 1 { "" } else { "s" };
+            if let Some(next) = &next {
+                options.push(opt(
+                    format!("Move {open_issues} open issue{s} to {next}, then mark as done"),
+                    format!("move:{next}"),
+                    theme::GREEN,
+                ));
+            }
+            options.push(opt(
+                format!("Mark as done anyway ({open_issues} open issue{s} stay)"),
+                "close".into(),
+                theme::PEACH,
+            ));
+        }
+        self.popup_offset = 0;
+        self.popup = Some(Popup {
+            kind: PopupKind::CloseMilestone,
+            title: format!("Mark milestone {title} as done?"),
+            options,
+            filter: String::new(),
+            cursor: 0,
+            targets: vec![title],
+            initial: HashSet::new(),
+            col: 0,
+            gcursor: 0,
+        });
+    }
+
+    fn sidebar_key(&mut self, f: Focus, k: KeyEvent) {
+        if f == Focus::Milestones && k.code == KeyCode::Char('d') {
+            return self.milestone_done();
+        }
+        if f == Focus::Milestones && k.code == KeyCode::Char('n') {
+            return self.new_milestone();
+        }
+        let n = self.entries(f).len();
+        let c = self.cursor(f);
+        let new = match k.code {
+            KeyCode::Char('j') | KeyCode::Down => (c + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => c.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => 0,
+            KeyCode::Char('G') | KeyCode::End => n.saturating_sub(1),
+            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
+                self.focus = Focus::List;
+                return;
+            }
+            _ => return,
+        };
+        if new != c {
+            self.cursors.insert(f, new);
+            self.list_cursor = 0;
+        }
+    }
+
+    fn detail_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let half = (self.list_height / 2).max(1) as u16;
+        match k.code {
+            KeyCode::Char('j') | KeyCode::Down => self.detail_scroll += 1,
+            KeyCode::Char('k') | KeyCode::Up => self.detail_scroll = self.detail_scroll.saturating_sub(1),
+            KeyCode::Char('d') if ctrl => self.detail_scroll += half,
+            KeyCode::Char('u') if ctrl => self.detail_scroll = self.detail_scroll.saturating_sub(half),
+            KeyCode::Char('g') => self.detail_scroll = 0,
+            KeyCode::Esc | KeyCode::Char('h') | KeyCode::Left => self.focus = Focus::List,
+            _ => self.list_key(k),
+        }
+    }
+
+    fn list_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.rows().len();
+        let half = (self.list_height / 2).max(1);
+        let on_sep = self.focused_sep();
+        match k.code {
+            KeyCode::Char('k') if ctrl => self.move_to_group_edge(false),
+            KeyCode::Char('j') if ctrl => self.move_to_group_edge(true),
+            // Shift+↑/↓ = K/J (reorder), Ctrl+↑/↓ = Ctrl+K/J (top/bottom of group)
+            KeyCode::Up if ctrl => self.move_to_group_edge(false),
+            KeyCode::Down if ctrl => self.move_to_group_edge(true),
+            KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(false),
+            KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(true),
+            KeyCode::Char('-') => self.separator_key(),
+            KeyCode::Char(',') => {
+                if self.focused_id().is_some() || !self.selected.is_empty() {
+                    self.group_prefix = true;
+                    // preselect the group the cursor is in
+                    let rows = self.rows();
+                    self.group_cursor = rows[..=self.list_cursor.min(rows.len().saturating_sub(1))]
+                        .iter()
+                        .filter(|r| matches!(r, RowRef::Sep(_)))
+                        .count();
+                }
+            }
+            // Shift+digit on a US layout
+            KeyCode::Char(c) if ")!@#$%^&*(".contains(c) => {
+                self.move_to_group(")!@#$%^&*(".find(c).unwrap());
+            }
+            KeyCode::Char('x') | KeyCode::Delete if on_sep.is_some() => self.delete_separator(on_sep.unwrap()),
+            KeyCode::Char('r') if on_sep.is_some() => self.rename_separator(on_sep.unwrap()),
+            KeyCode::Char('j') | KeyCode::Down => self.list_cursor = (self.list_cursor + 1).min(n.saturating_sub(1)),
+            KeyCode::Char('k') | KeyCode::Up => self.list_cursor = self.list_cursor.saturating_sub(1),
+            KeyCode::Char('d') if ctrl => self.list_cursor = (self.list_cursor + half).min(n.saturating_sub(1)),
+            KeyCode::Char('u') if ctrl => self.list_cursor = self.list_cursor.saturating_sub(half),
+            KeyCode::Char('g') | KeyCode::Home => self.list_cursor = 0,
+            KeyCode::Char('G') | KeyCode::End => self.list_cursor = n.saturating_sub(1),
+            KeyCode::Char('h') | KeyCode::Left => self.focus = self.last_sidebar,
+            KeyCode::Char('l') | KeyCode::Right | KeyCode::Enter => self.focus = Focus::Detail,
+            KeyCode::Char(' ') if on_sep.is_some() => {
+                // on a separator: select all issues of its group (or unselect if all are)
+                let ids = self.group_ids_at_cursor();
+                if !ids.is_empty() && ids.iter().all(|id| self.selected.contains(id)) {
+                    for id in &ids {
+                        self.selected.remove(id);
+                    }
+                } else {
+                    self.selected.extend(ids);
+                }
+            }
+            KeyCode::Char(' ') => {
+                if let Some(id) = self.focused_id() {
+                    if !self.selected.remove(&id) {
+                        self.selected.insert(id);
+                    }
+                }
+                self.list_cursor = (self.list_cursor + 1).min(n.saturating_sub(1));
+            }
+            KeyCode::Char('V') => {
+                let vis = self.visible();
+                let ids: Vec<String> = vis.iter().map(|&i| self.item(i).id.clone()).collect();
+                if ids.iter().all(|id| self.selected.contains(id)) {
+                    for id in ids {
+                        self.selected.remove(&id);
+                    }
+                } else {
+                    self.selected.extend(ids);
+                }
+            }
+            KeyCode::Esc => {
+                if !self.selected.is_empty() {
+                    self.selected.clear();
+                } else if !self.search.is_empty() {
+                    self.clear_search();
+                }
+            }
+            KeyCode::Char('J') => self.move_focused(true),
+            KeyCode::Char('K') => self.move_focused(false),
+            KeyCode::Char('d') => self.resolve(false),
+            KeyCode::Char('D') => self.open_popup(PopupKind::MilestoneDone),
+            KeyCode::Char('x') => self.resolve(true),
+            KeyCode::Char('C') => self.copy_markdown(),
+            KeyCode::Char('y') => self.copy_url(),
+            KeyCode::Char('o') => self.open_browser(),
+            KeyCode::Char('m') => self.open_popup(PopupKind::Milestone),
+            KeyCode::Char('M') | KeyCode::Char('>') => self.step_milestone(1),
+            KeyCode::Char('<') => self.step_milestone(-1),
+            KeyCode::Char('t') => self.open_popup(PopupKind::Labels),
+            KeyCode::Char('s') => self.open_popup(PopupKind::Status),
+            KeyCode::Char('z') => self.open_popup(PopupKind::Size),
+            KeyCode::Char('u') => self.undo(),
+            KeyCode::Char('r') => self.open_input(InputKind::Rename),
+            KeyCode::Char('c') => self.open_input(InputKind::Comment),
+            KeyCode::Char('e') => self.open_body_editor(),
+            KeyCode::Char('E') => {
+                if let Some(it) = self.focused() {
+                    if matches!(it.kind, Kind::Issue | Kind::PullRequest) {
+                        self.editor_for = Some(it.id.clone());
+                    } else {
+                        self.error("Only issues and PRs can be edited");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+type Applied = Option<(Change, Vec<RemoteOp>)>;
+
+/// Apply a change locally; return its inverse and the remote ops to sync it.
+fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
+    let project_id = p.id.clone();
+    let idx_of = |p: &Project, id: &str| p.index_of(id).ok_or_else(|| "item vanished".to_string());
+    match c {
+        Change::Status { item, to } => set_select(p, item, to, true),
+        Change::Size { item, to } => set_select(p, item, to, false),
+        Change::Milestone { item, to } => {
+            let i = idx_of(p, &item)?;
+            let it = &p.items[i];
+            if it.milestone == to {
+                return Ok(None);
+            }
+            let cid = it.content_id.clone().ok_or("drafts have no milestone")?;
+            let is_pr = match it.kind {
+                Kind::Issue => false,
+                Kind::PullRequest => true,
+                _ => return Err("drafts have no milestone".into()),
+            };
+            let milestone_id = match &to {
+                None => None,
+                Some(t) => Some(
+                    p.repo(it.repo.as_deref())
+                        .and_then(|r| r.milestones.iter().find(|m| &m.title == t))
+                        .map(|m| m.id.clone())
+                        .ok_or_else(|| format!("milestone '{t}' not in this repo"))?,
+                ),
+            };
+            let old = std::mem::replace(&mut p.items[i].milestone, to);
+            Ok(Some((
+                Change::Milestone { item, to: old },
+                vec![RemoteOp::SetMilestone { content_id: cid, is_pr, milestone_id }],
+            )))
+        }
+        Change::Labels { item, to } => {
+            let i = idx_of(p, &item)?;
+            let it = &p.items[i];
+            let cid = it.content_id.clone().ok_or("drafts have no labels")?;
+            let repo = p.repo(it.repo.as_deref()).ok_or("unknown repo")?;
+            let cur: Vec<String> = it.labels.iter().map(|l| l.name.clone()).collect();
+            let add: Vec<&String> = to.iter().filter(|n| !cur.contains(n)).collect();
+            let rem: Vec<&String> = cur.iter().filter(|n| !to.contains(n)).collect();
+            if add.is_empty() && rem.is_empty() {
+                return Ok(None);
+            }
+            let id_of = |n: &String| repo.labels.iter().find(|l| &l.name == n).map(|l| l.id.clone());
+            let mut ops = Vec::new();
+            let add_ids: Vec<String> = add.iter().filter_map(|n| id_of(n)).collect();
+            let rem_ids: Vec<String> = rem.iter().filter_map(|n| id_of(n)).collect();
+            if !add_ids.is_empty() {
+                ops.push(RemoteOp::AddLabels { content_id: cid.clone(), label_ids: add_ids });
+            }
+            if !rem_ids.is_empty() {
+                ops.push(RemoteOp::RemoveLabels { content_id: cid, label_ids: rem_ids });
+            }
+            let new_labels: Vec<Label> = to
+                .iter()
+                .map(|n| Label {
+                    name: n.clone(),
+                    color: repo
+                        .labels
+                        .iter()
+                        .find(|l| &l.name == n)
+                        .map(|l| l.color.clone())
+                        .unwrap_or_default(),
+                })
+                .collect();
+            p.items[i].labels = new_labels;
+            Ok(Some((Change::Labels { item, to: cur }, ops)))
+        }
+        Change::Closed { item, closed, not_planned } => {
+            let i = idx_of(p, &item)?;
+            let it = &mut p.items[i];
+            if it.closed == closed {
+                return Ok(None);
+            }
+            let old_np = it.state_reason.as_deref() == Some("NOT_PLANNED");
+            let cid = it.content_id.clone().ok_or("drafts can't be closed")?;
+            let is_pr = match it.kind {
+                Kind::Issue => false,
+                Kind::PullRequest => true,
+                _ => return Err("drafts can't be closed".into()),
+            };
+            it.closed = closed;
+            it.state_reason = match (closed, not_planned) {
+                (false, _) => Some("REOPENED".into()),
+                (true, true) if !is_pr => Some("NOT_PLANNED".into()),
+                (true, _) => Some("COMPLETED".into()),
+            };
+            Ok(Some((
+                Change::Closed { item, closed: !closed, not_planned: old_np },
+                vec![RemoteOp::SetClosed { content_id: cid, is_pr, closed, not_planned }],
+            )))
+        }
+        Change::Move { item, after } => {
+            let i = idx_of(p, &item)?;
+            let old_after = if i > 0 { Some(p.items[i - 1].id.clone()) } else { None };
+            if old_after == after || after.as_deref() == Some(item.as_str()) {
+                return Ok(None);
+            }
+            let it = p.items.remove(i);
+            let pos = match &after {
+                None => 0,
+                Some(a) => p.index_of(a).map(|x| x + 1).unwrap_or(i),
+            };
+            p.items.insert(pos, it);
+            Ok(Some((
+                Change::Move { item: item.clone(), after: old_after },
+                vec![RemoteOp::Move { project_id, item_id: item, after_id: after }],
+            )))
+        }
+        Change::MilestoneOpen { title, open } => {
+            let mut ops = Vec::new();
+            for r in p.repos.iter_mut() {
+                for m in r.milestones.iter_mut().filter(|m| m.title == title && m.open != open) {
+                    if m.number == 0 {
+                        return Err("milestone number unknown — press R to refresh first".into());
+                    }
+                    m.open = open;
+                    ops.push(RemoteOp::SetMilestoneOpen { repo: r.name.clone(), number: m.number, open });
+                }
+            }
+            if ops.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some((Change::MilestoneOpen { title, open: !open }, ops)))
+        }
+        Change::Text { item, title, body } => {
+            let i = idx_of(p, &item)?;
+            let it = &mut p.items[i];
+            let cid = it.content_id.clone().ok_or("can't edit this item")?;
+            let is_pr = it.kind == Kind::PullRequest;
+            let old_t = std::mem::replace(&mut it.title, title.clone());
+            let old_b = std::mem::replace(&mut it.body, body.clone());
+            Ok(Some((
+                Change::Text { item, title: old_t, body: old_b },
+                vec![RemoteOp::UpdateText { content_id: cid, is_pr, title, body }],
+            )))
+        }
+    }
+}
+
+fn set_select(p: &mut Project, item: String, to: Option<String>, status: bool) -> Result<Applied, String> {
+    let field = if status { &p.status_field } else { &p.size_field };
+    let name = if status { "Status" } else { "Size" };
+    let field = field.as_ref().ok_or_else(|| format!("project has no {name} field"))?;
+    let option_id = match &to {
+        None => None,
+        Some(n) => Some(field.option_id(n).ok_or_else(|| format!("no {name} option '{n}'"))?),
+    };
+    let field_id = field.id.clone();
+    let i = p.index_of(&item).ok_or("item vanished")?;
+    let slot = if status { &mut p.items[i].status } else { &mut p.items[i].size };
+    if *slot == to {
+        return Ok(None);
+    }
+    let old = std::mem::replace(slot, to);
+    let inv = if status {
+        Change::Status { item: item.clone(), to: old }
+    } else {
+        Change::Size { item: item.clone(), to: old }
+    };
+    Ok(Some((
+        inv,
+        vec![RemoteOp::SetSelect { project_id: p.id.clone(), item_id: item, field_id, option_id }],
+    )))
+}
+
+/// Issue state and project Status disagree (e.g. open but Status Done,
+/// or closed but still Todo).
+pub fn is_mismatch(it: &Item) -> bool {
+    if !matches!(it.kind, Kind::Issue | Kind::PullRequest) {
+        return false;
+    }
+    let done_status = matches!(it.status.as_deref(), Some("Done") | Some("Closed"));
+    done_status != it.closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str) -> Item {
+        Item {
+            id: id.into(),
+            content_id: Some(format!("C_{id}")),
+            kind: Kind::Issue,
+            number: Some(id.bytes().map(|b| b as u64).sum()),
+            title: id.into(),
+            body: String::new(),
+            url: None,
+            repo: Some("o/r".into()),
+            closed: false,
+            state_reason: None,
+            milestone: Some("v1".into()),
+            labels: vec![],
+            assignees: vec![],
+            author: None,
+            status: Some("Todo".into()),
+            size: None,
+            parent: None,
+            sub_issues: None,
+            comment_count: 0,
+            updated_at: String::new(),
+            created_at: String::new(),
+        }
+    }
+
+    /// App with fake data; remote ops go into a channel nobody executes.
+    fn app(ids: &[&str]) -> (App, tokio::runtime::Runtime) {
+        let dir = std::env::temp_dir().join(format!("gp-test-{}", std::process::id()));
+        unsafe { std::env::set_var("XDG_CACHE_HOME", &dir) };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (msg_tx, _m) = tokio::sync::mpsc::unbounded_channel();
+        let (op_tx, op_rx) = tokio::sync::mpsc::unbounded_channel();
+        OPS.with(|o| *o.borrow_mut() = Some(op_rx));
+        std::mem::forget(_m);
+        static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
+        let num = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // own project number per test → own separator/state files (tests run in parallel)
+        let mut a = App::new("test-org".into(), num, rt.handle().clone(), Arc::new(Client::new("x".into())), msg_tx, op_tx);
+        a.project = Some(Project {
+            id: "P".into(),
+            title: "t".into(),
+            status_field: None,
+            size_field: None,
+            repos: vec![crate::model::RepoMeta {
+                id: "R".into(),
+                name: "o/r".into(),
+                milestones: ["v1", "v2"]
+                    .iter()
+                    .enumerate()
+                    .map(|(k, t)| crate::model::Milestone { id: format!("M{k}"), title: t.to_string(), open: true, number: k as u64 + 1 })
+                    .collect(),
+                labels: vec![],
+            }],
+            items: ids.iter().map(|i| item(i)).collect(),
+            viewer: String::new(),
+        });
+        a.seps = SeparatorFile::default();
+        a.cursors.clear();
+        (a, rt)
+    }
+
+    fn sep(a: &mut App, id: u64, before: Option<&str>, name: &str) {
+        a.seps.list.push(Separator { id, before: before.map(String::from), name: name.into() });
+        a.seps.next_id = a.seps.next_id.max(id);
+    }
+
+    fn layout(a: &App) -> String {
+        a.rows()
+            .iter()
+            .map(|&r| match r {
+                RowRef::Item(i) => a.item(i).id.clone(),
+                RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn focus(a: &mut App, id: &str) {
+        a.list_cursor = a.rows().iter().position(|&r| matches!(r, RowRef::Item(i) if a.item(i).id == id)).unwrap();
+    }
+
+    #[test]
+    fn move_down_to_group_lands_on_top_without_duplicates() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F", "G"]);
+        sep(&mut a, 1, Some("C"), "g1");
+        sep(&mut a, 2, Some("F"), "maybe");
+        assert_eq!(layout(&a), "A B [g1] C D E [maybe] F G");
+        focus(&mut a, "D");
+        a.move_to_group(2);
+        assert_eq!(layout(&a), "A B [g1] C E [maybe] D F G");
+        // D was screen row 4, lands on row 6 → glides
+        assert_eq!(a.anim.as_ref().map(|x| x.items.clone()), Some(vec![("D".to_string(), 4)]));
+    }
+
+    #[test]
+    fn move_down_to_empty_last_group() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D"]);
+        sep(&mut a, 1, Some("C"), "g1");
+        sep(&mut a, 2, None, "maybe");
+        assert_eq!(layout(&a), "A B [g1] C D [maybe]");
+        focus(&mut a, "C");
+        a.move_to_group(2);
+        assert_eq!(layout(&a), "A B [g1] D [maybe] C");
+    }
+
+    /// Regression: an item listed twice (GitHub pagination overlap) made its
+    /// separator show twice, and moving into that group looked like a copy.
+    #[test]
+    fn duplicated_item_shows_once_with_one_separator() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E"]);
+        let dup = a.project.as_ref().unwrap().items[3].clone(); // "D"
+        a.project.as_mut().unwrap().items.insert(1, dup);
+        sep(&mut a, 1, Some("D"), "maybe");
+        // shown once (first copy wins), one separator
+        assert_eq!(layout(&a), "A [maybe] D B C E");
+        assert_eq!(crate::model::dedup_items(&mut a.project.as_mut().unwrap().items), 1);
+        assert_eq!(layout(&a), "A [maybe] D B C E");
+        focus(&mut a, "A");
+        a.move_to_group(1);
+        assert_eq!(layout(&a), "[maybe] A D B C E");
+    }
+
+    #[test]
+    fn moves_start_animation_both_directions() {
+        for (from, bottom) in [("B", true), ("F", false)] {
+            let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F", "G"]);
+            focus(&mut a, from);
+            a.move_to_group_edge(bottom);
+            let anim = a.anim.as_ref().map(|x| x.items.clone());
+            println!("{from} bottom={bottom}: {} anim={anim:?}", layout(&a));
+            assert!(anim.is_some(), "no animation when moving {}", if bottom { "down" } else { "up" });
+        }
+    }
+
+    /// Render mid-glide: a move into a group far below must stay visible on screen,
+    /// sliding toward the bottom edge.
+    #[test]
+    fn glide_into_offscreen_group_is_visible() {
+        let names: Vec<String> = (0..60).map(|i| format!("Issue{i:02}")).collect();
+        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+        let (mut a, _rt) = app(&refs);
+        sep(&mut a, 1, Some("Issue55"), "maybe");
+        focus(&mut a, "Issue03");
+        a.move_to_group(1);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        let mut rows_seen = vec![];
+        for ms in [20u64, 60, 120, 200] {
+            a.anim.as_mut().unwrap().start = Instant::now() - Duration::from_millis(ms);
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let row = (0..20u16).find(|&y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                line.contains("Issue03")
+            });
+            rows_seen.push((ms, row));
+        }
+        println!("{rows_seen:?}");
+        assert!(rows_seen.iter().all(|(_, r)| r.is_some()), "glide not visible: {rows_seen:?}");
+        let ys: Vec<u16> = rows_seen.iter().map(|(_, r)| r.unwrap()).collect();
+        assert!(ys.windows(2).all(|w| w[0] <= w[1]) && ys[0] < ys[3], "not moving down: {ys:?}");
+    }
+
+    #[test]
+    fn edit_flashes_entry_the_issue_moved_into() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        a.apply_group(vec![Change::Closed { item: "A".into(), closed: true, not_planned: false }], false);
+        assert!(a.flash_t().is_some());
+        assert!(a.flash.contains(&(Focus::State, "Closed".to_string())), "{:?}", a.flash);
+        assert!(!a.flash.iter().any(|(_, l)| l == "Open"), "{:?}", a.flash);
+    }
+
+    #[test]
+    fn landed_issue_fades_out() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F", "G", "H"]);
+        sep(&mut a, 1, Some("C"), "g1");
+        focus(&mut a, "H");
+        a.move_to_group(0); // up to the end of the ungrouped issues → visible
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        let mut bgs = vec![];
+        for ms in [400u64, 1000, 1900] {
+            a.anim.as_mut().unwrap().start = Instant::now() - Duration::from_millis(ms);
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let bg = (0..20u16).find_map(|y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                line.find(" H ").map(|_| {
+                    let x = (0..120u16).find(|&x| buf[(x, y)].symbol() == "H" && buf[(x + 1, y)].symbol() == " " && x > 30).unwrap();
+                    buf[(x, y)].bg
+                })
+            });
+            bgs.push((ms, bg));
+        }
+        let lum = |c: Option<ratatui::style::Color>| match c {
+            Some(ratatui::style::Color::Rgb(r, g, b)) => r as u32 + g as u32 + b as u32,
+            other => panic!("unexpected bg {other:?}: {bgs:?}"),
+        };
+        let (l0, l1, l2) = (lum(bgs[0].1), lum(bgs[1].1), lum(bgs[2].1));
+        assert!(l0 > l1 && l1 > l2, "highlight should fade: {bgs:?}");
+        assert_eq!(bgs[2].1, Some(crate::theme::BASE), "fully faded after landing: {bgs:?}");
+        assert!(!a.animating());
+    }
+
+    #[test]
+    fn cursor_moves_by_wrapped_lines() {
+        // width 10: "aaaaaaaaaa|bbbbbbbbbb|ccc" then "\n" "dd"
+        let mut t = TextInput::new(&format!("{}{}ccc\ndd", "a".repeat(10), "b".repeat(10)));
+        t.cursor = 3; // in the a's
+        t.down_visual(10);
+        assert_eq!(t.cursor, 13, "into the b's, same column");
+        t.down_visual(10);
+        assert_eq!(t.cursor, 23, "c row is short → clamp to its end");
+        t.down_visual(10);
+        assert_eq!(t.cursor, 26, "next logical line 'dd', clamped");
+        t.up_visual(10);
+        assert_eq!(t.cursor, 22, "back to column 2 of the c row");
+        t.up_visual(10);
+        assert_eq!(t.cursor, 12);
+        t.cursor = 15;
+        t.up_visual(10);
+        assert_eq!(t.cursor, 5);
+        t.up_visual(10);
+        assert_eq!(t.cursor, 0, "top row → start");
+    }
+
+    thread_local! {
+        static OPS: std::cell::RefCell<Option<tokio::sync::mpsc::UnboundedReceiver<RemoteOp>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    /// Remote operations queued so far (drains the queue).
+    fn sent_ops() -> Vec<String> {
+        OPS.with(|o| {
+            let mut v = vec![];
+            if let Some(rx) = o.borrow_mut().as_mut() {
+                while let Ok(op) = rx.try_recv() {
+                    v.push(format!("{op:?}"));
+                }
+            }
+            v
+        })
+    }
+
+    #[test]
+    fn done_in_milestone_sets_milestone_and_closes() {
+        let (mut a, _rt) = ms_app();
+        focus(&mut a, "A");
+        a.open_popup(PopupKind::MilestoneDone);
+        let pp = a.popup.as_mut().unwrap();
+        println!("options: {:?} cursor={}", pp.options.iter().map(|o| (&o.name, &o.value)).collect::<Vec<_>>(), pp.cursor);
+        pp.cursor = pp.visible().iter().position(|&i| pp.options[i].name == "v2").unwrap();
+        a.popup_key(KeyEvent::from(KeyCode::Enter));
+        let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "A").unwrap();
+        println!("msg={:?} milestone={:?} closed={} ops={:#?}", a.message, it.milestone, it.closed, sent_ops());
+        assert_eq!(it.milestone.as_deref(), Some("v2"));
+        assert!(it.closed);
+    }
+
+    /// Replays D → v4.3 on #663 with a copy of the real project (GP_REAL=path). No network.
+    #[test]
+    fn real_done_in_milestone_663() {
+        let Ok(path) = std::env::var("GP_REAL") else { return };
+        let (mut a, _rt) = app(&["A"]);
+        a.project = Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
+        a.cursors.clear();
+        let k = a.rows().iter().position(|&r| matches!(r, RowRef::Item(i) if a.item(i).number == Some(663))).unwrap();
+        a.list_cursor = k;
+        a.open_popup(PopupKind::MilestoneDone);
+        let pp = a.popup.as_mut().unwrap();
+        println!("options: {:?}", pp.options.iter().map(|o| &o.name).collect::<Vec<_>>());
+        pp.cursor = pp.visible().iter().position(|&i| pp.options[i].name == "v4.3").unwrap();
+        a.popup_key(KeyEvent::from(KeyCode::Enter));
+        let it = a.project.as_ref().unwrap().items.iter().find(|i| i.number == Some(663)).unwrap();
+        println!("msg={:?}\nmilestone={:?} closed={} status={:?}\nops={:#?}", a.message.as_ref().map(|m| &m.0), it.milestone, it.closed, it.status, sent_ops());
+    }
+
+    #[test]
+    fn real_sidebar_preview() {
+        let Ok(path) = std::env::var("GP_REAL") else { return };
+        let (mut a, _rt) = app(&["A"]);
+        a.project = Some(serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap());
+        a.cursors.clear();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..18u16 {
+            println!("{}", (0..27u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>());
+        }
+    }
+
+    #[test]
+    fn esc_after_search_keeps_focused_issue() {
+        let (mut a, _rt) = app(&["Alpha", "Beta", "Gamma", "Delta", "Epsilon"]);
+        a.focus = Focus::List;
+        for k in [KeyCode::Char('/'), KeyCode::Char('m')] {
+            a.on_key(KeyEvent::from(k));
+        }
+        assert_eq!(layout(&a), "Gamma"); // only match
+        a.on_key(KeyEvent::from(KeyCode::Down)); // leave search box
+        a.on_key(KeyEvent::from(KeyCode::Esc)); // clear search
+        assert_eq!(a.search, "");
+        assert_eq!(layout(&a), "Alpha Beta Gamma Delta Epsilon");
+        assert_eq!(a.focused().unwrap().id, "Gamma");
+        // Esc while still typing keeps the (first) match too
+        for k in [KeyCode::Char('/'), KeyCode::Char('e'), KeyCode::Char('p'), KeyCode::Esc] {
+            a.on_key(KeyEvent::from(k));
+        }
+        assert_eq!(a.focused().unwrap().id, "Epsilon");
+    }
+
+    #[test]
+    fn sidebar_markers_follow_selection() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        a.project.as_mut().unwrap().items[1].closed = true;
+        a.selected.extend(["A".to_string(), "B".to_string()]);
+        focus(&mut a, "C");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let side: Vec<String> = (0..50u16).map(|y| (0..25u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let line = |name: &str| side.iter().find(|l| l.contains(name)).cloned().unwrap_or_default();
+        assert!(line("Open").contains('◦'), "{}", line("Open"));
+        assert!(line("Closed").contains('◦'), "{}", line("Closed"));
+        assert!(line("v1").contains('•'), "both selected are in v1: {}", line("v1"));
+        a.selected.clear();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let side: Vec<String> = (0..50u16).map(|y| (0..25u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let line = |name: &str| side.iter().find(|l| l.contains(name)).cloned().unwrap_or_default();
+        assert!(line("Open").contains('•') && !line("Closed").contains('◦'), "focused C is open");
+        // cursor on a separator: its group (B closed, C open) → both ◦
+        let all = a.entries(Focus::State).iter().position(|e| e.label == "All").unwrap();
+        a.cursors.insert(Focus::State, all);
+        sep(&mut a, 1, Some("B"), "g");
+        a.list_cursor = a.rows().iter().position(|r| matches!(r, RowRef::Sep(_))).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let side: Vec<String> = (0..50u16).map(|y| (0..25u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let line = |name: &str| side.iter().find(|l| l.contains(name)).cloned().unwrap_or_default();
+        assert!(line("Open").contains('◦') && line("Closed").contains('◦'), "group B+C: {} / {}", line("Open"), line("Closed"));
+        // space on the separator toggles the whole group
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert_eq!(a.selected, HashSet::from(["B".to_string(), "C".to_string()]));
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        assert!(a.selected.is_empty());
+    }
+
+    fn ms_app() -> (App, tokio::runtime::Runtime) {
+        let (mut a, rt) = app(&["A", "B", "C", "D", "E", "F"]);
+        for it in a.project.as_mut().unwrap().items.iter_mut() {
+            if ["D", "E", "F"].contains(&it.id.as_str()) {
+                it.milestone = Some("v2".into());
+            }
+        }
+        (a, rt)
+    }
+
+    fn layout_in(a: &App, ms: &str) -> String {
+        a.rows_for(&a.filters_for_milestone(&Some(ms.into())), &[])
+            .iter()
+            .map(|&r| match r {
+                RowRef::Item(i) => a.item(i).id.clone(),
+                RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn milestone_popup_moves_into_group_of_other_milestone() {
+        let (mut a, _rt) = ms_app();
+        sep(&mut a, 1, Some("E"), "g");
+        assert_eq!(a.milestone_groups(&Some("v2".into()), &[]).iter().map(|g| g.2).collect::<Vec<_>>(), vec![1, 2]);
+        a.move_to_milestone_group(&["A".into()], Some("v2".into()), 1);
+        assert_eq!(layout_in(&a, "v2"), "D [g] A E F");
+        assert_eq!(layout_in(&a, "v1"), "B C");
+    }
+
+    #[test]
+    fn milestone_popup_moves_to_no_group_top() {
+        let (mut a, _rt) = ms_app();
+        sep(&mut a, 1, Some("D"), "g");
+        a.move_to_milestone_group(&["A".into(), "B".into()], Some("v2".into()), 0);
+        assert_eq!(layout_in(&a, "v2"), "A B [g] D E F");
+    }
+
+    #[test]
+    fn milestone_popup_moves_into_empty_last_group() {
+        let (mut a, _rt) = ms_app();
+        sep(&mut a, 1, None, "end");
+        a.move_to_milestone_group(&["B".into()], Some("v2".into()), 1);
+        assert_eq!(layout_in(&a, "v2"), "D E F [end] B");
+        assert_eq!(layout_in(&a, "v1"), "A C");
+    }
+
+    #[test]
+    fn render_milestone_popup_preview() {
+        let (mut a, _rt) = ms_app();
+        sep(&mut a, 1, Some("E"), "quick fixes");
+        focus(&mut a, "A");
+        a.open_popup(PopupKind::Milestone);
+        // move to v2, then into the group column
+        let pp = a.popup.as_mut().unwrap();
+        pp.cursor = pp.visible().iter().position(|&i| pp.options[i].name == "v2").unwrap();
+        a.popup_key(KeyEvent::from(KeyCode::Right));
+        a.popup_key(KeyEvent::from(KeyCode::Down));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(110, 16)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: Vec<String> = (0..16u16).map(|y| (0..110u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        if std::env::var("SHOW").is_ok() {
+            println!("{}", text.join("\n"));
+        }
+        assert!(text.iter().any(|l| l.contains("quick fixes")), "group column missing");
+        assert_eq!(a.popup.as_ref().unwrap().gcursor, 2);
+    }
+
+    #[test]
+    fn move_up_to_group_lands_at_end() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F", "G"]);
+        sep(&mut a, 1, Some("C"), "g1");
+        sep(&mut a, 2, Some("F"), "maybe");
+        focus(&mut a, "G");
+        a.move_to_group(1);
+        assert_eq!(layout(&a), "A B [g1] C D E G [maybe] F");
+    }
+}
+

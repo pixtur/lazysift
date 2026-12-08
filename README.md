@@ -1,0 +1,372 @@
+# lazysift
+
+A fast, keyboard-driven terminal UI for **GitHub Projects (v2)**, in the spirit of
+lazygit. Built for triaging and ordering the [TiXL road map](https://github.com/orgs/tixl3d/projects/3),
+but it works with any organization project.
+
+*An independent project, inspired by [lazygit](https://github.com/jesseduffield/lazygit) (not affiliated). Formerly called git-projector.*
+
+```
+╭ Milestones ─ 1 ╮╭─────────────────────────────────────────────────╮  #1164 ──────── 5
+│ All        118 ││ v4.5 › Open                                     │  Add LetterBox op
+│ Inbox       36 ││  #1067 Fix crash when …        UI    Todo     S │
+│•v4.5        59 ││  #1164 Add LetterBox op        ops   Todo       │  State    Open
+│ v4.6         2 ││ 1 ── quick fixes ────────────────────────────── │  Status   ● Todo
+├ Status ─── 2 ──┤│  #1099 Tweak loop range UI     UI    In prog  M │  Milestone v4.5
+│•Todo        54 ││ 2 ── UI ─────────────────────────────────────── │  …
+╰────────────────╯╰─────────────────────────────────────────────────╯
+ spc select  JK reorder  d done  m/M milestone  t labels  c comment  ?  help
+```
+
+Every edit appears instantly and is synced to GitHub in the background. Undo is
+always one key away.
+
+---
+
+## Contents
+
+- [Install & run](#install--run)
+- [Authentication](#authentication)
+- [Layout](#layout)
+- [Concepts](#concepts)
+  - [Filters](#filters)
+  - [Manual order](#manual-order)
+  - [Groups (local separators)](#groups-local-separators)
+  - [Selection](#selection)
+  - [Done, not planned, mismatch](#done-not-planned-mismatch)
+  - [Syncing, undo and refresh](#syncing-undo-and-refresh)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Mouse](#mouse)
+- [Editing text](#editing-text)
+- [Files & configuration](#files--configuration)
+- [Terminal setup](#terminal-setup)
+- [Troubleshooting](#troubleshooting)
+- [Development](#development)
+
+---
+
+## Install & run
+
+Requires a Rust toolchain (edition 2024).
+
+```sh
+cargo build --release
+./target/release/lazysift              # tixl3d, project 3
+./target/release/lazysift ORG NUMBER   # any organization project
+```
+
+`ORG` and `NUMBER` come from the project URL:
+`https://github.com/orgs/ORG/projects/NUMBER`.
+
+To have it on your `PATH`: `cargo install --path .`
+
+## Authentication
+
+The token is taken from, in this order:
+
+1. `$GITHUB_TOKEN`
+2. `$GH_TOKEN`
+3. `gh auth token` (the GitHub CLI login)
+
+It needs the **`project`** scope (and `read:project`). With the GitHub CLI:
+
+```sh
+gh auth refresh -h github.com -s read:project,project
+```
+
+Editing issues, comments, labels and milestones also needs write access to the
+repositories involved.
+
+## Layout
+
+| Area | Number | What it shows |
+|---|---|---|
+| **Milestones** | `1` | All / Inbox (no milestone) / each milestone. Closed milestones are dimmed. |
+| **Status** | `2` | The project's *Status* field (Todo, In progress, Done, …) |
+| **State** | `3` | Open / Closed / All / **Mismatch** |
+| **Labels** | `4` | All / No labels / each label |
+| **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups |
+| **Detail** | `5` | Focused issue: fields, description (rendered markdown), comments |
+
+- The list is focused at start. Pressing a panel's number again jumps back to the list.
+- The numbers next to sidebar entries count matching issues under the other active filters.
+- A peach **`•`** next to sidebar entries marks the values of the issue under the cursor
+  (its milestone, status, state and labels).
+- The detail panel hides on narrow terminals (< 110 columns).
+- The footer shows the keys relevant to the current context, plus sync status
+  (`⟳ loading…`, `⟳ 2 syncing`, `✓ synced 3m ago`, or an error).
+
+## Concepts
+
+### Filters
+
+The four sidebar panels combine with AND. Move the cursor in a panel to filter
+immediately. `/` adds a text search over title, number, labels and people.
+
+The active filters are shown as a breadcrumb above the list (e.g. `v4.5 › Open`) and are
+**restored on the next start**, together with the focused issue.
+
+### Manual order
+
+The list is in the project's own order, the same order as dragging cards in GitHub's
+board/table view. Reordering here (`J`/`K`, `Ctrl+J/K`, groups, mouse drag) updates
+that order on GitHub. Moves inside a filtered list are placed correctly relative to
+the issues you *can* see, and the hidden ones stay where they are.
+
+Moves of more than one row are **animated**. The issue glides, highlighted, to its new
+place and fades out there over ~1.5 s. If the target is off-screen, it slides to the
+edge of the list in that direction.
+
+### Groups (local separators)
+
+Separators are named divider lines you put into the list to build your own sections,
+like *quick fixes*, *UI*, *maybe*. They are numbered `1`, `2`, `3`… from the top. Issues
+above the first separator are group `0` ("no group").
+
+- **Local only.** Separators are never sent to GitHub. They are stored in
+  `~/.cache/lazysift/` and kept across restarts. Several open instances share them.
+- A separator is attached to the issue **below** it. If that issue disappears from the
+  list (filtered out, moved elsewhere), the separator moves to the next issue and stays
+  in place.
+- **Moving into a group** (`Shift+digit`, `,`+digit or the group picker):
+  - if the group is **above**, the issue goes to its **end** (just above the next separator);
+  - if the group is **below**, it goes to its **top** (just below its separator).
+
+  The issue travels the shortest way and lands next to the line it crossed.
+- After `,` the detail panel turns into a **group picker** listing every group with its
+  number and issue count. Press the digit, or pick with `j`/`k` and Enter.
+- **Into another milestone's group:** in the `m` popup, press `→` on a milestone to see
+  its groups, then pick one. The issue gets the milestone and lands at the top of that group.
+- `Ctrl+J`/`Ctrl+K` move the issue to the bottom/top of **its own** group. The cursor
+  then moves on to the next issue, so you can sift through a list quickly.
+- With the cursor **on a separator**, `Ctrl+J`/`Ctrl+K` move the whole group (separator plus
+  its issues) past the neighbouring group.
+
+### Selection
+
+`space` selects issues (marked `●`). Nearly every action applies to the **selection** if
+there is one, otherwise to the **focused** issue: moves, done, milestone, labels, status,
+size, copy. `Esc` clears the selection.
+
+### Done, not planned, mismatch
+
+- **`d` – Mark as done:** closes the issue as *completed* **and** sets Status to *Done*.
+  Pressing it on a done issue reopens it (Status → *Todo*).
+- **`D` – Done in milestone:** first pick a milestone (all milestones are offered, including
+  closed ones), then mark as done. Useful for work that actually landed in an earlier
+  release. Both happen as one undo step, and `D` never reopens.
+- **`x` – Not planned:** closes as *not planned* and sets Status to *Closed*. Again: reopen.
+- **Mismatch** (State panel) lists issues whose GitHub state disagrees with the project
+  Status, for example closed on GitHub but still *Todo*, or open but *Done*. That's
+  a good list to clean up with `d`/`x`.
+
+When an edit moves an issue into a sidebar entry (a milestone, status, label, state),
+that entry **flashes** briefly so you see where it went.
+
+### Syncing, undo and refresh
+
+- Edits are applied locally **at once** and queued. The queue runs strictly in order
+  against the GitHub API. The footer shows how many are still syncing.
+- **`u` undoes** the last action (a whole action, e.g. a group move of ten issues, or
+  milestone + done from `D`). The undo is synced too.
+- If a sync fails, the error is shown and the project is reloaded from GitHub so you
+  never look at a state that doesn't exist.
+- The project is cached locally for **instant startup**. A background refresh runs right
+  after start, every **5 minutes**, and on **`R`**. A refresh never overwrites edits that
+  are still syncing; it waits for them.
+
+## Keyboard shortcuts
+
+Press **`?`** in the app for the same list.
+
+### Navigation
+
+| Key | Action |
+|---|---|
+| `1` `2` `3` `4` | Focus Milestones / Status / State / Labels (press again: back to the list) |
+| `0` / `5` | Focus issue list / detail panel |
+| `Tab`, `h` `l` | Cycle / move between panels |
+| `j` `k`, `↓` `↑` | Move down / up |
+| `g` `G` | Top / bottom |
+| `Ctrl+D` `Ctrl+U` | Half page down / up |
+| `/` | Search (title, `#number`, labels, people). `Enter` keeps it, `Esc` clears |
+| `Esc` | Clear selection, then search |
+| `q` | Quit |
+
+### Selection
+
+| Key | Action |
+|---|---|
+| `space` | Toggle selection of the focused issue and move down. On a separator: select / unselect all issues of its group |
+| `V` | Select / unselect all visible issues |
+
+### Ordering & groups
+
+| Key | Action |
+|---|---|
+| `J` `K`, `Shift+↓` `Shift+↑` | Move issue (or separator) one row down / up |
+| `Ctrl+J` `Ctrl+K`, `Ctrl+↓` `Ctrl+↑` | Move issue/selection to the bottom / top of its group |
+| `Ctrl+J` `Ctrl+K` *on a separator* | Move the whole group down / up |
+| `-` | Insert a separator above the focused issue (asks for a name; empty = plain line) |
+| `-` / `x` *on a separator* | Remove the separator (issues stay) |
+| `r` *on a separator* | Rename the separator |
+| `!` `@` `#` `$` … (`Shift+1…9`) | Move issue/selection into group 1…9 (US layout) |
+| `,` then `0`–`9` | Same on any keyboard layout. Shows the **group picker** (`j`/`k` + `Enter` also work) |
+
+### Issue actions
+
+| Key | Action |
+|---|---|
+| `d` | Mark as done (close as completed + Status *Done*); again: reopen |
+| `D` | Pick a milestone, then mark as done |
+| `x` | Close as not planned (+ Status *Closed*); again: reopen |
+| `m` | Set milestone (popup). `→`/`Tab` opens a second column with that milestone's groups: pick one (`j`/`k` or its digit) to land at the top of that group; `←` goes back. The default *keep position* only changes the milestone |
+| `M` / `>` | Move to the next open milestone |
+| `<` | Move to the previous open milestone |
+| `t` | Labels (popup, multi-select) |
+| `s` | Status (popup) |
+| `z` | Size (popup) |
+| `r` | Rename (edit the title inline) |
+| `e` | Edit the description inline (see [Editing text](#editing-text)) |
+| `E` | Edit title + description in `$VISUAL` / `$EDITOR` |
+| `c` | Write a comment |
+| `C` | Copy as markdown (title, link, fields, description, loaded comments), handy for pasting into a chat with an AI |
+| `y` | Copy the issue URL |
+| `o` | Open in the browser |
+| `u` | Undo the last action |
+| `R` | Refresh from GitHub |
+
+### Milestones panel (`1`)
+
+| Key | Action |
+|---|---|
+| `d` | Mark the focused milestone as done (close it), or reopen it. If it still has open issues, you are asked what to do with them |
+| `n` | Create a new milestone (name, then optional due date `YYYY-MM-DD`) |
+
+### Detail panel (`5`)
+
+| Key | Action |
+|---|---|
+| `j` `k` | Scroll |
+| `Ctrl+D` `Ctrl+U` | Half page |
+| `g` | Back to the top |
+| `h`, `←`, `Esc` | Back to the list |
+
+### Popups (milestone, labels, status, size)
+
+| Key | Action |
+|---|---|
+| *typing* | Filter the options (substring matches first, then fuzzy) |
+| `↓` `↑`, `Ctrl+J` `Ctrl+K`, `Ctrl+N` `Ctrl+P` | Move |
+| `space` / `Tab` | Toggle (labels popup) |
+| `Enter` | Apply |
+| `Esc` | Cancel |
+
+## Mouse
+
+| Action | Effect |
+|---|---|
+| Click | Pick a filter, focus an issue, choose a popup entry |
+| `Ctrl`+click, or click the `●` column | Toggle selection |
+| Drag an issue | Reorder (drop position shown while dragging) |
+| Wheel | Move in lists, scroll the detail panel |
+
+## Editing text
+
+### Description editor (`e`)
+
+A large editor over the list with light markdown highlighting: headings bright,
+code blocks peach, quotes dimmed, `<!-- comments -->` grey.
+
+| Key | Action |
+|---|---|
+| `Enter` | New line |
+| `Ctrl+Enter`, `Alt+Enter`, `Ctrl+S` | Save |
+| `Esc` | Cancel. If you changed something, the first `Esc` warns and the second discards |
+| `↑` `↓` | Move by **displayed** line (long lines wrap) |
+| `Home` / `End`, `Ctrl+A` | Start / end of line |
+| `PgUp` `PgDn` | Page up / down |
+| `Ctrl+U` | Delete to the start of the line |
+| `Tab` | Insert two spaces |
+| `Ctrl+E` | Continue in `$VISUAL` / `$EDITOR`; the text comes back into the editor |
+
+### Comments (`c`)
+
+Same keys as the description editor: `Enter` = new line, **`Ctrl+Enter`** (or `Alt+Enter`,
+`Ctrl+S`) = send, `Esc` = cancel, `Ctrl+E` = continue in your editor. ↑/↓ follow wrapped lines.
+
+### Single-line inputs
+
+Rename (`r`), separator names and milestone names: `Enter` saves, `Esc` cancels.
+
+## Files & configuration
+
+Everything lives in `~/.cache/lazysift/` (or `$XDG_CACHE_HOME/lazysift/`):
+
+| File | Content |
+|---|---|
+| `ORG-NUMBER.json` | Cached project (for instant startup). Safe to delete. |
+| `ORG-NUMBER-separators.json` | Your groups. Delete it to remove all separators. |
+| `ORG-NUMBER-state.json` | Last filters and focused issue |
+
+Files from the former `~/.cache/git-projector/` folder are moved here automatically on first start.
+
+Environment variables:
+
+| Variable | Effect |
+|---|---|
+| `GITHUB_TOKEN`, `GH_TOKEN` | API token (otherwise `gh auth token`) |
+| `VISUAL`, `EDITOR` | External editor for `E` and `Ctrl+E` (default `vi`) |
+| `GP_NO_ICONS=1` | Plain ASCII instead of Nerd Font icons |
+
+## Terminal setup
+
+- **Font:** icons need a [Nerd Font](https://www.nerdfonts.com/). Without one, use
+  `GP_NO_ICONS=1`.
+- **Ctrl+Enter:** most terminals send the same code for Enter and Ctrl+Enter. The app
+  enables the *Kitty keyboard protocol* when the terminal supports it, which makes
+  Ctrl+Enter work. In **Konsole**, turn on *Settings → Edit Current Profile → Keyboard →
+  “Allow terminal programs to use the Kitty keyboard protocol”*. Without it, use
+  `Ctrl+S` or `Alt+Enter`. The footer hints adapt.
+- **Shift/Ctrl+arrows:** some terminals use these for scrolling or tabs. Unbind them there,
+  or use `J`/`K` and `Ctrl+J`/`Ctrl+K`.
+- **`Shift+digit` groups** assume a US layout (`!` `@` `#` …). On other layouts use `,`
+  followed by the digit.
+- **Clipboard:** uses the system clipboard (Wayland/X11), falling back to OSC 52, which
+  also works over SSH in most terminals.
+
+## Troubleshooting
+
+| Problem | Fix |
+|---|---|
+| `INSUFFICIENT_SCOPES` / cannot load project | `gh auth refresh -h github.com -s read:project,project` |
+| An edit failed (red message in the footer) | The project reloads automatically. Check repo write access |
+| List looks outdated | `R` refreshes. The footer shows when the last sync was |
+| Separators look wrong after big changes on GitHub | They re-attach to the nearest issue. Move them with `J`/`K` or remove with `x` |
+| Stray characters next to emoji | Some emoji have ambiguous widths in terminals. Titles are cleaned for display, but the raw title on GitHub is untouched |
+
+## Development
+
+```sh
+cargo build --release
+cargo test --release
+```
+
+Source layout:
+
+| File | Role |
+|---|---|
+| `src/main.rs` | Terminal setup, event loop, external editor |
+| `src/app.rs` | State, key handling, filtering, ordering, groups, undo |
+| `src/ui.rs` | Rendering (ratatui): panels, list, detail, popups, editor, animations |
+| `src/github.rs` | GraphQL/REST client, loading, mutations |
+| `src/model.rs` | Data types |
+| `src/cache.rs` | Local files |
+| `src/theme.rs` | Colors (Catppuccin Mocha) and icons |
+
+Tests run without network access, using fake data. They cover the ordering and group
+logic, the animations (rendered into a virtual terminal) and the text cursor movement.
+
+## License
+
+[MIT](LICENSE)

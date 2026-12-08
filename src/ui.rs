@@ -1,0 +1,1444 @@
+use crate::app::*;
+use crate::model::*;
+use crate::theme::*;
+use ratatui::Frame;
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{
+    Block, BorderType, Cell, Clear, List, ListItem, ListState, Paragraph, Row, Scrollbar, ScrollbarOrientation,
+    ScrollbarState, Table, TableState, Wrap,
+};
+use unicode_width::UnicodeWidthStr;
+
+fn fg(c: Color) -> Style {
+    Style::default().fg(c)
+}
+
+/// Drop emoji whose display width terminals disagree on (emoji + VS16 like "🛣️",
+/// or text-presentation emoji). Mismatched widths leave stray characters behind.
+pub fn clean(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::with_capacity(s.len());
+    let mut changed = false;
+    for (i, &c) in chars.iter().enumerate() {
+        let next_vs16 = chars.get(i + 1) == Some(&'\u{FE0F}');
+        let narrow_emoji = (c as u32) >= 0x1F000 && unicode_width::UnicodeWidthChar::width(c) == Some(1);
+        if c == '\u{FE0F}' || c == '\u{200D}' || next_vs16 || narrow_emoji {
+            changed = true;
+            continue;
+        }
+        out.push(c);
+    }
+    if changed { out.trim().to_string() } else { out }
+}
+
+fn trunc(s: &str, max: usize) -> String {
+    let s = &clean(s);
+    if s.width() <= max {
+        return s.to_string();
+    }
+    let mut out = String::new();
+    let mut w = 0;
+    for ch in s.chars() {
+        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if w + cw + 1 > max {
+            break;
+        }
+        out.push(ch);
+        w += cw;
+    }
+    out.push('…');
+    out
+}
+
+fn panel_block(focused: bool) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(if focused { LAVENDER } else { SURFACE1 }))
+}
+
+/// Draw a "├────┤" rule joining the borders of `outer` at row `y`.
+fn rule(f: &mut Frame, outer: Rect, y: u16, focused: bool) {
+    let w = outer.width as usize;
+    if w < 2 {
+        return;
+    }
+    let s = format!("├{}┤", "─".repeat(w - 2));
+    f.render_widget(
+        Paragraph::new(s).style(fg(if focused { LAVENDER } else { SURFACE1 })),
+        Rect { x: outer.x, y, width: outer.width, height: 1 },
+    );
+}
+
+fn segs(parts: &[(String, Color)], border: Color) -> Line<'static> {
+    let mut spans = Vec::new();
+    for (t, c) in parts {
+        spans.push(Span::styled("┤ ", fg(border)));
+        spans.push(Span::styled(t.clone(), fg(*c)));
+        spans.push(Span::styled(" ├", fg(border)));
+    }
+    Line::from(spans).right_aligned()
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let area = f.area();
+    app.hits = Hits::default();
+    f.render_widget(Block::default().style(Style::default().bg(BASE).fg(TEXT)), area);
+    let rows = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).split(area);
+    let (main, footer) = (rows[0], rows[1]);
+
+    if app.project.is_none() {
+        draw_loading(f, main, app);
+    } else {
+        let show_detail = main.width >= 110;
+        let cols = if show_detail {
+            Layout::horizontal([Constraint::Length(25), Constraint::Min(50), Constraint::Percentage(28)]).split(main)
+        } else {
+            Layout::horizontal([Constraint::Length(25), Constraint::Min(30)]).split(main)
+        };
+        draw_sidebar(f, cols[0], app);
+        draw_list(f, cols[1], app);
+        if show_detail {
+            draw_detail(f, cols[2], app);
+            app.hits.detail = cols[2];
+            if app.group_prefix {
+                draw_group_picker(f, cols[2], app, true);
+            }
+        } else if app.group_prefix {
+            draw_group_picker(f, centered(main, 50, 16), app, false);
+        }
+    }
+    draw_footer(f, footer, app);
+
+    if app.popup.is_some() {
+        draw_popup(f, area, app);
+    }
+    if app.input.as_ref().is_some_and(|ip| ip.kind == InputKind::Body) {
+        draw_editor(f, main, app);
+    } else if app.input.is_some() {
+        draw_input(f, area, app);
+    }
+    draw_toast(f, main, app);
+    if app.help {
+        draw_help(f, area);
+    }
+}
+
+fn draw_loading(f: &mut Frame, area: Rect, app: &App) {
+    let ic = icons();
+    let text = match &app.load_error {
+        Some(e) => vec![
+            Line::styled(format!("{} Could not load {}/{}", ic.app, app.org, app.num), fg(RED).bold()),
+            Line::raw(""),
+            Line::styled(e.clone(), fg(SUBTEXT)),
+            Line::raw(""),
+            Line::styled("r retry · q quit", fg(OVERLAY0)),
+        ],
+        None => vec![Line::styled(
+            format!("{} Loading {}/projects/{} …", ic.app, app.org, app.num),
+            fg(BLUE).bold(),
+        )],
+    };
+    let h = text.len() as u16;
+    let r = Rect { y: area.y + area.height.saturating_sub(h) / 2, height: h.min(area.height), ..area };
+    f.render_widget(Paragraph::new(text).alignment(Alignment::Center).wrap(Wrap { trim: true }), r);
+}
+
+// ───────────────────────── sidebar ─────────────────────────
+
+fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
+    let ic = icons();
+    let area = Rect { x: area.x + 1, width: area.width.saturating_sub(2), ..area };
+    let title = app.project.as_ref().map(|p| p.title.clone()).unwrap_or_default();
+    let header = vec![
+        Line::from(vec![
+            Span::styled(format!("{} ", ic.app), fg(BLUE)),
+            Span::styled("lazysift", fg(BLUE).bold()),
+        ]),
+        Line::styled(format!("  {}", trunc(&title, area.width as usize - 2)), fg(SUBTEXT)),
+    ];
+    let entries: Vec<(Focus, Vec<Entry>)> = SIDEBAR.iter().map(|&f| (f, app.entries(f))).collect();
+    let mut cons = vec![Constraint::Length(3)];
+    for (f, e) in &entries {
+        cons.push(if *f == Focus::Labels {
+            Constraint::Min(3)
+        } else if *f == Focus::Milestones {
+            Constraint::Max(e.len() as u16 + 2)
+        } else {
+            Constraint::Length(e.len() as u16 + 2)
+        });
+    }
+    let parts = Layout::vertical(cons).split(area);
+    f.render_widget(Paragraph::new(header), parts[0]);
+    for (i, (panel, e)) in entries.iter().enumerate() {
+        let (name, icon) = match panel {
+            Focus::Milestones => ("Milestones", ic.milestone),
+            Focus::Status => ("Status", ic.status),
+            Focus::State => ("State", ic.state),
+            _ => ("Labels", ic.tag),
+        };
+        let hit = draw_section(f, parts[i + 1], app, *panel, i + 1, name, icon, e);
+        if let Some((list_rect, offset)) = hit {
+            app.sidebar_offsets.insert(*panel, offset);
+            app.hits.sidebar.push((*panel, parts[i + 1], list_rect, offset));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_section(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    panel: Focus,
+    num: usize,
+    name: &str,
+    icon: &str,
+    entries: &[Entry],
+) -> Option<(Rect, usize)> {
+    if area.height < 2 {
+        return None;
+    }
+    let focused = app.focus == panel;
+    let hc = if focused { LAVENDER } else { BLUE };
+    let w = area.width as usize;
+    let _ = icon;
+    let head = format!("{name} ");
+    let tail = format!(" {num}");
+    let fill = w.saturating_sub(head.width() + tail.width());
+    let header = Line::from(vec![
+        Span::styled(head, fg(hc).add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() })),
+        Span::styled("─".repeat(fill), fg(if focused { LAVENDER } else { SURFACE1 })),
+        Span::styled(tail, fg(if focused { LAVENDER } else { OVERLAY0 })),
+    ]);
+    f.render_widget(Paragraph::new(header), Rect { height: 1, ..area });
+
+    let counts = app.counts(panel, entries);
+    let cur = app.cursor(panel);
+    // Which entries describe the selected issues (or the issue under the cursor)?
+    // Some(true) = all of them, Some(false) = some of them.
+    let described: Vec<&Item> = if app.selected.is_empty() {
+        match app.focused_sep() {
+            // on a separator: the issues of its group
+            Some(_) => {
+                let ids = app.group_ids_at_cursor();
+                app.project.as_ref().map_or(vec![], |p| p.items.iter().filter(|i| ids.contains(&i.id)).collect())
+            }
+            None => app.focused().into_iter().collect(),
+        }
+    } else {
+        app.project.as_ref().map_or(vec![], |p| p.items.iter().filter(|i| app.selected.contains(&i.id)).collect())
+    };
+    let describes = |e: &Entry| -> Option<bool> {
+        if e.filter == Filt::Any || described.is_empty() {
+            return None;
+        }
+        let n = described.iter().filter(|it| App::panel_match(panel, &e.filter, it)).count();
+        (n > 0).then_some(n == described.len())
+    };
+    let items: Vec<ListItem> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            let active = i == cur;
+            let progress = (panel == Focus::Milestones).then(|| app.milestone_progress(&e.filter));
+            let count = match progress {
+                Some((d, t)) => format!("{d}/{t}"),
+                None => counts[i].to_string(),
+            };
+            let marker = if active { "▍" } else { " " };
+            let left_w = w.saturating_sub(count.width() + 4);
+            let label = trunc(&e.label, left_w);
+            let pad = w.saturating_sub(label.width() + count.width() + 3);
+            // Status / label entries keep their color; milestones are plain text.
+            let base = if e.dim {
+                OVERLAY0
+            } else if panel == Focus::Status || panel == Focus::Labels {
+                e.color
+            } else {
+                TEXT
+            };
+            let mut lstyle = fg(base);
+            if active {
+                lstyle = lstyle.fg(if e.color == TEXT { LAVENDER } else { e.color }).bold();
+            }
+            // Flash entries an edit just moved issues into (fades out).
+            let flash = app
+                .flash_t()
+                .filter(|_| app.flash.iter().any(|(f, l)| *f == panel && *l == e.label));
+            if let Some(t) = flash {
+                let k = (1.0 - t).powi(2);
+                lstyle = lstyle.bg(blend(PEACH, BASE, k * 0.55)).bold();
+            }
+            ListItem::new(Line::from(vec![
+                Span::styled(marker, fg(if focused { LAVENDER } else { BLUE })),
+                match describes(e) {
+                    Some(true) => Span::styled("•", fg(PEACH).bold()),
+                    Some(false) => Span::styled("◦", fg(PEACH)),
+                    None => Span::raw(" "),
+                },
+                Span::styled(label, lstyle),
+                Span::raw(" ".repeat(pad)),
+            ]
+            .into_iter()
+            .chain(match progress {
+                // done in the usual count color, total darker, slash darkest
+                Some((d, t)) => vec![
+                    Span::styled(d.to_string(), fg(if t == 0 { SURFACE1 } else { OVERLAY0 })),
+                    Span::styled("/", fg(SURFACE0)),
+                    Span::styled(t.to_string(), fg(SURFACE1)),
+                ],
+                None => vec![Span::styled(count, fg(if counts[i] == 0 { SURFACE1 } else { OVERLAY0 }))],
+            })
+            .collect::<Vec<_>>()))
+        })
+        .collect();
+    let mut st = ListState::default()
+        .with_offset(*app.sidebar_offsets.get(&panel).unwrap_or(&0))
+        .with_selected(Some(cur));
+    let list = List::new(items).highlight_style(if focused {
+        Style::default().bg(SURFACE0)
+    } else {
+        Style::default()
+    });
+    let r = Rect { y: area.y + 1, height: area.height - 1, ..area };
+    let lr = Rect { height: r.height.saturating_sub(1), ..r };
+    f.render_stateful_widget(list, lr, &mut st);
+    Some((lr, st.offset()))
+}
+
+// ───────────────────────── list ─────────────────────────
+
+fn item_icon(it: &Item) -> (&'static str, Color) {
+    let ic = icons();
+    match (&it.kind, it.closed, it.state_reason.as_deref()) {
+        (Kind::Draft, _, _) => (ic.draft, OVERLAY0),
+        (Kind::PullRequest, false, _) => (ic.pr, GREEN),
+        (Kind::PullRequest, true, Some("MERGED")) => (ic.pr, MAUVE),
+        (Kind::PullRequest, true, _) => (ic.pr, RED),
+        (_, false, _) => (ic.open, GREEN),
+        (_, true, Some("NOT_PLANNED")) => (ic.closed, OVERLAY0),
+        (_, true, _) => (ic.closed, MAUVE),
+    }
+}
+
+/// One issue row of the list table.
+fn item_row(app: &App, it: &Item, show_ms: bool) -> Row<'static> {
+    let ic = icons();
+    let is_sel = app.selected.contains(&it.id);
+    let (icon, icol) = item_icon(it);
+    let tcol = if is_sel {
+        MAUVE
+    } else if it.closed {
+        OVERLAY0
+    } else {
+        TEXT
+    };
+    let mut cells = vec![
+        Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(MAUVE))),
+        Cell::from(Span::styled(icon, fg(icol))),
+        Cell::from(Span::styled(it.number.map(|n| format!("#{n}")).unwrap_or_default(), fg(OVERLAY0))),
+        Cell::from(Span::styled(clean(&it.title), fg(tcol))),
+        Cell::from(Line::from(label_spans(&it.labels))),
+        Cell::from(Span::styled(it.status.clone().unwrap_or_default(), fg(status_color(it.status.as_deref())))),
+        Cell::from(Span::styled(
+            it.size.clone().unwrap_or_default(),
+            fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
+        )),
+    ];
+    if show_ms {
+        cells.push(Cell::from(Span::styled(clean(&it.milestone.clone().unwrap_or_default()), fg(BLUE))));
+    }
+    Row::new(cells)
+}
+
+fn label_spans(labels: &[Label]) -> Vec<Span<'static>> {
+    let mut v = Vec::new();
+    for (i, l) in labels.iter().enumerate() {
+        if i > 0 {
+            v.push(Span::raw(" "));
+        }
+        v.push(Span::styled(clean(&l.name), fg(label_color(&l.color))));
+    }
+    v
+}
+
+fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
+    let ic = icons();
+    let focused = app.focus == Focus::List;
+    let border = if focused { LAVENDER } else { SURFACE1 };
+    let vis = app.rows();
+
+    let mut crumbs: Vec<String> = Vec::new();
+    for &pf in &SIDEBAR {
+        let es = app.entries(pf);
+        if let Some(e) = es.get(app.cursor(pf)) {
+            if e.filter != Filt::Any || pf == Focus::Milestones {
+                crumbs.push(if pf == Focus::Milestones && e.filter == Filt::Any {
+                    "All milestones".into()
+                } else {
+                    e.label.clone()
+                });
+            }
+        }
+    }
+
+    let sel = app.selected.len();
+    let mut bottom = vec![("manual order".to_string(), SUBTEXT)];
+    if sel > 0 {
+        bottom.push((format!("{} {sel} selected", ic.selected), MAUVE));
+    }
+    let pos = if vis.is_empty() { 0 } else { app.list_cursor + 1 };
+    bottom.push((format!("{pos}/{}", vis.len()), SUBTEXT));
+
+    let block = panel_block(focused)
+        .title(Line::from(vec![
+            Span::styled("┤", fg(border)),
+            Span::styled(" 0 ", fg(if focused { LAVENDER } else { OVERLAY0 })),
+            Span::styled("├", fg(border)),
+        ]))
+        .title_bottom(segs(&bottom, border));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    if inner.height < 4 {
+        return;
+    }
+
+    // Title row, rule, search row, table
+    let title = Line::from(vec![
+        Span::styled(format!(" {} ", ic.milestone), fg(GREEN)),
+        Span::styled(clean(&crumbs.join("  ›  ")), fg(BLUE).bold()),
+    ]);
+    f.render_widget(Paragraph::new(title), Rect { height: 1, ..inner });
+    rule(f, area, inner.y + 1, focused);
+    let search = if app.search_active {
+        Line::from(vec![
+            Span::styled(format!(" {} ", ic.search), fg(YELLOW)),
+            Span::styled(app.search.clone(), fg(TEXT)),
+            Span::styled("▏", fg(LAVENDER)),
+        ])
+    } else if !app.search.is_empty() {
+        Line::from(vec![
+            Span::styled(format!(" {} ", ic.search), fg(GREEN)),
+            Span::styled(app.search.clone(), fg(TEXT)),
+            Span::styled("   (esc to clear)", fg(OVERLAY0)),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled(format!(" {} ", ic.search), fg(GREEN)),
+            Span::styled("(/) Type something", fg(OVERLAY0)),
+        ])
+    };
+    f.render_widget(Paragraph::new(search), Rect { y: inner.y + 2, height: 1, ..inner });
+    app.hits.list = area;
+    app.hits.search = Rect { y: inner.y + 2, height: 1, ..inner };
+
+    let table_area = Rect { y: inner.y + 3, height: inner.height - 3, ..inner };
+    app.list_height = table_area.height as usize;
+    if vis.is_empty() {
+        f.render_widget(
+            Paragraph::new(Line::styled("No issues match", fg(OVERLAY0))).alignment(Alignment::Center),
+            Rect { y: table_area.y + 1, height: 1, ..table_area },
+        );
+        return;
+    }
+
+    let show_ms = app.filter_of(Focus::Milestones) == Filt::Any;
+    let p = app.project.as_ref().unwrap();
+    // Items currently gliding (drawn on top later; their slot stays empty).
+    let anim_t = app
+        .anim
+        .as_ref()
+        .map(|a| a.start.elapsed().as_secs_f32() / ANIM_DURATION.as_secs_f32())
+        .filter(|t| *t < 1.0);
+    let flying: Vec<(String, i32)> = match (anim_t, &app.anim) {
+        (Some(_), Some(a)) => a.items.clone(),
+        _ => vec![],
+    };
+    // Landed: highlight fading out (k = 1 → 0).
+    let landed: Option<(f32, &Vec<(String, i32)>)> = app.anim.as_ref().and_then(|a| {
+        let since = a.start.elapsed().checked_sub(ANIM_DURATION)?;
+        let k = 1.0 - since.as_secs_f32() / LAND_FADE.as_secs_f32();
+        (k > 0.0).then_some((k * k, &a.items))
+    });
+    let rows: Vec<Row> = vis
+        .iter()
+        .map(|&r| match r {
+            RowRef::Item(i) if !flying.iter().any(|(id, _)| *id == p.items[i].id) => {
+                let row = item_row(app, &p.items[i], show_ms);
+                match landed {
+                    Some((k, ids)) if ids.iter().any(|(id, _)| *id == p.items[i].id) => {
+                        row.style(Style::default().bg(blend(LAVENDER, BASE, MOVE_GLOW * k)))
+                    }
+                    _ => row,
+                }
+            }
+            _ => Row::new(vec![Cell::from("")]),
+        })
+        .collect();
+
+    // Title gets the space; labels only show while the title keeps >= 40 columns.
+    let fixed = 1 + 1 + 5 + 11 + 3 + if show_ms { 8 } else { 0 } + 8;
+    let labels_w = (table_area.width as i32 - fixed - 40).clamp(0, 18) as u16;
+    let labels_w = if labels_w < 8 { 0 } else { labels_w };
+    let mut widths = vec![
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Length(5),
+        Constraint::Fill(1),
+        Constraint::Length(labels_w),
+        Constraint::Length(11),
+        Constraint::Length(3),
+    ];
+    if show_ms {
+        widths.push(Constraint::Length(8));
+    }
+    let table = Table::new(rows, widths.clone())
+        .column_spacing(1)
+        .row_highlight_style(Style::default().bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) }));
+    let mut st = TableState::default()
+        .with_offset(app.list_offset)
+        .with_selected(Some(app.list_cursor));
+    f.render_stateful_widget(table, table_area, &mut st);
+    app.list_offset = st.offset();
+    // Gliding items: ease-out from old to new screen row.
+    if let Some(t) = anim_t {
+        let e = 1.0 - (1.0 - t).powi(3);
+        let p = app.project.as_ref().unwrap();
+        for (id, old_y) in &flying {
+            let Some(new_idx) = vis.iter().position(|r| matches!(r, RowRef::Item(i) if p.items[*i].id == *id)) else {
+                continue;
+            };
+            // Off-screen targets: glide to just past the visible edge over the full
+            // duration instead of leaving the screen within a frame or two.
+            let new_y = (new_idx as i32 - app.list_offset as i32).clamp(0, table_area.height as i32 - 1);
+            let y = (*old_y as f32 + (new_y - old_y) as f32 * e).round() as i32;
+            if y < 0 || y >= table_area.height as i32 {
+                continue;
+            }
+            let Some(it) = p.items.iter().find(|i| i.id == *id) else { continue };
+            let r = Rect { y: table_area.y + y as u16, height: 1, ..table_area };
+            f.render_widget(Clear, r);
+            f.render_widget(
+                Table::new(vec![item_row(app, it, show_ms)], widths.clone())
+                    .column_spacing(1)
+                    .style(Style::default().bg(blend(LAVENDER, BASE, MOVE_GLOW))),
+                r,
+            );
+        }
+    }
+    // Scrollbar on the right border of the list frame (only when it overflows).
+    let total = vis.len();
+    let view = table_area.height as usize;
+    if total > view {
+        let mut sb = ScrollbarState::new(total.saturating_sub(view))
+            .position(app.list_offset)
+            .viewport_content_length(view);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(fg(border))
+                .thumb_style(fg(if focused { LAVENDER } else { OVERLAY0 })),
+            Rect { y: table_area.y, height: table_area.height, ..area },
+            &mut sb,
+        );
+    }
+    app.hits.table = table_area;
+    // Separator rows: a full-width numbered line with the group name.
+    let mut group = 0;
+    for (k, r) in vis.iter().enumerate() {
+        let RowRef::Sep(sid) = r else { continue };
+        group += 1;
+        if k < app.list_offset || k >= app.list_offset + table_area.height as usize {
+            continue;
+        }
+        let name = app.sep(*sid).map(|s| clean(&s.name)).unwrap_or_default();
+        let y = table_area.y + (k - app.list_offset) as u16;
+        let w = table_area.width as usize;
+        let label = if name.is_empty() { String::new() } else { format!(" {name} ") };
+        let num = format!("{group} ");
+        let line = Line::from(vec![
+            Span::styled(num.clone(), fg(PEACH).bold()),
+            Span::styled("──", fg(OVERLAY0)),
+            Span::styled(label.clone(), fg(YELLOW).bold()),
+            Span::styled("─".repeat(w.saturating_sub(2 + num.width() + label.width())), fg(OVERLAY0)),
+        ]);
+        let mut style = Style::default();
+        if k == app.list_cursor {
+            style = style.bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) });
+        }
+        f.render_widget(Paragraph::new(line).style(style), Rect { y, height: 1, ..table_area });
+    }
+    // Drop indicator while dragging a row
+    if let Some(d) = &app.drag {
+        if let Some(over) = d.over.filter(|&o| o != d.from_row) {
+            if over >= app.list_offset && over < app.list_offset + table_area.height as usize {
+                let y = table_area.y + (over - app.list_offset) as u16;
+                let below = over > d.from_row;
+                let r = Rect { y, height: 1, ..table_area };
+                f.buffer_mut().set_style(r, Style::default().bg(SURFACE1));
+                let mark = if below { "▼" } else { "▲" };
+                f.render_widget(Paragraph::new(Span::styled(mark, fg(LAVENDER).bold())), Rect { width: 1, ..r });
+            }
+        }
+    }
+}
+
+// ───────────────────────── detail ─────────────────────────
+
+fn inline(s: &str, base: Style) -> Vec<Span<'static>> {
+    let ic = icons();
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut rest = s;
+    macro_rules! flush {
+        () => {
+            if !buf.is_empty() {
+                out.push(Span::styled(std::mem::take(&mut buf), base));
+            }
+        };
+    }
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix('`') {
+            if let Some(end) = r.find('`') {
+                flush!();
+                out.push(Span::styled(r[..end].to_string(), base.fg(PEACH)));
+                rest = &r[end + 1..];
+                continue;
+            }
+        }
+        if let Some(r) = rest.strip_prefix("**") {
+            if let Some(end) = r.find("**") {
+                flush!();
+                out.push(Span::styled(r[..end].to_string(), base.bold()));
+                rest = &r[end + 2..];
+                continue;
+            }
+        }
+        let img = rest.starts_with("![");
+        if img || rest.starts_with('[') {
+            let start = if img { 2 } else { 1 };
+            if let Some(close) = rest.find("](") {
+                if let Some(end) = rest[close..].find(')') {
+                    let text = &rest[start..close];
+                    if !text.contains('[') {
+                        flush!();
+                        if img {
+                            let alt = if text.is_empty() { "image" } else { text };
+                            out.push(Span::styled(format!("{} {alt}", ic.image), base.fg(TEAL)));
+                        } else {
+                            out.push(Span::styled(text.to_string(), base.fg(SAPPHIRE).underlined()));
+                        }
+                        rest = &rest[close + end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        if rest.starts_with("<img") {
+            if let Some(end) = rest.find('>') {
+                flush!();
+                out.push(Span::styled(format!("{} image", ic.image), base.fg(TEAL)));
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        buf.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
+    flush!();
+    out
+}
+
+pub fn markdown(body: &str) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let (mut in_code, mut in_comment) = (false, false);
+    let body = clean(&body.replace("\r\n", "\n"));
+    for l in body.lines() {
+        let t = l.trim_start();
+        if in_comment {
+            if l.contains("-->") {
+                in_comment = false;
+            }
+            continue;
+        }
+        if t.starts_with("<!--") {
+            in_comment = !l.contains("-->");
+            continue;
+        }
+        if t.starts_with("```") {
+            in_code = !in_code;
+            out.push(Line::styled(format!("  {}", "╌".repeat(20)), fg(SURFACE1)));
+            continue;
+        }
+        if in_code {
+            out.push(Line::styled(format!("  {l}"), fg(PEACH)));
+            continue;
+        }
+        let indent = " ".repeat(l.len() - t.len());
+        let base = fg(TEXT);
+        if t.starts_with('#') {
+            let h = t.trim_start_matches('#').trim();
+            out.push(Line::from(inline(h, fg(BLUE).bold())));
+        } else if let Some(r) = t.strip_prefix("- [ ] ").or_else(|| t.strip_prefix("* [ ] ")) {
+            let mut s = vec![Span::raw(indent), Span::styled("☐ ", fg(OVERLAY0))];
+            s.extend(inline(r, base));
+            out.push(Line::from(s));
+        } else if let Some(r) = t
+            .strip_prefix("- [x] ")
+            .or_else(|| t.strip_prefix("- [X] "))
+            .or_else(|| t.strip_prefix("* [x] "))
+        {
+            let mut s = vec![Span::raw(indent), Span::styled("☑ ", fg(GREEN))];
+            s.extend(inline(r, fg(SUBTEXT)));
+            out.push(Line::from(s));
+        } else if let Some(r) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            let mut s = vec![Span::raw(indent), Span::styled("• ", fg(LAVENDER))];
+            s.extend(inline(r, base));
+            out.push(Line::from(s));
+        } else if let Some(r) = t.strip_prefix('>') {
+            let mut s = vec![Span::styled("▎ ", fg(SURFACE1))];
+            s.extend(inline(r.trim_start(), fg(SUBTEXT).italic()));
+            out.push(Line::from(s));
+        } else {
+            let mut s = vec![Span::raw(indent)];
+            s.extend(inline(t, base));
+            out.push(Line::from(s));
+        }
+    }
+    // collapse runs of blank lines
+    let mut res: Vec<Line> = Vec::new();
+    for l in out {
+        let blank = l.width() == 0 || l.spans.iter().all(|s| s.content.trim().is_empty());
+        let prev_blank = res
+            .last()
+            .map_or(true, |p| p.width() == 0 || p.spans.iter().all(|s| s.content.trim().is_empty()));
+        if !(blank && prev_blank) {
+            res.push(l);
+        }
+    }
+    res
+}
+
+fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
+    let ic = icons();
+    let focused = app.focus == Focus::Detail;
+    // Frameless: a sidebar-style header line, content below.
+    let area = Rect { x: area.x + 2, width: area.width.saturating_sub(3), ..area };
+    let num = app
+        .focused()
+        .map(|it| it.number.map(|n| format!("#{n}")).unwrap_or_else(|| "draft".into()))
+        .unwrap_or_default();
+    let head = format!("{num} ");
+    let tail = " 5";
+    let fill = (area.width as usize).saturating_sub(head.width() + tail.width());
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(head, if focused { fg(LAVENDER).bold() } else { fg(BLUE) }),
+            Span::styled("─".repeat(fill), fg(if focused { LAVENDER } else { SURFACE1 })),
+            Span::styled(tail, fg(if focused { LAVENDER } else { OVERLAY0 })),
+        ])),
+        Rect { height: 1, ..area },
+    );
+    let Some(it) = app.focused() else { return };
+    let inner = Rect { y: area.y + 2, height: area.height.saturating_sub(2), ..area };
+
+    let (icon, icol) = item_icon(it);
+    let w = inner.width as usize;
+    let mut lines: Vec<Line> = vec![
+        Line::from(vec![
+            Span::styled(format!("{icon} "), fg(icol)),
+            Span::styled(clean(&it.title), fg(TEXT).bold()),
+        ]),
+        Line::raw(""),
+    ];
+    let key = |k: &str| Span::styled(format!("{k:<11}"), fg(OVERLAY0));
+    let state = match (it.closed, it.state_reason.as_deref()) {
+        (false, _) => ("Open".to_string(), GREEN),
+        (true, Some(r)) => (format!("Closed ({})", r.to_lowercase().replace('_', " ")), MAUVE),
+        (true, None) => ("Closed".into(), MAUVE),
+    };
+    lines.push(Line::from(vec![key("State"), Span::styled(state.0, fg(state.1))]));
+    lines.push(Line::from(vec![
+        key("Status"),
+        Span::styled(
+            it.status.clone().map(|s| format!("● {s}")).unwrap_or("—".into()),
+            fg(status_color(it.status.as_deref())),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        key("Size"),
+        Span::styled(
+            it.size.clone().unwrap_or("—".into()),
+            fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        key("Milestone"),
+        Span::styled(clean(&it.milestone.clone().unwrap_or("—".into())), fg(BLUE)),
+    ]));
+    let mut ls = vec![key("Labels")];
+    if it.labels.is_empty() {
+        ls.push(Span::styled("—", fg(OVERLAY0)));
+    } else {
+        ls.extend(label_spans(&it.labels));
+    }
+    lines.push(Line::from(ls));
+    if !it.assignees.is_empty() {
+        lines.push(Line::from(vec![
+            key("Assignees"),
+            Span::styled(it.assignees.iter().map(|a| format!("@{a}")).collect::<Vec<_>>().join(" "), fg(TEAL)),
+        ]));
+    }
+    if let Some(a) = &it.author {
+        lines.push(Line::from(vec![key("Author"), Span::styled(format!("@{a}"), fg(SUBTEXT))]));
+    }
+    if let Some((n, t)) = &it.parent {
+        lines.push(Line::from(vec![
+            key("Parent"),
+            Span::styled(format!("#{n} "), fg(OVERLAY0)),
+            Span::styled(t.clone(), fg(SUBTEXT)),
+        ]));
+    }
+    if let Some((done, total)) = it.sub_issues {
+        let bar_w = 10usize;
+        let filled = (done as usize * bar_w) / total.max(1) as usize;
+        lines.push(Line::from(vec![
+            key("Sub-issues"),
+            Span::styled("■".repeat(filled), fg(GREEN)),
+            Span::styled("■".repeat(bar_w - filled), fg(SURFACE1)),
+            Span::styled(format!(" {done}/{total}"), fg(SUBTEXT)),
+        ]));
+    }
+    lines.push(Line::from(vec![
+        key("Updated"),
+        Span::styled(it.updated_at.get(..10).unwrap_or("").to_string(), fg(SUBTEXT)),
+        Span::styled("  created ", fg(OVERLAY0)),
+        Span::styled(it.created_at.get(..10).unwrap_or("").to_string(), fg(SUBTEXT)),
+    ]));
+    lines.push(Line::styled("─".repeat(w), fg(SURFACE1)));
+    if it.body.trim().is_empty() {
+        lines.push(Line::styled("No description.", fg(OVERLAY0).italic()));
+    } else {
+        lines.extend(markdown(&it.body));
+    }
+
+    if it.comment_count > 0 {
+        let head = format!(" {} Comments ({}) ", ic.comment, it.comment_count);
+        lines.push(Line::raw(""));
+        lines.push(Line::from(vec![
+            Span::styled("──", fg(SURFACE1)),
+            Span::styled(head.clone(), fg(BLUE).bold()),
+            Span::styled("─".repeat(w.saturating_sub(head.width() + 2)), fg(SURFACE1)),
+        ]));
+        match app.comments.get(&it.id) {
+            None | Some(CommentState::Loading) => lines.push(Line::styled("loading…", fg(OVERLAY0).italic())),
+            Some(CommentState::Failed(e)) => lines.push(Line::styled(format!("failed: {e}"), fg(RED))),
+            Some(CommentState::Loaded(cs)) => {
+                for c in cs {
+                    lines.push(Line::raw(""));
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("@{}", c.author), fg(TEAL).bold()),
+                        Span::styled(format!("  {}", c.created_at.get(..10).unwrap_or("")), fg(OVERLAY0)),
+                    ]));
+                    lines.extend(markdown(&c.body));
+                }
+            }
+        }
+    }
+
+    f.render_widget(
+        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)),
+        inner,
+    );
+}
+
+// ───────────────────────── footer / popups ─────────────────────────
+
+fn ago(t: std::time::Instant) -> String {
+    let s = t.elapsed().as_secs();
+    if s < 60 {
+        format!("{s}s ago")
+    } else {
+        format!("{}m ago", s / 60)
+    }
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    f.render_widget(Block::default().style(Style::default().bg(MANTLE)), area);
+    let hints: &[(&str, &str)] = if let Some(ip) = &app.input {
+        if ip.kind == InputKind::Body {
+            &[("ctrl-enter/ctrl-s", "save"), ("enter", "newline"), ("ctrl-e", "$EDITOR"), ("pgup/pgdn", "scroll"), ("esc", "cancel")]
+        } else if ip.kind == InputKind::Comment {
+            if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+                &[("ctrl-enter", "send"), ("enter", "newline"), ("ctrl-e", "$EDITOR"), ("esc", "cancel")]
+            } else {
+                &[("alt-enter/ctrl-s", "send"), ("enter", "newline"), ("ctrl-e", "$EDITOR"), ("esc", "cancel")]
+            }
+        } else {
+            &[("enter", "save"), ("ctrl-u", "clear"), ("esc", "cancel")]
+        }
+    } else if app.popup.as_ref().is_some_and(|p| p.multi()) {
+        &[("type", "filter"), ("↑↓", "move"), ("space", "toggle"), ("enter", "apply"), ("esc", "cancel")]
+    } else if app.popup.is_some() {
+        &[("type", "filter"), ("↑↓", "move"), ("enter", "apply"), ("esc", "cancel")]
+    } else if app.group_prefix {
+        &[("0-9", "move to group"), ("jk", "pick"), ("enter", "move"), ("esc", "cancel")]
+    } else if app.search_active {
+        &[("type", "search"), ("enter", "done"), ("esc", "clear")]
+    } else if app.focus == Focus::Milestones {
+        &[("jk", "filter"), ("n", "new milestone"), ("d", "mark done/reopen"), ("enter", "list"), ("/", "search"), ("?", "help"), ("q", "quit")]
+    } else if SIDEBAR.contains(&app.focus) {
+        &[("jk", "filter"), ("enter", "list"), ("1-4", "panels"), ("/", "search"), ("?", "help"), ("q", "quit")]
+    } else {
+        &[
+            ("spc", "select"),
+            ("JK", "reorder"),
+            ("d/D", "done"),
+            ("x", "not planned"),
+            ("m/M", "milestone"),
+            ("t", "labels"),
+            ("s", "status"),
+            ("z", "size"),
+            ("r", "rename"),
+            ("c", "comment"),
+            ("C", "copy"),
+            ("e", "edit"),
+            ("u", "undo"),
+            ("?", "help"),
+        ]
+    };
+    let mut spans = vec![Span::raw(" ")];
+    for (k, d) in hints {
+        spans.push(Span::styled(*k, fg(LAVENDER).bold()));
+        spans.push(Span::styled(format!(" {d}  "), fg(OVERLAY0)));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
+
+    let right = if app.loading {
+        Span::styled("⟳ loading… ", fg(YELLOW))
+    } else if app.pending > 0 {
+        Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))
+    } else if let Some(t) = app.last_loaded {
+        Span::styled(format!("✓ synced {} ", ago(t)), fg(OVERLAY0))
+    } else {
+        Span::styled("cached ", fg(OVERLAY0))
+    };
+    let w = right.width() as u16;
+    if w < area.width {
+        let r = Rect { x: area.x + area.width - w, width: w, ..area };
+        f.render_widget(Clear, r);
+        f.render_widget(Paragraph::new(right).style(Style::default().bg(MANTLE)), r);
+    }
+}
+
+fn centered(area: Rect, w: u16, h: u16) -> Rect {
+    let w = w.min(area.width);
+    let h = h.min(area.height);
+    Rect { x: area.x + (area.width - w) / 2, y: area.y + (area.height - h) / 3, width: w, height: h }
+}
+
+fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
+    let ic = icons();
+    let Some(pp) = &app.popup else { return };
+    let vis = pp.visible();
+    let is_confirm = pp.kind == PopupKind::CloseMilestone;
+    let h = if is_confirm { pp.options.len() as u16 + 2 } else { (pp.options.len() as u16 + 4).clamp(6, 22) };
+    let miller = pp.kind == PopupKind::Milestone;
+    let r = centered(area, if is_confirm { 60 } else if miller { 78 } else { 44 }, h);
+    f.render_widget(Clear, r);
+    let hint = if pp.multi() {
+        "space toggle · enter apply"
+    } else if miller && pp.col == 1 {
+        "jk/0-9 group · ← back · enter apply"
+    } else if miller {
+        "→ pick group · enter apply · esc cancel"
+    } else {
+        "enter apply · esc cancel"
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(LAVENDER))
+        .style(Style::default().bg(BASE))
+        .title(Line::styled(format!(" {} ", pp.title), fg(BLUE).bold()))
+        .title_bottom(segs(&[(hint.into(), OVERLAY0)], LAVENDER));
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let search = Line::from(vec![
+        Span::styled(format!(" {} ", ic.search), fg(GREEN)),
+        if pp.filter.is_empty() {
+            Span::styled("type to filter", fg(OVERLAY0))
+        } else {
+            Span::styled(pp.filter.clone(), fg(TEXT))
+        },
+        Span::styled("▏", fg(LAVENDER)),
+    ]);
+    let confirm = pp.kind == PopupKind::CloseMilestone;
+    if !confirm {
+        f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });
+        rule(f, r, inner.y + 1, true);
+    }
+    let items: Vec<ListItem> = vis
+        .iter()
+        .map(|&i| {
+            let o = &pp.options[i];
+            let mut s = vec![Span::raw(" ")];
+            if pp.multi() {
+                s.push(Span::styled(
+                    if o.checked { "▣ " } else { "□ " },
+                    fg(if o.checked { GREEN } else { OVERLAY0 }),
+                ));
+            }
+            s.push(Span::styled(clean(&o.name), fg(o.color)));
+            ListItem::new(Line::from(s))
+        })
+        .collect();
+    let mut st = ListState::default()
+        .with_offset(app.popup_offset)
+        .with_selected(if vis.is_empty() { None } else { Some(pp.cursor) });
+    let top = if confirm { 0 } else { 2 };
+    let mut lr = Rect { y: inner.y + top, height: inner.height.saturating_sub(top), ..inner };
+    if miller {
+        let left_w = 34.min(lr.width);
+        let gr = Rect { x: lr.x + left_w + 1, width: lr.width.saturating_sub(left_w + 1), ..lr };
+        lr.width = left_w;
+        // divider
+        for y in gr.y..gr.y + gr.height {
+            f.render_widget(Paragraph::new(Span::styled("│", fg(SURFACE1))), Rect { x: gr.x - 1, y, width: 1, height: 1 });
+        }
+        if let Some(&i) = vis.get(pp.cursor) {
+            let value = pp.options[i].value.clone();
+            let groups = app.milestone_groups(&value, &pp.targets);
+            let gw = gr.width as usize;
+            let active = pp.col == 1;
+            let mut lines = vec![{
+                let sel = pp.gcursor == 0;
+                Line::from(Span::styled(" keep position", fg(if sel { TEXT } else { OVERLAY0 }).italic()))
+                    .style(if sel { Style::default().bg(if active { SURFACE0 } else { MANTLE }) } else { Style::default() })
+            }];
+            for (n, name, count) in &groups {
+                let label = if *n == 0 { "(no group)".to_string() } else if name.is_empty() { format!("Group {n}") } else { clean(name) };
+                let key = if *n <= 9 { format!(" {n} ") } else { "   ".into() };
+                let cnt = count.to_string();
+                let label = trunc(&label, gw.saturating_sub(key.width() + cnt.width() + 3));
+                let pad = gw.saturating_sub(key.width() + 1 + label.width() + cnt.width() + 1);
+                let sel = pp.gcursor == n + 1;
+                let mut l = Line::from(vec![
+                    Span::styled(key, fg(if active { PEACH } else { OVERLAY0 }).bold()),
+                    Span::raw(" "),
+                    Span::styled(label, if *n == 0 { fg(SUBTEXT) } else { fg(YELLOW) }),
+                    Span::raw(" ".repeat(pad)),
+                    Span::styled(cnt, fg(OVERLAY0)),
+                ]);
+                if sel {
+                    l = l.style(Style::default().bg(SURFACE0).bold());
+                }
+                lines.push(l);
+            }
+            // keep the selected group visible
+            let skip = pp.gcursor.saturating_sub(gr.height as usize - 1);
+            f.render_widget(Paragraph::new(lines.into_iter().skip(skip).collect::<Vec<_>>()), gr);
+        }
+    }
+    let left_hl = if miller && pp.col == 1 { Style::default().bg(MANTLE).bold() } else { Style::default().bg(SURFACE0).bold() };
+    f.render_stateful_widget(List::new(items).highlight_style(left_hl), lr, &mut st);
+    app.popup_offset = st.offset();
+    app.hits.popup = r;
+    app.hits.popup_list = lr;
+}
+
+fn draw_help(f: &mut Frame, area: Rect) {
+    let keys: &[(&str, &str)] = &[
+        ("", "Navigation"),
+        ("1 2 3 4", "Milestones / Status / State / Labels (again: list)"),
+        ("0  5", "Issue list / detail panel"),
+        ("tab  h l", "Cycle / move between panels"),
+        ("j k  g G", "Move, top, bottom"),
+        ("ctrl-d/u", "Half page down / up"),
+        ("/", "Search (title, #, labels, people)"),
+        ("", "Selection"),
+        ("space", "Toggle select (and move down); on a separator: its group"),
+        ("V", "Select / unselect all visible"),
+        ("esc", "Clear selection, then search"),
+        ("", "Actions (apply to selection or focused)"),
+        ("J K  shift-↓↑", "Move issue / separator down / up"),
+        ("ctrl-kj ctrl-↑↓", "Move to top / bottom of its group"),
+        ("ctrl-k/j (sep)", "On a separator: move the whole group up / down"),
+        ("-", "Insert separator above (on a separator: remove it)"),
+        ("r  x", "On a separator: rename / remove it"),
+        ("! @ # …", "Move to group 1, 2, 3… (end if above, top if below)"),
+        (", 0-9", "Same on any layout, with a group picker"),
+        ("d", "Done: close completed + Status Done (again: reopen)"),
+        ("D", "Done in milestone: pick a milestone, then mark as done"),
+        ("x", "Not planned: close + Status Closed (again: reopen)"),
+        ("m", "Set milestone (→ pick a group in it)"),
+        ("M  >  <", "Next / next / previous open milestone"),
+        ("t", "Labels"),
+        ("s  z", "Status / Size"),
+        ("r", "Rename (edit title inline)"),
+        ("c", "Comment (ctrl/alt-enter or ctrl-s sends)"),
+        ("e", "Edit description inline (ctrl-s save, ctrl-e $EDITOR)"),
+        ("E", "Edit title & description in $EDITOR"),
+        ("C", "Copy as markdown (incl. loaded comments)"),
+        ("y  o", "Copy URL / open in browser"),
+        ("u", "Undo last action"),
+        ("d (sidebar)", "On a milestone: mark as done / reopen"),
+        ("n (sidebar)", "In Milestones: create a new milestone"),
+        ("R", "Refresh from GitHub"),
+        ("q", "Quit"),
+        ("", "Mouse"),
+        ("click", "Pick filter / issue / popup entry"),
+        ("ctrl-click", "Toggle selection (or click the ● column)"),
+        ("drag", "Drag an issue up/down to reorder"),
+        ("wheel", "Move in lists, scroll the detail"),
+    ];
+    let lines: Vec<Line> = keys
+        .iter()
+        .map(|(k, d)| {
+            if k.is_empty() {
+                Line::styled(format!(" {d}"), fg(BLUE).bold())
+            } else {
+                Line::from(vec![
+                    Span::styled(format!("   {k:<17}"), fg(LAVENDER).bold()),
+                    Span::styled(d.to_string(), fg(SUBTEXT)),
+                ])
+            }
+        })
+        .collect();
+    let r = centered(area, 74, lines.len() as u16 + 2);
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(fg(LAVENDER))
+                .style(Style::default().bg(BASE))
+                .title(Line::styled(" Keys ", fg(BLUE).bold()))
+                .title_bottom(segs(&[("any key to close".into(), OVERLAY0)], LAVENDER)),
+        ),
+        r,
+    );
+}
+
+/// Small notification box in the bottom-right corner, above the footer.
+fn draw_toast(f: &mut Frame, area: Rect, app: &App) {
+    let Some((msg, err, _)) = &app.message else { return };
+    let (icon, color) = if *err { ("✗", RED) } else { ("✓", GREEN) };
+    let max_w = area.width.saturating_sub(4).min(70) as usize;
+    let text = trunc(msg, max_w.saturating_sub(6));
+    let w = (text.width() + 6) as u16;
+    if area.height < 4 || w > area.width {
+        return;
+    }
+    let r = Rect { x: area.x + area.width - w - 1, y: area.y + area.height - 4, width: w, height: 3 };
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled(format!(" {icon} "), fg(color).bold()),
+            Span::styled(text, fg(TEXT)),
+        ]))
+        .block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(fg(color))
+                .style(Style::default().bg(MANTLE)),
+        ),
+        r,
+    );
+}
+
+fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
+    let Some(ip) = app.input.as_ref() else { return };
+    let comment = ip.kind == InputKind::Comment;
+    let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
+    let w = area.width.saturating_sub(4).min(76);
+    let h = if comment { 12 } else { 4 };
+    let r = centered(area, w, h);
+    // inner text width: borders (2) + left pad (1) + room for the end-of-line cursor (1)
+    let width = (w as usize).saturating_sub(4).max(1);
+    let view = (h as usize).saturating_sub(2);
+    let chars = &ip.input.chars;
+    let cursor = ip.input.cursor;
+    let mut lines: Vec<Line> = Vec::new();
+    if chars.is_empty() && comment {
+        lines.push(Line::from(vec![
+            Span::raw(" "),
+            Span::styled(" ", cursor_style),
+            Span::styled("Write a comment… (markdown)", fg(OVERLAY0)),
+        ]));
+    } else {
+        let rows = wrap_rows(chars, width);
+        let cur_row = rows
+            .iter()
+            .position(|&(s, e, last)| s <= cursor && (cursor < e || (cursor == e && last)))
+            .unwrap_or(0);
+        if cur_row < app.editor_scroll {
+            app.editor_scroll = cur_row;
+        } else if cur_row >= app.editor_scroll + view {
+            app.editor_scroll = cur_row + 1 - view;
+        }
+        for (row, &(s, e, _)) in rows.iter().enumerate().skip(app.editor_scroll).take(view) {
+            let mut spans = vec![Span::raw(" ")];
+            if row == cur_row {
+                spans.push(Span::styled(chars[s..cursor].iter().collect::<String>(), fg(TEXT)));
+                if cursor < e {
+                    spans.push(Span::styled(chars[cursor].to_string(), cursor_style));
+                    spans.push(Span::styled(chars[cursor + 1..e].iter().collect::<String>(), fg(TEXT)));
+                } else {
+                    spans.push(Span::styled(" ", cursor_style));
+                }
+            } else {
+                spans.push(Span::styled(chars[s..e].iter().collect::<String>(), fg(TEXT)));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
+    app.input_wrap = width;
+    let ip = app.input.as_ref().unwrap();
+    let hint = match ip.kind {
+        InputKind::Comment if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) => {
+            "ctrl-enter send · enter newline · ctrl-e editor"
+        }
+        InputKind::Comment => "alt-enter / ctrl-s send · enter newline · ctrl-e editor",
+        InputKind::NewMilestone => "enter next · esc cancel",
+        InputKind::MilestoneDue => "YYYY-MM-DD or empty · enter create",
+        InputKind::Rename => "enter save · esc cancel",
+        InputKind::Separator => "enter save (empty = plain line) · esc cancel",
+        InputKind::Body => "",
+    };
+    f.render_widget(Clear, r);
+    f.render_widget(
+        Paragraph::new(lines).block(
+            Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(fg(LAVENDER))
+                .style(Style::default().bg(BASE))
+                .title(Line::styled(format!(" {} ", ip.title), fg(BLUE).bold()))
+                .title_bottom(segs(&[(hint.into(), OVERLAY0)], LAVENDER)),
+        ),
+        r,
+    );
+}
+
+/// Line style for the inline markdown editor.
+#[derive(Clone, Copy)]
+enum MdKind {
+    Normal,
+    Heading,
+    Code,
+    Quote,
+    Comment,
+}
+
+fn md_style(k: MdKind) -> Style {
+    match k {
+        MdKind::Normal => fg(TEXT),
+        MdKind::Heading => fg(LAVENDER).bold(),
+        MdKind::Code => fg(PEACH),
+        MdKind::Quote => fg(SUBTEXT).italic(),
+        MdKind::Comment => fg(OVERLAY0),
+    }
+}
+
+/// Full-size inline editor for an issue description (soft-wrapped, scrolling).
+fn draw_editor(f: &mut Frame, area: Rect, app: &mut App) {
+    let Some(ip) = app.input.as_ref() else { return };
+    let r = Rect {
+        x: area.x + 2,
+        y: area.y + 1,
+        width: area.width.saturating_sub(4),
+        height: area.height.saturating_sub(2),
+    };
+    if r.width < 20 || r.height < 5 {
+        return;
+    }
+    let hint = if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) {
+        "ctrl-enter save · ctrl-e $EDITOR · esc cancel"
+    } else {
+        "ctrl-s / alt-enter save · ctrl-e $EDITOR · esc cancel"
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(LAVENDER))
+        .style(Style::default().bg(BASE))
+        .title(Line::styled(format!(" {} ", trunc(&ip.title, r.width as usize - 6)), fg(BLUE).bold()))
+        .title_bottom(segs(&[(hint.into(), OVERLAY0)], LAVENDER));
+    f.render_widget(Clear, r);
+    let inner = block.inner(r);
+    f.render_widget(block, r);
+    let inner = Rect { x: inner.x + 1, width: inner.width.saturating_sub(2), ..inner };
+    let width = (inner.width as usize).saturating_sub(1).max(1);
+    let chars = &ip.input.chars;
+    let cursor = ip.input.cursor;
+
+    // Visual (wrapped) lines with a markdown kind per logical line.
+    app.input_wrap = width;
+    let (mut in_code, mut in_comment) = (false, false);
+    let mut kind = MdKind::Normal;
+    let segs_v: Vec<(usize, usize, bool, MdKind)> = wrap_rows(chars, width)
+        .into_iter()
+        .map(|(s, e, last)| {
+            if s == 0 || chars[s - 1] == '\n' {
+                let end = (s..chars.len()).find(|&i| chars[i] == '\n').unwrap_or(chars.len());
+                let line: String = chars[s..end].iter().collect();
+                let t = line.trim_start();
+                kind = if in_comment || t.starts_with("<!--") {
+                    in_comment = !line.contains("-->");
+                    MdKind::Comment
+                } else if t.starts_with("```") {
+                    in_code = !in_code;
+                    MdKind::Code
+                } else if in_code {
+                    MdKind::Code
+                } else if t.starts_with('#') {
+                    MdKind::Heading
+                } else if t.starts_with('>') {
+                    MdKind::Quote
+                } else {
+                    MdKind::Normal
+                };
+            }
+            (s, e, last, kind)
+        })
+        .collect();
+
+    let cur_row = segs_v
+        .iter()
+        .position(|&(s, e, last, _)| s <= cursor && (cursor < e || (cursor == e && last)))
+        .unwrap_or(0);
+    let h = inner.height as usize;
+    app.editor_height = h;
+    if cur_row < app.editor_scroll {
+        app.editor_scroll = cur_row;
+    } else if cur_row >= app.editor_scroll + h {
+        app.editor_scroll = cur_row + 1 - h;
+    }
+    let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
+    let lines: Vec<Line> = segs_v
+        .iter()
+        .enumerate()
+        .skip(app.editor_scroll)
+        .take(h)
+        .map(|(row, &(s, e, _, kind))| {
+            let style = md_style(kind);
+            let mut spans: Vec<Span> = Vec::new();
+            if row == cur_row {
+                let before: String = chars[s..cursor.max(s).min(e)].iter().collect();
+                spans.push(Span::styled(before, style));
+                if cursor < e {
+                    spans.push(Span::styled(chars[cursor].to_string(), cursor_style));
+                    spans.push(Span::styled(chars[cursor + 1..e].iter().collect::<String>(), style));
+                } else {
+                    spans.push(Span::styled(" ", cursor_style));
+                }
+            } else {
+                spans.push(Span::styled(chars[s..e].iter().collect::<String>(), style));
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+    // scroll indicator
+    if segs_v.len() > h {
+        let mut sb = ScrollbarState::new(segs_v.len().saturating_sub(h))
+            .position(app.editor_scroll)
+            .viewport_content_length(h);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_symbol("┃")
+                .track_style(fg(LAVENDER))
+                .thumb_style(fg(TEXT)),
+            Rect { y: r.y + 1, height: r.height.saturating_sub(2), ..r },
+            &mut sb,
+        );
+    }
+}
+
+/// Group picker shown after `,` (in the detail panel area, or as a popup).
+fn draw_group_picker(f: &mut Frame, area: Rect, app: &App, in_panel: bool) {
+    let groups = app.groups();
+    let who = if app.selected.is_empty() {
+        app.focused().and_then(|i| i.number).map(|n| format!("#{n}")).unwrap_or_default()
+    } else {
+        format!("{} issues", app.selected.len())
+    };
+    f.render_widget(Clear, area);
+    let (inner, w) = if in_panel {
+        let a = Rect { x: area.x + 2, width: area.width.saturating_sub(3), ..area };
+        f.render_widget(Block::default().style(Style::default().bg(BASE)), area);
+        let head = format!("Move {who} to … ");
+        let fill = (a.width as usize).saturating_sub(head.width() + 2);
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::styled(head, fg(LAVENDER).bold()),
+                Span::styled("─".repeat(fill), fg(LAVENDER)),
+                Span::styled(" ,", fg(LAVENDER)),
+            ])),
+            Rect { height: 1, ..a },
+        );
+        (Rect { y: a.y + 2, height: a.height.saturating_sub(2), ..a }, a.width as usize)
+    } else {
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(fg(LAVENDER))
+            .style(Style::default().bg(BASE))
+            .title(Line::styled(format!(" Move {who} to … "), fg(BLUE).bold()));
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        (inner, inner.width as usize)
+    };
+    let mut lines: Vec<Line> = Vec::new();
+    for (n, name, count) in &groups {
+        let label = if *n == 0 {
+            "(no group)".to_string()
+        } else if name.is_empty() {
+            format!("Group {n}")
+        } else {
+            clean(name)
+        };
+        let key = if *n <= 9 { format!(" {n} ") } else { "   ".into() };
+        let cnt = count.to_string();
+        let pad = w.saturating_sub(key.width() + 2 + label.width() + cnt.width() + 1);
+        let sel = *n == app.group_cursor;
+        let mut l = Line::from(vec![
+            Span::styled(key, fg(PEACH).bold()),
+            Span::raw("  "),
+            Span::styled(label, if *n == 0 { fg(SUBTEXT) } else { fg(YELLOW).bold() }),
+            Span::raw(" ".repeat(pad)),
+            Span::styled(cnt, fg(OVERLAY0)),
+        ]);
+        if sel {
+            l = l.style(Style::default().bg(SURFACE0));
+        }
+        lines.push(l);
+    }
+    if groups.len() == 1 {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled("No separators yet — add one with -", fg(OVERLAY0).italic()));
+    }
+    lines.push(Line::raw(""));
+    lines.push(Line::styled("digit or j/k + enter · esc cancel", fg(OVERLAY0)));
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// Background strength of a moving issue (share of LAVENDER over BASE).
+const MOVE_GLOW: f32 = 0.35;
+
+/// Mix `a` into `b` by `k` (0 = b, 1 = a).
+fn blend(a: Color, b: Color, k: f32) -> Color {
+    match (a, b) {
+        (Color::Rgb(r1, g1, b1), Color::Rgb(r2, g2, b2)) => {
+            let m = |x: u8, y: u8| (y as f32 + (x as f32 - y as f32) * k).round() as u8;
+            Color::Rgb(m(r1, r2), m(g1, g2), m(b1, b2))
+        }
+        _ => if k > 0.5 { a } else { b },
+    }
+}

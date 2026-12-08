@@ -1,0 +1,169 @@
+mod app;
+mod cache;
+mod github;
+mod model;
+mod theme;
+mod ui;
+
+use anyhow::Result;
+use app::{App, Msg};
+use github::{Client, RemoteOp};
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyEventKind};
+use ratatui::crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
+use ratatui::crossterm::execute;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Terminal accepted the Kitty keyboard protocol (Ctrl+Enter distinguishable).
+pub static KITTY_KEYS: AtomicBool = AtomicBool::new(false);
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    // Former name: move ~/.cache/git-projector → ~/.cache/lazysift once.
+    cache::migrate();
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("usage: lazysift [ORG] [PROJECT_NUMBER]   (default: tixl3d 3)");
+        println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
+        println!("GP_NO_ICONS=1 disables Nerd Font icons");
+        return Ok(());
+    }
+    let org = args.get(1).cloned().unwrap_or_else(|| "tixl3d".into());
+    let num: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+
+    let token = github::get_token()?;
+    let rt = tokio::runtime::Runtime::new()?;
+    let client = Arc::new(Client::new(token));
+    let (msg_tx, mut msg_rx) = unbounded_channel::<Msg>();
+    let (op_tx, mut op_rx) = unbounded_channel::<RemoteOp>();
+
+    // Sync worker: executes mutations strictly in order.
+    {
+        let client = client.clone();
+        let tx = msg_tx.clone();
+        rt.spawn(async move {
+            while let Some(op) = op_rx.recv().await {
+                let r = client.execute(&op).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Msg::OpDone(r));
+            }
+        });
+    }
+
+    let mut app = App::new(org.clone(), num, rt.handle().clone(), client, msg_tx, op_tx);
+    app.reload();
+
+    let mut terminal = init_terminal();
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if KITTY_KEYS.load(Ordering::Relaxed) {
+            let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        prev_hook(info);
+    }));
+    let res = run(&mut terminal, &mut app, &mut msg_rx);
+    restore_terminal();
+    app.save_state();
+    if let Some(p) = &app.project {
+        cache::save(&org, num, p);
+    }
+    res
+}
+
+fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut UnboundedReceiver<Msg>) -> Result<()> {
+    loop {
+        terminal.draw(|f| ui::draw(f, app))?;
+        let frame = if app.animating() { 16 } else { 100 };
+        if event::poll(Duration::from_millis(frame))? {
+            loop {
+                match event::read()? {
+                    Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
+                    Event::Mouse(m) => app.on_mouse(m),
+                    _ => {}
+                }
+                if !event::poll(Duration::ZERO)? {
+                    break;
+                }
+            }
+        }
+        while let Ok(m) = rx.try_recv() {
+            app.on_msg(m);
+        }
+        app.tick();
+        if let Some(id) = app.editor_for.take() {
+            edit_external(terminal, app, &id)?;
+        }
+        if std::mem::take(&mut app.compose_external) {
+            let text = app.input_text().unwrap_or_default();
+            match run_editor(terminal, "lazysift-text.md", &text)? {
+                Ok(t) => app.set_input_text(&t),
+                Err(e) => app.error(e),
+            }
+        }
+        if app.quit {
+            return Ok(());
+        }
+    }
+}
+
+/// Edit title (first line) and body in $VISUAL / $EDITOR.
+fn edit_external(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> Result<()> {
+    let Some(it) = app.project.as_ref().and_then(|p| p.items.iter().find(|i| i.id == id)) else {
+        return Ok(());
+    };
+    let original = format!("{}\n\n{}\n", it.title, it.body.replace("\r\n", "\n"));
+    let name = format!("lazysift-{}.md", it.number.unwrap_or(0));
+    match run_editor(terminal, &name, &original)? {
+        Ok(edited) => app.finish_edit(id, &original, &edited),
+        Err(e) => app.error(e),
+    }
+    Ok(())
+}
+
+/// Run $VISUAL / $EDITOR on a temp file with `initial`; returns the edited text.
+fn run_editor(terminal: &mut DefaultTerminal, name: &str, initial: &str) -> Result<Result<String, String>> {
+    let path = std::env::temp_dir().join(name);
+    std::fs::write(&path, initial)?;
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".into());
+    restore_terminal();
+    let status = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("{editor} \"$1\""))
+        .arg("sh")
+        .arg(&path)
+        .status();
+    *terminal = init_terminal();
+    terminal.clear()?;
+    let res = match status {
+        Ok(s) if s.success() => Ok(std::fs::read_to_string(&path)?),
+        _ => Err(format!("Editor '{editor}' failed")),
+    };
+    let _ = std::fs::remove_file(&path);
+    Ok(res)
+}
+
+fn init_terminal() -> DefaultTerminal {
+    let t = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let kitty = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if kitty {
+        let _ = execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        );
+    }
+    KITTY_KEYS.store(kitty, Ordering::Relaxed);
+    t
+}
+
+fn restore_terminal() {
+    if KITTY_KEYS.load(Ordering::Relaxed) {
+        let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+    }
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    ratatui::restore();
+}
