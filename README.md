@@ -6,17 +6,7 @@ but it works with any organization project.
 
 *An independent project, inspired by [lazygit](https://github.com/jesseduffield/lazygit) (not affiliated). Formerly called git-projector.*
 
-```
-╭ Milestones ─ 1 ╮╭─────────────────────────────────────────────────╮  #1164 ──────── 5
-│ All        118 ││ v4.5 › Open                                     │  Add LetterBox op
-│ Inbox       36 ││  #1067 Fix crash when …        UI    Todo     S │
-│•v4.5        59 ││  #1164 Add LetterBox op        ops   Todo       │  State    Open
-│ v4.6         2 ││ 1 ── quick fixes ────────────────────────────── │  Status   ● Todo
-├ Status ─── 2 ──┤│  #1099 Tweak loop range UI     UI    In prog  M │  Milestone v4.5
-│•Todo        54 ││ 2 ── UI ─────────────────────────────────────── │  …
-╰────────────────╯╰─────────────────────────────────────────────────╯
- spc select  JK reorder  d done  m/M milestone  t labels  c comment  ?  help
-```
+![lazysift: milestone, status, state and label filters on the left, the ordered issue list with named groups in the middle, issue details on the right](docs/screenshot-main.png)
 
 Every edit appears instantly and is synced to GitHub in the background. Undo is
 always one key away.
@@ -178,6 +168,8 @@ that entry **flashes** briefly so you see where it went.
 ## Keyboard shortcuts
 
 Press **`?`** in the app for the same list.
+
+![The in-app key overview, opened with ?](docs/screenshot-help.png)
 
 ### Navigation
 

@@ -1110,7 +1110,9 @@ fn draw_help(f: &mut Frame, area: Rect) {
             }
         })
         .collect();
-    let r = centered(area, 74, lines.len() as u16 + 2);
+    // wide enough for the longest entry: indent 3 + key column 17 + text + borders
+    let w = keys.iter().map(|(k, d)| if k.is_empty() { d.width() + 1 } else { 3 + 17 + d.width() }).max().unwrap_or(70) + 3;
+    let r = centered(area, w as u16, lines.len() as u16 + 2);
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(lines).block(

@@ -3290,6 +3290,21 @@ mod tests {
         assert!(a.selected.is_empty());
     }
 
+    #[test]
+    fn help_lines_are_not_cut_off() {
+        let (mut a, _rt) = app(&["A"]);
+        a.help = true;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 70)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let text: String = (0..70u16)
+            .map(|y| (0..200u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+            .collect();
+        for full in ["on a separator: its group", "then mark as done", "ctrl-e $EDITOR)"] {
+            assert!(text.contains(full), "cut off: {full}");
+        }
+    }
+
     fn ms_app() -> (App, tokio::runtime::Runtime) {
         let (mut a, rt) = app(&["A", "B", "C", "D", "E", "F"]);
         for it in a.project.as_mut().unwrap().items.iter_mut() {
