@@ -155,6 +155,7 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
         Line::from(vec![
             Span::styled(format!("{} ", ic.app), fg(BLUE)),
             Span::styled("lazysift", fg(BLUE).bold()),
+            Span::styled(format!(" {}", crate::VERSION), fg(SURFACE1)),
         ]),
         Line::styled(format!("  {}", trunc(&title, area.width as usize - 2)), fg(SUBTEXT)),
     ];
@@ -1150,7 +1151,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
                 .border_type(BorderType::Rounded)
                 .border_style(fg(LAVENDER))
                 .style(Style::default().bg(BASE))
-                .title(Line::styled(" Keys ", fg(BLUE).bold()))
+                .title(Line::from(vec![
+                    Span::styled(" Keys ", fg(BLUE).bold()),
+                    Span::styled(format!("· lazysift {} ", crate::VERSION), fg(OVERLAY0)),
+                ]))
                 .title_bottom(segs(&[("any key to close".into(), OVERLAY0)], LAVENDER)),
         ),
         r,

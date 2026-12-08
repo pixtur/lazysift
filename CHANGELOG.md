@@ -1,0 +1,35 @@
+# Changelog
+
+All notable changes to lazysift. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-09
+
+First public release.
+
+### Added
+
+- Keyboard-driven terminal UI for GitHub Projects (v2): filter panels (milestones,
+  status, state, labels, issue type), the issue list in the project's manual order,
+  and a detail panel with rendered markdown and comments.
+- **Ordering:** `J`/`K` and `Shift+↑/↓` move issues. With a selection, the first press
+  gathers the selected issues at the cursor, and later presses move them as a block.
+  `Ctrl+J/K` moves to the bottom or top of the group. Drag and drop with the mouse.
+  Moves are animated.
+- **Groups:** local named separators (`-`) with numbers. Move issues into a group with
+  `Shift+digit` or `,` + digit (with a group picker), or pick a milestone's group from
+  the `m` popup. `space` on a separator selects the whole group.
+- **Editing:** done (`d`), done in milestone (`D`), not planned (`x`), milestone
+  (`m`/`M`), labels (`t`), issue type (`T`), status (`s`), size (`z`), rename (`r`),
+  inline description editor (`e`), comments (`c`), undo (`u`).
+- **Creating issues** (`n`): fields are taken from the active filters. Paste a `- ` list
+  to create several issues at once.
+- **Milestones:** done/total progress, mark as done, create new ones.
+- Sidebar markers show the focused issue's values, or the selection's / group's.
+  Entries flash when an edit moves issues into them.
+- Optimistic edits with a sequential sync queue, request timeouts, background refresh
+  and a local cache for instant startup.
+- Windows, Linux and macOS binaries built by GitHub Actions.

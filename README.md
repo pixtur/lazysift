@@ -379,11 +379,21 @@ Environment variables:
 
 ## Releases
 
-`.github/workflows/release.yml` builds Windows, Linux and macOS binaries:
+The version lives in `Cargo.toml` (shown in the app and by `lazysift --version`); changes
+are collected in [CHANGELOG.md](CHANGELOG.md) under *Unreleased*. To release:
+
+1. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [0.2.0] - YYYY-MM-DD` and add a
+   new empty `## [Unreleased]` above it.
+2. Set `version = "0.2.0"` in `Cargo.toml` and run `cargo build` (updates `Cargo.lock`).
+3. Commit, then tag and push:
 
 ```sh
-git tag v0.1.0 && git push origin v0.1.0   # → GitHub Release with all binaries attached
+git tag v0.2.0 && git push && git push origin v0.2.0
 ```
+
+`.github/workflows/release.yml` then builds Windows, Linux and macOS binaries and publishes a
+GitHub Release with the CHANGELOG section as its text. It refuses to publish if the tag
+doesn't match `Cargo.toml` or the CHANGELOG has no section for that version.
 
 *Actions → Release → Run workflow* does a test build without publishing a release; the
 binaries are kept as workflow artifacts.

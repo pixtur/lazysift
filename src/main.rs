@@ -20,11 +20,19 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
+/// From Cargo.toml — the single source of the version number.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     // Former name: move ~/.cache/git-projector → ~/.cache/lazysift once.
     cache::migrate();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("lazysift {VERSION}");
+        return Ok(());
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!("lazysift {VERSION}");
         println!("usage: lazysift [ORG] [PROJECT_NUMBER]   (default: tixl3d 3)");
         println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
         println!("GP_NO_ICONS=1 disables Nerd Font icons");
