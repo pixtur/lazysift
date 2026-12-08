@@ -1,0 +1,82 @@
+# Builds lazysift for Windows, Linux and macOS.
+# - Push a tag like v0.1.0 → binaries are attached to a GitHub Release.
+# - "Run workflow" (Actions tab) → test build; binaries are kept as workflow artifacts.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: lazysift.exe
+            asset: lazysift-windows-x86_64.exe
+          - os: ubuntu-22.04 # older glibc → runs on more distributions
+            target: x86_64-unknown-linux-gnu
+            bin: lazysift
+            asset: lazysift-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: lazysift
+            asset: lazysift-macos-arm64
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            bin: lazysift
+            asset: lazysift-macos-x86_64
+            cross: true # built on an Apple Silicon runner, tests can't run
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Test
+        if: ${{ !matrix.cross }}
+        run: cargo test --release --locked --target ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Rename binary
+        shell: bash
+        run: |
+          mkdir dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.asset }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/${{ matrix.asset }}
+
+  release:
+    name: GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

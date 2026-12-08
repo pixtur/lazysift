@@ -37,6 +37,23 @@ always one key away.
 
 ## Install & run
 
+### Download
+
+Ready-made binaries for **Windows**, **Linux** and **macOS** are on the
+[Releases page](https://github.com/pixtur/lazysift/releases). Each is a single file
+with no installation and no dependencies. Run it in a terminal (on Windows: *Windows Terminal*).
+
+- **Windows:** `lazysift-windows-x86_64.exe`. SmartScreen may warn about an unknown
+  publisher (the file isn't code-signed): *More info → Run anyway*.
+- **macOS:** `chmod +x lazysift-macos-*`, then on first start allow it in
+  *System Settings → Privacy & Security* (it isn't notarized).
+- **Linux:** `chmod +x lazysift-linux-x86_64`.
+
+You also need a GitHub token (see [Authentication](#authentication)). The easiest way is the
+[GitHub CLI](https://cli.github.com/) with `gh auth login`.
+
+### Build from source
+
 Requires a Rust toolchain (edition 2024).
 
 ```sh
@@ -331,7 +348,7 @@ Environment variables:
 | Variable | Effect |
 |---|---|
 | `GITHUB_TOKEN`, `GH_TOKEN` | API token (otherwise `gh auth token`) |
-| `VISUAL`, `EDITOR` | External editor for `E` and `Ctrl+E` (default `vi`) |
+| `VISUAL`, `EDITOR` | External editor for `E` and `Ctrl+E` (default `vi`, on Windows `notepad`) |
 | `GP_NO_ICONS=1` | Plain ASCII instead of Nerd Font icons |
 
 ## Terminal setup
@@ -359,6 +376,17 @@ Environment variables:
 | List looks outdated | `R` refreshes. The footer shows when the last sync was |
 | Separators look wrong after big changes on GitHub | They re-attach to the nearest issue. Move them with `J`/`K` or remove with `x` |
 | Stray characters next to emoji | Some emoji have ambiguous widths in terminals. Titles are cleaned for display, but the raw title on GitHub is untouched |
+
+## Releases
+
+`.github/workflows/release.yml` builds Windows, Linux and macOS binaries:
+
+```sh
+git tag v0.1.0 && git push origin v0.1.0   # → GitHub Release with all binaries attached
+```
+
+*Actions → Release → Run workflow* does a test build without publishing a release; the
+binaries are kept as workflow artifacts.
 
 ## Development
 

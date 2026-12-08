@@ -2501,7 +2501,15 @@ impl App {
 
     fn open_browser(&mut self) {
         if let Some(url) = self.focused().and_then(|i| i.url.clone()) {
-            let _ = std::process::Command::new("xdg-open")
+            // explorer.exe copes with '&' in URLs (cmd's `start` doesn't)
+            let opener = if cfg!(windows) {
+                "explorer"
+            } else if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            };
+            let _ = std::process::Command::new(opener)
                 .arg(&url)
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())

@@ -142,14 +142,9 @@ fn run_editor(terminal: &mut DefaultTerminal, name: &str, initial: &str) -> Resu
     std::fs::write(&path, initial)?;
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "vi".into());
+        .unwrap_or_else(|_| if cfg!(windows) { "notepad".into() } else { "vi".into() });
     restore_terminal();
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
-        .arg(&path)
-        .status();
+    let status = editor_command(&editor, &path).status();
     *terminal = init_terminal();
     terminal.clear()?;
     let res = match status {
@@ -160,10 +155,28 @@ fn run_editor(terminal: &mut DefaultTerminal, name: &str, initial: &str) -> Resu
     Ok(res)
 }
 
+/// `$EDITOR file` through the shell, so editors with arguments (`code --wait`) work.
+#[cfg(not(windows))]
+fn editor_command(editor: &str, path: &std::path::Path) -> std::process::Command {
+    let mut c = std::process::Command::new("sh");
+    c.arg("-c").arg(format!("{editor} \"$1\"")).arg("sh").arg(path);
+    c
+}
+
+#[cfg(windows)]
+fn editor_command(editor: &str, path: &std::path::Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut c = std::process::Command::new("cmd");
+    // raw_arg: cmd.exe does its own (non-standard) quote parsing
+    c.raw_arg(format!("/C {editor} \"{}\"", path.display()));
+    c
+}
+
 fn init_terminal() -> DefaultTerminal {
     let t = ratatui::init();
     // Bracketed paste: a paste arrives as one event (line breaks don't act as Enter).
-    let _ = execute!(std::io::stdout(), EnableMouseCapture, EnableBracketedPaste);
+    let _ = execute!(std::io::stdout(), EnableMouseCapture);
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste); // not supported by the Windows console API
     let kitty = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     if kitty {
         let _ = execute!(
@@ -171,7 +184,9 @@ fn init_terminal() -> DefaultTerminal {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
     }
-    KITTY_KEYS.store(kitty, Ordering::Relaxed);
+    // KITTY_KEYS = "Ctrl+Enter is distinguishable" (for hints); the Windows console
+    // API reports modifiers on Enter natively.
+    KITTY_KEYS.store(kitty || cfg!(windows), Ordering::Relaxed);
     t
 }
 
@@ -179,6 +194,7 @@ fn restore_terminal() {
     if KITTY_KEYS.load(Ordering::Relaxed) {
         let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
+    let _ = execute!(std::io::stdout(), DisableMouseCapture);
+    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
 }
