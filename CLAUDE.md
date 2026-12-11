@@ -22,6 +22,17 @@ before changing behavior.
 4. **Tests never touch the network.** They use fake data built in the test.
 5. User-visible changes get an entry under `## [Unreleased]` in `CHANGELOG.md` and,
    where relevant, an update to `README.md`. The version number lives only in `Cargo.toml`.
+6. **General code, specific config.** If code would compare against the name of a status,
+   board column, version, label, priority, issue type or person, that name belongs in the
+   config file. Code compares only against config values and the tracker's general
+   metadata (status categories, board column order, priority order). Every setting has a
+   default derived from that metadata, so a project without config still works.
+   - Special cases become general mechanisms (a role per column, a regex filter, a regex
+     rewrite, an alias table), or they are left out. No scripting in the config.
+   - Tests use at least two made-up projects with different names (columns, versions,
+     priorities). Anything hard-coded for one of them fails with the other.
+   - Config values that name something missing in the tracker (a column not on the
+     board, an unknown status) produce a warning at startup, not a silent default.
 
 ## Build and test
 

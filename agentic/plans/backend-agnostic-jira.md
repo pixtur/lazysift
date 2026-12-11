@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 in progress** (config file and `Backend` trait done) · last updated 2026-12-11
+Status: **Stage 0 in progress** (config file and `Backend` trait done; display decisions made) · last updated 2026-12-11
 
 ## Goal
 
@@ -24,12 +24,50 @@ the git-ignored `CLAUDE.local.md`. This plan and everything in the repo use plac
 | Loaded fields | Only the fields lazysift uses (search parameter `fields=`). | Large instances have many custom fields. |
 | Jira flavour | Data Center first: REST API v2, Bearer personal access token, text in wiki markup. Cloud (basic auth, ADF text) later, if needed. | That's the installation the work is for. |
 | Order | Jira **Rank**, via `PUT /rest/agile/1.0/issue/rank` with `rankAfterIssue` / `rankBeforeIssue`. | Same "place after X" operation as GitHub's project order. |
-| Milestone panel | Configurable field. Default for Jira: **Fix Version** (released = closed). Sprint can come later. | The first target uses Fix Versions. Other projects use sprints. |
-| Several Fix Versions | The list shows all of them. Setting one with `m` replaces them all. | The lazysift model has one milestone per issue. |
-| Status | Jira statuses can only be changed by workflow **transitions**. `d` / `x` pick a transition into the *Done* status category, chosen by category, not by name. | Workflows differ per issue type, and status names may be translated. |
-| Components | Their own sidebar panel when the backend has them. | Components are often part of the scope. |
+| Milestone panel | Configurable field. Default for Jira: **Fix Version** (released = closed). Sprint can come later. An optional regex (`milestone_pattern`) limits which versions the panel shows. Other versions appear only in the detail panel. | The first target uses Fix Versions, with two naming schemes for the same cycle (release and planning increment). Other projects use sprints. |
+| Several Fix Versions | An issue matches a milestone entry if any of its versions does. `m` replaces only the versions that match `milestone_pattern` and keeps the others. An optional regex rewrite (`companion`) also sets a paired version (e.g. `2025.REL07.1` → `R25.07`). | Most issues of the first target have one version of each scheme. Replacing all of them would delete the other scheme. |
+| Status shown | Based on the **board columns** of one configured board (`[jira.board] id`), not on raw statuses. The status panel lists the columns in board order, plus "Off board" for statuses the board doesn't show. Each column has a **role**: `muted`, `active`, `done` or `closed`. The role sets the color. Default role: from the Jira status category. The icon fill grows with the column's position (○ ◔ ◑ ◕ ●) and can be overridden per column. | Columns are how the team sees its work. Many raw statuses map to one column, and many issues sit in statuses the board doesn't show. |
+| Closed | An issue is closed if its column has the role `closed`, or if it's off the board and `off_board = "closed"`. Default without a board: the Jira *Done* category. The State panel's *Open* / *Closed* use this. | Jira's *Done* category can include review columns that the team still works in. |
+| Mismatch | No "Mismatch" entry for Jira. | Resolution is set too inconsistently to compare with status. |
+| Status changes | Jira statuses can only be changed by workflow **transitions**. `d` / `x` pick a transition into a column with the right role, chosen by role and category, never by name. | Workflows differ per issue type, and status names may be translated. |
+| Components | A sidebar panel only when the config enables it. | Useful only when components vary within the scope. |
+| List columns | Configurable list: `[list] columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]`. The default per backend matches today's GitHub list. | Teams care about different fields. |
+| Size | Not shown for Jira unless `fields.size` is set. | Estimates are often not maintained. |
+| Priority | An icon by Jira's priority order: the highest ones stand out (`‼`, `↑`), the middle one stays blank, the lowest are dimmed (`↓`). Optional icon per priority name in the config. | Most issues are "medium", and an icon on each would be noise. |
+| Assignee | Colored initials, like lazygit authors, without an arrow. Handles `Last, First (…)` display names. On a clash, a third letter (`MaZ` / `MiZ`). The color is derived from the initials, so two accounts of one person share it. Optional `[people]` alias table (usually in `.lazysift.local.toml`). | Company Jiras often have several accounts per person and similar names. |
+| Labels | One muted color for all labels. Later: highlight a configured few. | Jira labels have no colors, and there can be 100+. |
+| Icons | Unicode shapes and Nerd Font glyphs in subdued colors, never emoji. ASCII fallback with `GP_NO_ICONS=1`. | Emoji are double width and loud. |
 | Issue keys | When every issue in scope is from one project, the list shows only the number. The full key appears in the detail panel and when copying. | Saves width. |
 | Creating issues | Defaults from the config (`[jira.create]`: type, component), overridden by active filters. A new issue must match the scope. | Otherwise it falls out of scope and disappears after the next refresh. |
+
+## General code, specific config
+
+Rule 6 in `CLAUDE.md`. Everything specific to one installation (column names, version
+schemes, people, colors per column) lives in that project's `.lazysift.toml`. lazysift
+contains only the mechanisms (roles, regex filter, regex rewrite, alias table) and
+defaults derived from Jira's metadata. Example with made-up names:
+
+```toml
+[list]
+columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
+
+[jira.board]
+id = 100
+off_board = "closed"
+
+[jira.board.columns]       # role per column; others: from the status category
+"Ideas"     = "muted"
+"On hold"   = "muted"
+"Selected"  = "active"
+"Doing"     = "active"
+"Testing"   = "done"
+"Shipped"   = "closed"
+
+[jira.fields]
+milestone = "fixVersions"
+milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'
+companion = { match = '^\d{2}(\d{2})\.REL(\d{2})\.\d+$', set = 'R$1.$2' }
+```
 
 ## Stages
 
@@ -52,10 +90,20 @@ apply from the first write.
       still carries GitHub ids. Renaming touches 100+ places and helps nothing while
       Jira is read-only. Revisit in Stage 1, when Jira needs its first `RemoteOp`.
 - [ ] Jira client, **GET only**: `serverInfo`, `myself`, search (paged, `fields=`),
-      project metadata (versions, components, issue types, statuses), comments.
+      project metadata (versions, components, issue types, statuses, priorities),
+      board configuration (`/rest/agile/1.0/board/{id}/configuration`: columns with
+      their status ids), comments.
+- [ ] Config: `[jira.board]` (id, column roles, `off_board`), `milestone_pattern`,
+      `[list] columns`, `[people]`. Warnings for names the board or project doesn't have.
+- [ ] Mapping to the model: status → board column and role, closed, versions filtered by
+      the pattern, assignee initials, priority rank.
+- [ ] List: configurable columns. New columns: status (shape and role color), priority,
+      assignee (initials). The key shows only the number when all issues share a project.
+- [ ] Status panel: board columns in order, plus "Off board".
 - [ ] Wiki markup → the existing markdown renderer, for the detail panel.
 - [ ] Every editing key reports "read-only" for Jira.
-- [ ] Tests with anonymized sample responses (made-up keys and names).
+- [ ] Tests with sample responses for **two made-up projects** with different columns,
+      versions and priorities (rule 6). No real responses in the repo.
 - [ ] README: Jira setup (token, config file), with placeholder names only.
 
 ### Stage 1: the first write, the title of one allowlisted issue
@@ -74,6 +122,9 @@ apply from the first write.
 
 ### Stage 3: labels and Fix Version
 
+- [ ] `m` replaces only versions matching `milestone_pattern`. The `companion` rewrite
+      sets the paired version, and the confirmation shows both.
+
 ### Stage 4: comments
 
 ### Stage 5: status transitions (`d`, `x`, status panel)
@@ -83,12 +134,23 @@ apply from the first write.
 
 ### Stage 6: descriptions (markdown → wiki markup)
 
+## Learned from the first target (read-only checks)
+
+- Jira 11 Data Center. A personal access token with Bearer auth works.
+- Scope of ~900 issues: 9 search pages of 100, about 0.45 s each, so a full load takes ~4 s.
+- All boards of the team rank by the same `Rank` field. The board configuration names it
+  (`ranking.rankCustomFieldId`). Use that, not a field found by name.
+- Most issues in scope are closed, in statuses that are not on the board.
+- Fix Versions follow two parallel naming schemes. Most issues carry one of each.
+- People have two accounts (`First Last` and `Last, First (Company)`). Initials can clash.
+- Story points and other estimates are unused, while priority is used.
+
 ## Open questions
 
 - Will Jira **Cloud** be needed at all? If so: basic auth with email and token, ADF text,
   and `/rest/api/3/search/jql` paging.
 - Refresh: reload everything (fine for a few thousand issues), or only what changed (`updated >= …`)?
-- Does the company certificate (internal CA) work with the current TLS setup of `reqwest`?
-  Check during Stage 0.
+- TLS: curl works against the first target with the system CA store. Check that `reqwest`
+  (rustls) does too, during Stage 0.
 - Undo for Jira: replaying the old value works for fields and Rank. For transitions it
   may not, because the workflow may not allow going back.
