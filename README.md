@@ -62,6 +62,8 @@ cargo build --release
 ./target/release/lazysift ORG NUMBER   # any organization project
 ```
 
+To skip the arguments, use a [config file](#config-file).
+
 `ORG` and `NUMBER` come from the project URL:
 `https://github.com/orgs/ORG/projects/NUMBER`.
 
@@ -335,7 +337,31 @@ Rename (`r`), separator names and milestone names: `Enter` saves, `Esc` cancels.
 
 ## Files & configuration
 
-Everything lives in `~/.cache/lazysift/` (or `$XDG_CACHE_HOME/lazysift/`):
+### Config file
+
+Instead of typing `ORG NUMBER` each time, put a `.lazysift.toml` into the folder you work
+in, for example the repository the project belongs to:
+
+```toml
+[github]
+org = "example-org"
+project = 3
+```
+
+lazysift looks for it in the current folder and its parent folders, like git does with
+`.git`. Next to it, an optional `.lazysift.local.toml` holds personal settings. It overrides
+the shared file and belongs in `.gitignore`. Tokens never go into either file.
+
+- Arguments on the command line take priority over the config file.
+- A misspelled setting is reported as an error, not ignored.
+- `lazysift --show-config` prints which files were found and what they select, without
+  connecting to anything.
+
+Jira support is in progress; a `[jira]` section is checked, but not opened yet.
+
+### Cache
+
+Everything else lives in `~/.cache/lazysift/` (or `$XDG_CACHE_HOME/lazysift/`):
 
 | File | Content |
 |---|---|
@@ -417,6 +443,7 @@ Source layout:
 | `src/github.rs` | GraphQL/REST client, loading, mutations |
 | `src/model.rs` | Data types |
 | `src/cache.rs` | Local files |
+| `src/config.rs` | Config file: lookup, merge, validation |
 | `src/theme.rs` | Colors (Catppuccin Mocha) and icons |
 
 Tests run without network access, using fake data. They cover the ordering and group

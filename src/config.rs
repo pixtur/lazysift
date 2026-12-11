@@ -1,0 +1,285 @@
+//! Configuration file: `.lazysift.toml` (shared, usually committed in the project it
+//! belongs to) and `.lazysift.local.toml` (personal, git-ignored). Both are looked up
+//! from the current folder upwards, like `.git`; the local file overrides the shared one.
+//! Tokens never go into either file.
+
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+pub const SHARED_FILE: &str = ".lazysift.toml";
+pub const LOCAL_FILE: &str = ".lazysift.local.toml";
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConfig {
+    backend: Option<BackendKind>,
+    github: Option<GithubConfig>,
+    jira: Option<JiraConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum BackendKind {
+    Github,
+    Jira,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GithubConfig {
+    pub org: String,
+    pub project: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraConfig {
+    /// Base URL, e.g. `https://jira.example.com` (no trailing slash after loading).
+    pub url: String,
+    /// JQL that defines which issues are loaded and may be edited. Any `ORDER BY` is
+    /// removed when loading: lazysift orders by Rank itself.
+    pub scope: String,
+    #[serde(default)]
+    pub fields: JiraFields,
+    #[serde(default)]
+    pub create: JiraCreate,
+}
+
+/// Which Jira fields lazysift's panels use.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraFields {
+    /// Field for the milestone panel (default: `fixVersions`).
+    pub milestone: Option<String>,
+    /// Field for the size column, e.g. a story points custom field.
+    pub size: Option<String>,
+}
+
+/// Defaults for new issues, so they match the scope.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraCreate {
+    #[serde(rename = "type")]
+    pub issue_type: Option<String>,
+    pub component: Option<String>,
+}
+
+/// What lazysift should open.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    GitHub { org: String, number: i64 },
+    Jira(JiraConfig),
+}
+
+/// A configuration found on disk.
+#[derive(Debug)]
+pub struct Loaded {
+    pub target: Target,
+    /// The files it was read from, shared file first.
+    pub files: Vec<PathBuf>,
+}
+
+/// Look for configuration files in `start` and its parent folders. The first folder
+/// that has either file wins. `Ok(None)` if there is none.
+pub fn find(start: &Path) -> Result<Option<Loaded>> {
+    for dir in start.ancestors() {
+        let files: Vec<PathBuf> = [SHARED_FILE, LOCAL_FILE]
+            .iter()
+            .map(|n| dir.join(n))
+            .filter(|p| p.is_file())
+            .collect();
+        if !files.is_empty() {
+            return load(&files).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// Read and merge the given files (later ones override earlier ones), then validate.
+fn load(files: &[PathBuf]) -> Result<Loaded> {
+    let mut merged = toml::Table::new();
+    for f in files {
+        let text = std::fs::read_to_string(f).with_context(|| format!("can't read {}", f.display()))?;
+        let table: toml::Table = toml::from_str(&text).with_context(|| format!("error in {}", f.display()))?;
+        merge(&mut merged, table);
+    }
+    let names = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
+    let raw: RawConfig = toml::Value::Table(merged)
+        .try_into()
+        .with_context(|| format!("error in {names}"))?;
+    let target = resolve(raw).with_context(|| format!("error in {names}"))?;
+    Ok(Loaded { target, files: files.to_vec() })
+}
+
+/// Deep merge: tables are merged key by key, every other value is replaced.
+fn merge(base: &mut toml::Table, over: toml::Table) {
+    for (k, v) in over {
+        match (base.get_mut(&k), v) {
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (_, v) => {
+                base.insert(k, v);
+            }
+        }
+    }
+}
+
+fn resolve(raw: RawConfig) -> Result<Target> {
+    let kind = match raw.backend {
+        Some(k) => k,
+        None => match (&raw.github, &raw.jira) {
+            (Some(_), None) => BackendKind::Github,
+            (None, Some(_)) => BackendKind::Jira,
+            (None, None) => bail!("no [github] or [jira] section"),
+            (Some(_), Some(_)) => bail!("both [github] and [jira] are set: add backend = \"github\" or \"jira\""),
+        },
+    };
+    match kind {
+        BackendKind::Github => {
+            let g = raw.github.ok_or_else(|| anyhow!("backend = \"github\" needs a [github] section"))?;
+            if g.org.trim().is_empty() {
+                bail!("github.org is empty");
+            }
+            if g.project <= 0 {
+                bail!("github.project must be a positive project number");
+            }
+            Ok(Target::GitHub { org: g.org.trim().to_string(), number: g.project })
+        }
+        BackendKind::Jira => {
+            let mut j = raw.jira.ok_or_else(|| anyhow!("backend = \"jira\" needs a [jira] section"))?;
+            j.url = j.url.trim().trim_end_matches('/').to_string();
+            if !j.url.starts_with("https://") {
+                bail!("jira.url must start with https:// (the token must not be sent unencrypted)");
+            }
+            j.scope = strip_order_by(&j.scope);
+            if j.scope.is_empty() {
+                bail!("jira.scope is empty: it must limit which issues lazysift loads and edits");
+            }
+            Ok(Target::Jira(j))
+        }
+    }
+}
+
+/// Remove a trailing `ORDER BY …` (outside of quotes) from a JQL query and trim it.
+pub fn strip_order_by(jql: &str) -> String {
+    // Works on bytes: the keywords are ASCII, and a cut before a space or at the
+    // start always lies on a character boundary.
+    let b = jql.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < b.len() {
+        let c = b[i];
+        match quote {
+            Some(_) if c == b'\\' => i += 1, // skip the escaped character
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None if c == b'"' || c == b'\'' => quote = Some(c),
+            None if (i == 0 || b[i - 1].is_ascii_whitespace()) && is_order_by(&b[i..]) => {
+                return jql[..i].trim().to_string();
+            }
+            None => {}
+        }
+        i += 1;
+    }
+    jql.trim().to_string()
+}
+
+/// `s` starts with `ORDER <spaces> BY` followed by a space or the end (any case).
+fn is_order_by(s: &[u8]) -> bool {
+    let word = |s: &[u8], w: &[u8]| s.len() >= w.len() && s[..w.len()].eq_ignore_ascii_case(w);
+    if !word(s, b"order") {
+        return false;
+    }
+    let rest = &s[5..];
+    let spaces = rest.iter().take_while(|c| c.is_ascii_whitespace()).count();
+    let rest = &rest[spaces..];
+    spaces > 0 && word(rest, b"by") && rest.get(2).is_none_or(|c| c.is_ascii_whitespace())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ls-config-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn no_file_means_none() {
+        let d = dir("none");
+        // The temp folder's parents normally have no config file.
+        assert!(find(&d).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn found_from_a_subfolder_and_merged_with_local() {
+        let d = dir("merge");
+        std::fs::write(
+            d.join(SHARED_FILE),
+            "[jira]\nurl = \"https://jira.example.com/\"\nscope = \"project = PROJ ORDER BY created\"\n[jira.create]\ntype = \"Task\"\n",
+        )
+        .unwrap();
+        std::fs::write(d.join(LOCAL_FILE), "[jira.create]\ncomponent = \"Frontend\"\n").unwrap();
+        let sub = d.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        let l = find(&sub).unwrap().unwrap();
+        assert_eq!(l.files.len(), 2);
+        let Target::Jira(j) = l.target else { panic!("expected jira") };
+        assert_eq!(j.url, "https://jira.example.com");
+        assert_eq!(j.scope, "project = PROJ");
+        assert_eq!(j.create.issue_type.as_deref(), Some("Task"));
+        assert_eq!(j.create.component.as_deref(), Some("Frontend"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn local_file_alone_is_enough() {
+        let d = dir("local");
+        std::fs::write(d.join(LOCAL_FILE), "[github]\norg = \"example-org\"\nproject = 7\n").unwrap();
+        let l = find(&d).unwrap().unwrap();
+        assert_eq!(l.target, Target::GitHub { org: "example-org".into(), number: 7 });
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn parse(text: &str) -> Result<Target> {
+        let d = dir(&format!("p{}", text.len()));
+        std::fs::write(d.join(SHARED_FILE), text).unwrap();
+        let r = find(&d).map(|l| l.unwrap().target);
+        let _ = std::fs::remove_dir_all(&d);
+        r
+    }
+
+    #[test]
+    fn rejects_typos_and_unsafe_settings() {
+        let err = |t: &str| format!("{:#}", parse(t).unwrap_err());
+        assert!(err("[github]\norg = \"o\"\nprojcet = 3\n").contains("projcet"));
+        assert!(err("[jira]\nurl = \"http://jira.example.com\"\nscope = \"project = PROJ\"\n").contains("https"));
+        assert!(err("[jira]\nurl = \"https://jira.example.com\"\nscope = \"ORDER BY Rank\"\n").contains("scope is empty"));
+        assert!(err("[github]\norg = \"o\"\nproject = 3\n[jira]\nurl = \"https://x\"\nscope = \"a\"\n").contains("backend ="));
+        assert!(err("backend = \"jira\"\n[github]\norg = \"o\"\nproject = 3\n").contains("[jira] section"));
+        assert!(err("backend = \"gitlab\"\n").contains("gitlab"));
+    }
+
+    #[test]
+    fn explicit_backend_picks_one_of_two_sections() {
+        let t = parse("backend = \"github\"\n[github]\norg = \"o\"\nproject = 3\n[jira]\nurl = \"https://x\"\nscope = \"a\"\n");
+        assert_eq!(t.unwrap(), Target::GitHub { org: "o".into(), number: 3 });
+    }
+
+    #[test]
+    fn order_by_is_removed_outside_quotes_only() {
+        assert_eq!(strip_order_by("project = PROJ ORDER BY Rank ASC"), "project = PROJ");
+        assert_eq!(strip_order_by("project = PROJ order  by created"), "project = PROJ");
+        assert_eq!(strip_order_by("summary ~ \"order by\" AND project = PROJ"), "summary ~ \"order by\" AND project = PROJ");
+        assert_eq!(strip_order_by("summary ~ 'x\\' order by' "), "summary ~ 'x\\' order by'");
+        assert_eq!(strip_order_by("reorder = 1"), "reorder = 1");
+        assert_eq!(strip_order_by("order = bystander"), "order = bystander");
+        assert_eq!(strip_order_by("summary ~ \"Übergröße\" ORDER BY Rank"), "summary ~ \"Übergröße\"");
+        assert_eq!(strip_order_by("ORDER BY Rank"), "");
+        assert_eq!(strip_order_by("  project = PROJ  "), "project = PROJ");
+    }
+}

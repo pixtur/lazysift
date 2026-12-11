@@ -8,6 +8,10 @@ All notable changes to lazysift. The format follows
 
 ### Added
 
+- Config file: `.lazysift.toml` (shared) and `.lazysift.local.toml` (personal), found in the
+  current folder or above. Selects the project, so no arguments are needed.
+  `--show-config` prints what was found.
+
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.
 

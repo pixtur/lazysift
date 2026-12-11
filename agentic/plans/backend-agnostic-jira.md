@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 not started** · last updated 2026-12-11
+Status: **Stage 0 in progress** (config file done) · last updated 2026-12-11
 
 ## Goal
 
@@ -39,8 +39,10 @@ apply from the first write.
 
 ### Stage 0: config file and read-only Jira
 
-- [ ] Config loading: search upward, merge `.local`, validate, clear error messages.
+- [x] Config loading: search upward, merge `.local`, validate, clear error messages.
       GitHub reads `org` / `project` from it as an alternative to the arguments.
+      `--show-config` prints the result. A `[jira]` config is validated and then refused.
+      (`src/config.rs`; `deny_unknown_fields`, so typos are errors.)
 - [ ] `Backend` trait (`load`, `refresh`, `comments`, `execute`). Move GitHub behind it,
       with no change in behavior. Turn GitHub-only model fields into neutral names
       (milestone → version, `content_id` an opaque backend id).

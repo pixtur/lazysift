@@ -55,6 +55,7 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/github.rs` | GitHub GraphQL/REST client: `load_project`, `comments`, `create_issue`, `execute(RemoteOp)` |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |
 | `src/cache.rs` | Files in `~/.cache/lazysift/` (project cache, separators, UI state) |
+| `src/config.rs` | `.lazysift.toml` / `.lazysift.local.toml`: upward lookup, merge, strict validation, `Target` |
 | `src/theme.rs` | Colors (Catppuccin Mocha) and icons |
 
 Data flow for an edit:

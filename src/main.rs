@@ -1,5 +1,6 @@
 mod app;
 mod cache;
+mod config;
 mod github;
 mod model;
 mod theme;
@@ -33,13 +34,34 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("lazysift {VERSION}");
-        println!("usage: lazysift [ORG] [PROJECT_NUMBER]   (default: tixl3d 3)");
+        println!("usage: lazysift [ORG] [PROJECT_NUMBER]   (default: config file, else tixl3d 3)");
+        println!("       lazysift --show-config            (print the config file in use and exit)");
+        println!("config: {} and {} in this folder or above", config::SHARED_FILE, config::LOCAL_FILE);
         println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
         println!("GP_NO_ICONS=1 disables Nerd Font icons");
         return Ok(());
     }
-    let org = args.get(1).cloned().unwrap_or_else(|| "tixl3d".into());
-    let num: i64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+    let positional: Vec<&String> = args.iter().skip(1).filter(|a| !a.starts_with('-')).collect();
+    let loaded = config::find(&std::env::current_dir()?)?;
+    if args.iter().any(|a| a == "--show-config") {
+        show_config(loaded.as_ref());
+        return Ok(());
+    }
+    let (org, num) = if !positional.is_empty() {
+        // Arguments win over a config file.
+        let org = positional[0].clone();
+        let num: i64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+        (org, num)
+    } else {
+        match loaded.map(|l| (l.target, l.files)) {
+            Some((config::Target::GitHub { org, number }, _)) => (org, number),
+            Some((config::Target::Jira(_), files)) => {
+                let f = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
+                anyhow::bail!("{f} selects Jira, which lazysift doesn't support yet");
+            }
+            None => ("tixl3d".into(), 3),
+        }
+    };
 
     let token = github::get_token()?;
     let rt = tokio::runtime::Runtime::new()?;
@@ -91,6 +113,36 @@ fn main() -> Result<()> {
         cache::save(&org, num, p);
     }
     res
+}
+
+/// `--show-config`: what lazysift would open, without connecting anywhere.
+fn show_config(loaded: Option<&config::Loaded>) {
+    let Some(l) = loaded else {
+        println!(
+            "No {} or {} found in this folder or above. Using the command line or the default (tixl3d 3).",
+            config::SHARED_FILE,
+            config::LOCAL_FILE
+        );
+        return;
+    };
+    for f in &l.files {
+        println!("file:      {}", f.display());
+    }
+    match &l.target {
+        config::Target::GitHub { org, number } => {
+            println!("backend:   github");
+            println!("project:   https://github.com/orgs/{org}/projects/{number}");
+        }
+        config::Target::Jira(j) => {
+            let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
+            println!("backend:   jira (not supported yet)");
+            println!("url:       {}", j.url);
+            println!("scope:     {}", j.scope);
+            println!("milestone: {}", j.fields.milestone.clone().unwrap_or_else(|| "fixVersions".into()));
+            println!("size:      {}", opt(&j.fields.size));
+            println!("create:    type {}, component {}", opt(&j.create.issue_type), opt(&j.create.component));
+        }
+    }
 }
 
 fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut UnboundedReceiver<Msg>) -> Result<()> {
