@@ -1172,17 +1172,18 @@ impl App {
     }
 
     /// Move a panel's cursor. Labels: the entry's filter is remembered; "show N more…"
-    /// opens the full list and picks the entry that takes its place.
+    /// opens the full list (alphabetical) and keeps the filter.
     pub fn set_cursor(&mut self, f: Focus, i: usize) {
         self.sidebar_free.remove(&f);
         if f != Focus::Labels {
             self.cursors.insert(f, i);
             return;
         }
-        let mut entries = self.entries(f);
+        let entries = self.entries(f);
         if entries.get(i).is_some_and(|e| e.more) {
+            // the whole list opens (alphabetical); the filter stays as it is
             self.labels_more = true;
-            entries = self.entries(f);
+            return;
         }
         if let Some(e) = entries.get(i.min(entries.len().saturating_sub(1))) {
             self.label_filter = e.filter.clone();
@@ -1299,6 +1300,10 @@ impl App {
                 // Shortened: the most frequent, the focused / selected issues' labels and
                 // the active filter.
                 let expanded = !shorten || (self.labels_more && self.focus == Focus::Labels);
+                // the whole list (opened with "show N more…"): alphabetical, to find a label
+                if self.labels_more && self.focus == Focus::Labels {
+                    labels.sort_by(|a, b| crate::model::natural_cmp(&a.name.to_lowercase(), &b.name.to_lowercase()));
+                }
                 let keep: HashSet<String> = if expanded {
                     HashSet::new()
                 } else {
@@ -6296,7 +6301,9 @@ mod tests {
         a.set_cursor(Focus::Labels, more);
         assert!(!a.entries(Focus::Labels).iter().any(|e| e.more));
         assert_eq!(a.entries(Focus::Labels).len(), 2 + 12);
-        assert!(matches!(a.filter_of(Focus::Labels), Filt::Is(_)), "the entry in its place is picked");
+        assert_eq!(a.filter_of(Focus::Labels), Filt::Any, "opening keeps the filter");
+        // the whole list is alphabetical (case ignored, numbers by value), after All / No labels
+        assert_eq!(shown(&a), "All,No labels,L0,L1,L2,L3,L4,L5,L6,L7,L8,L9,L10,rare");
     }
 
     /// The viewer's own initials are bold in the assignee column.

@@ -49,6 +49,8 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- Sidebar: the full label list ("show N more…") is alphabetical (numbers by value), and
+  opening it keeps the current label filter.
 - Detail panel: field names are right-aligned against their values; long label (and
   version) lists wrap in the value column, whole labels only, instead of running back
   under the field names.
