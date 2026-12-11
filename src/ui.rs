@@ -276,7 +276,7 @@ fn draw_section(
         };
         if !values.is_empty() {
             header.push(Span::styled(": ", fg(OVERLAY0)));
-            let room = w.saturating_sub(header.iter().map(|s| s.width()).sum::<usize>() + 6); // " ─ " + keycap
+            let room = w.saturating_sub(header.iter().map(|s| s.width()).sum::<usize>() + 4); // " ══" + keycap
             header.push(Span::styled(trunc(&values.join(", "), room), fg(TEXT)));
         }
     }
@@ -284,8 +284,7 @@ fn draw_section(
     header.push(Span::raw(" "));
     // a folded panel: a dark double line
     let rule = if folded { "═" } else { "─" };
-    header.push(Span::styled(rule.repeat(w.saturating_sub(used + 2)), fg(if focused { LAVENDER } else { SURFACE1 })));
-    header.push(Span::raw(" "));
+    header.push(Span::styled(rule.repeat(w.saturating_sub(used + 1)), fg(if focused { LAVENDER } else { SURFACE1 })));
     header.push(key);
     f.render_widget(Paragraph::new(Line::from(header)), Rect { height: 1, ..area });
     if folded {

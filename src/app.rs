@@ -4877,7 +4877,7 @@ mod tests {
         let s = side(&mut a);
         println!("{}", s.join("\n"));
         let line = s.iter().find(|l| l.contains("State")).unwrap();
-        assert!(line.contains("▸State: Closed") && line.trim_end_matches(['│', ' ']).ends_with(" 3"), "{line}");
+        assert!(line.contains("▸State: Closed") && line.trim_end_matches(['│', ' ']).ends_with("═3"), "{line}");
         assert!(!s.iter().any(|l| l.contains("Open ")), "no State entries while folded");
         assert!(line.contains('═'), "a folded panel has a double line");
         // two folded panels: no blank line between them, one after the last
