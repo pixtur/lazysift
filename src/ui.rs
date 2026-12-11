@@ -1184,6 +1184,20 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &[("jk", "filter"), ("enter", "list"), ("1-5", "panels"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]
     } else if matches!(app.view_rows().get(app.list_cursor), Some(RowRef::Section(..))) {
         &[("spc/enter", "fold/unfold"), ("jk", "move"), ("/", "search"), ("?", "help"), ("q", "quit")]
+    } else if app.read_only.is_some() && writes.as_deref().is_some_and(|w| w.contains("rank")) {
+        &[
+            ("JK", "rank"),
+            ("r", "rename"),
+            ("u", "undo"),
+            ("spc", "select"),
+            ("-", "separator"),
+            ("C", "copy"),
+            ("o", "open"),
+            ("/", "search"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
     } else if app.read_only.is_some() && writes.is_some() {
         &[
             ("r", "rename"),

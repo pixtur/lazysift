@@ -94,8 +94,8 @@ pub struct JiraConfig {
     pub writes: JiraWrites,
 }
 
-/// The fields lazysift can write to Jira (in this version: the title only).
-pub const WRITABLE_FIELDS: &[&str] = &["title"];
+/// The fields lazysift can write to Jira: the title, and the rank (the order).
+pub const WRITABLE_FIELDS: &[&str] = &["title", "rank"];
 
 /// Switches and limits for changes sent to Jira. Every write must pass all of them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]

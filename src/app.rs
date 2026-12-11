@@ -182,6 +182,8 @@ pub const ANIM_DURATION: Duration = Duration::from_millis(250);
 /// After landing, moved issues stay highlighted and fade out over this time.
 pub const LAND_FADE: Duration = Duration::from_millis(1500);
 pub const FLASH_DURATION: Duration = Duration::from_millis(1500);
+/// One action on more issues than this asks first (read-only backends with writes).
+pub const CONFIRM_OVER: usize = 3;
 /// Rows changed from outside light up this long.
 pub const REMOTE_FLASH: Duration = Duration::from_millis(2000);
 /// Incremental refresh: changed issues every POLL_EVERY, all keys every KEYS_EVERY.
@@ -436,8 +438,10 @@ pub struct App {
     pub read_only: Option<&'static str>,
     /// When the allowed writes of a read-only backend were sent (for its rate limit).
     write_times: Vec<Instant>,
-    /// An edit waiting for "y" (rate limit): the question and the changes.
+    /// An edit waiting for "y" (rate limit, many issues): the question and the changes.
     pub confirm: Option<(String, Vec<Change>, bool)>,
+    /// The user answered "y": the next `apply_group` doesn't ask again.
+    confirmed: bool,
     /// The sync worker stopped after an error: later changes are not sent until the
     /// next reload (shared with the worker).
     pub sync_stopped: Arc<std::sync::atomic::AtomicBool>,
@@ -553,6 +557,7 @@ impl App {
             read_only: backend.read_only(),
             write_times: Vec::new(),
             confirm: None,
+            confirmed: false,
             sync_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             not_sent: 0,
             poll_supported: true,
@@ -661,7 +666,15 @@ impl App {
     fn send_op(&mut self, op: RemoteOp) {
         if let Some(why) = self.read_only {
             // Only the allowed writes pass (checked before the local change; a safety net).
-            let allowed = matches!(&op, RemoteOp::UpdateText { content_id, .. } if self.backend.check_write(content_id, "title").is_ok());
+            let allowed = match &op {
+                RemoteOp::UpdateText { content_id, .. } => self.backend.check_write(content_id, "title").is_ok(),
+                RemoteOp::Move { item_id, .. } => {
+                    // the allowlist holds content ids (Jira: the issue key)
+                    let cid = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == item_id)).and_then(|i| i.content_id.clone());
+                    cid.is_some_and(|c| self.backend.check_write(&c, "rank").is_ok())
+                }
+                _ => false,
+            };
             if !allowed {
                 self.error(format!("{why}: change not sent, reloading"));
                 self.need_reload = true;
@@ -1294,6 +1307,25 @@ impl App {
     }
 
     /// Rows (issues + separators) for the given filters, leaving out `exclude`d items.
+    /// A reorder that would move an issue into another status section: why it is refused.
+    fn crosses_section(&self, rows: &[RowRef], moved: &HashSet<String>) -> Option<String> {
+        let p = self.project.as_ref()?;
+        let mut section: Option<usize> = None;
+        for r in rows {
+            match *r {
+                RowRef::Section(c, _) => section = Some(c),
+                RowRef::Item(i) if moved.contains(&p.items[i].id) => {
+                    let own = p.items[i].status.as_deref().and_then(|s| p.columns.iter().position(|c| c.name == s));
+                    if section.is_some() && own.is_some() && own != section {
+                        return Some("That would move the issue into another status: change the status instead".into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Is the list split into status sections? With board columns and Status "All".
     pub fn sections_active(&self, filters: &[(Focus, Filt)]) -> bool {
         self.project.as_ref().is_some_and(|p| !p.columns.is_empty())
@@ -1819,25 +1851,15 @@ impl App {
         let old_items: Vec<String> = old_rows.iter().filter_map(id_of).collect();
         let new_items: Vec<String> = new_rows.iter().filter_map(id_of).collect();
         let mut changes = Vec::new();
+        // Status sections: an issue can't leave its section (that would be a status
+        // change), and its neighbours come from its own section only.
+        if let Some(why) = self.crosses_section(&new_rows, moved) {
+            return self.info(why);
+        }
         if old_items != new_items {
-            let anchor: Option<Option<String>> = new_items
-                .iter()
-                .find(|id| !moved.contains(*id))
-                .and_then(|f| p.index_of(f))
-                .map(|ix| if ix == 0 { None } else { Some(p.items[ix - 1].id.clone()) });
-            for (k, id) in new_items.iter().enumerate() {
-                if !moved.contains(id) {
-                    continue;
-                }
-                let after = if k > 0 {
-                    Some(new_items[k - 1].clone())
-                } else {
-                    match &anchor {
-                        Some(a) => a.clone(),
-                        None => continue,
-                    }
-                };
-                changes.push(Change::Move { item: id.clone(), after });
+            match placements(p, &new_rows, moved) {
+                Ok(c) => changes = c,
+                Err(e) => return self.info(e),
             }
         }
         self.seps.list = new_list;
@@ -1892,8 +1914,17 @@ impl App {
                 self.info(e);
                 return 0;
             }
+            // one action on many issues: ask, and name them
+            let issues = self.changed_keys(&changes);
+            if issues.len() > CONFIRM_OVER && !self.confirmed {
+                let shown: Vec<&str> = issues.iter().take(6).map(String::as_str).collect();
+                let more = if issues.len() > 6 { format!(" and {} more", issues.len() - 6) } else { String::new() };
+                let q = format!("Change {} issues in the tracker ({}{more})?", issues.len(), shown.join(", "));
+                self.confirm = Some((q, changes, record_undo));
+                return 0;
+            }
             // rate limit: ask before going on
-            if let Some(max) = self.backend.writes_per_minute() {
+            if let Some(max) = self.backend.writes_per_minute().filter(|_| !self.confirmed) {
                 self.write_times.retain(|t| t.elapsed() < Duration::from_secs(60));
                 if self.write_times.len() >= max {
                     let q = format!("{} writes in the last minute. Send this one too?", self.write_times.len());
@@ -2216,7 +2247,7 @@ impl App {
                     // only the filtered list can be reordered by dragging
                     // read-only: separators may still be dragged (they are local)
                     let sep = matches!(self.rows().get(row), Some(RowRef::Sep(_)));
-                    if row < self.rows().len() && (self.read_only.is_none() || sep) {
+                    if row < self.rows().len() && (self.read_only.is_none() || sep || self.may_rank().is_ok()) {
                         self.drag = Some(Drag { from_row: row, over: None });
                     }
                 }
@@ -3370,7 +3401,9 @@ impl App {
         if let Some((_, changes, undo)) = self.confirm.take() {
             if k.code == KeyCode::Char('y') {
                 self.write_times.clear();
+                self.confirmed = true;
                 self.apply_group(changes, undo);
+                self.confirmed = false;
                 self.info("Sent");
             } else {
                 self.info("Not sent");
@@ -3605,6 +3638,24 @@ impl App {
                 if let Err(e) = self.may_write_title() {
                     return self.info(e);
                 }
+            } else if is_rank_key(k) && !self.allowed_read_only(k) {
+                // moving issues = ranking them: only if the backend allows it for each
+                if self.focused_sep().is_some() && self.selected.is_empty() {
+                    // a whole group moves with its separator: its issues decide
+                    let ids = self.group_ids_at_cursor();
+                    let p = self.project.as_ref();
+                    let refused = ids.iter().find_map(|id| {
+                        let cid = p?.items.iter().find(|i| &i.id == id)?.content_id.clone().unwrap_or_default();
+                        self.backend.check_write(&cid, "rank").err()
+                    });
+                    if let Some(e) = refused {
+                        return self.info(e);
+                    }
+                } else if let Err(e) = self.may_rank() {
+                    return self.info(e);
+                }
+            } else if k.code == KeyCode::Char('u') && k.modifiers.is_empty() {
+                // undo: allowed; the changes it makes pass the same checks
             } else if !self.allowed_read_only(k) {
                 return self.info(why);
             }
@@ -3652,14 +3703,54 @@ impl App {
     fn limited_writes_ok(&self, changes: &[Change]) -> Result<(), String> {
         let p = self.project.as_ref().ok_or("not loaded")?;
         for c in changes {
-            let Change::Text { item, body, .. } = c else { return Err(self.read_only.unwrap_or(crate::jira::READ_ONLY).into()) };
-            let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
-            if &it.body != body {
-                return Err("Only the title can be changed here, not the description".into());
+            match c {
+                Change::Text { item, body, .. } => {
+                    let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
+                    if &it.body != body {
+                        return Err("Only the title can be changed here, not the description".into());
+                    }
+                    self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
+                }
+                Change::Move { item, .. } => {
+                    let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
+                    self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "rank")?;
+                }
+                _ => return Err(self.read_only.unwrap_or(crate::jira::READ_ONLY).into()),
             }
-            self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
         }
         Ok(())
+    }
+
+    /// Read-only backend with allowed writes: may the issues a move would take (the
+    /// selection, else the focused issue) be ranked?
+    fn may_rank(&self) -> Result<(), String> {
+        let p = self.project.as_ref().ok_or("not loaded")?;
+        let ids: Vec<String> = if self.selected.is_empty() { self.focused_id().into_iter().collect() } else { self.selected.iter().cloned().collect() };
+        if ids.is_empty() {
+            return Err("No issue under the cursor".into());
+        }
+        for id in ids {
+            let it = p.items.iter().find(|i| i.id == id).ok_or("issue vanished")?;
+            self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "rank")?;
+        }
+        Ok(())
+    }
+
+    /// Display ids of the issues a group of changes touches (in order, once each).
+    fn changed_keys(&self, changes: &[Change]) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for c in changes {
+            let id = match c {
+                Change::Text { item, .. } | Change::Move { item, .. } => item,
+                Change::Status { item, .. } | Change::Milestone { item, .. } | Change::IssueType { item, .. } | Change::Labels { item, .. } | Change::Closed { item, .. } => item,
+                _ => continue,
+            };
+            let shown = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == id)).map(|i| i.display_id()).unwrap_or_else(|| id.clone());
+            if !out.contains(&shown) {
+                out.push(shown);
+            }
+        }
+        out
     }
 
     fn allowed_read_only(&self, k: KeyEvent) -> bool {
@@ -3842,11 +3933,66 @@ pub async fn sync_worker(
     }
 }
 
+/// Keys that move issues (and so rank them in the tracker).
+fn is_rank_key(k: KeyEvent) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    match k.code {
+        KeyCode::Char('J' | 'K' | ',') => !ctrl,
+        KeyCode::Char('j' | 'k') => ctrl,
+        KeyCode::Up | KeyCode::Down => ctrl || shift,
+        KeyCode::Char(c) => ")!@#$%^&*(".contains(c),
+        _ => false,
+    }
+}
+
 /// Is this error a missing connection (network, DNS, timeout) rather than an answer
 /// from the tracker? reqwest describes all of those as "error sending request".
 pub fn is_offline_error(e: &str) -> bool {
     let e = e.to_lowercase();
     ["error sending request", "dns error", "connection refused", "network is unreachable", "timed out"].iter().any(|m| e.contains(m))
+}
+
+/// The moves that produce the order of `rows` for the `moved` issues: each goes after
+/// the issue above it. The list is split into segments at status section headers;
+/// the first issue of a segment goes directly before the next issue of its segment
+/// (= after that issue's predecessor in the project order), so hidden issues and other
+/// sections keep their place.
+fn placements(p: &Project, rows: &[RowRef], moved: &HashSet<String>) -> Result<Vec<Change>, String> {
+    let id_at = |k: usize| match rows[k] {
+        RowRef::Item(i) => Some(p.items[i].id.clone()),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut prev: Option<String> = None; // issue above, in this segment
+    for k in 0..rows.len() {
+        if matches!(rows[k], RowRef::Section(..)) {
+            prev = None;
+            continue;
+        }
+        let Some(id) = id_at(k) else { continue };
+        if moved.contains(&id) {
+            let after = match &prev {
+                Some(a) => Some(a.clone()),
+                None => {
+                    // first in its segment: before the next unmoved issue of the segment
+                    let next = (k + 1..rows.len())
+                        .take_while(|&j| !matches!(rows[j], RowRef::Section(..)))
+                        .filter_map(id_at)
+                        .find(|x| !moved.contains(x));
+                    let Some(next) = next else {
+                        prev = Some(id);
+                        continue; // nothing unmoved here to place against
+                    };
+                    let ix = p.index_of(&next).ok_or("issue vanished")?;
+                    p.items[..ix].iter().rev().map(|i| i.id.clone()).find(|x| !moved.contains(x))
+                }
+            };
+            out.push(Change::Move { item: id.clone(), after });
+        }
+        prev = Some(id);
+    }
+    Ok(out)
 }
 
 /// Does the remote version of an issue differ from the shown one in something visible?
@@ -3994,9 +4140,10 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
                 Some(a) => p.index_of(a).map(|x| x + 1).unwrap_or(i),
             };
             p.items.insert(pos, it);
+            let before_id = p.items.get(pos + 1).map(|x| x.id.clone());
             Ok(Some((
                 Change::Move { item: item.clone(), after: old_after },
-                vec![RemoteOp::Move { project_id, item_id: item, after_id: after }],
+                vec![RemoteOp::Move { project_id, item_id: item, after_id: after, before_id }],
             )))
         }
         Change::MilestoneOpen { title, open } => {
@@ -4559,6 +4706,121 @@ mod tests {
         send("five");
         assert!(results(1, &mut rx)[0].is_ok());
         assert_eq!(fake.0.lock().unwrap().last().unwrap(), "five");
+    }
+
+    fn sectioned(a: &mut App) {
+        let p = a.project.as_mut().unwrap();
+        p.columns = vec![
+            Column { name: "Doing".into(), role: Role::Active },
+            Column { name: "Todo".into(), role: Role::Active },
+        ];
+        for (id, st) in [("A", "Todo"), ("B", "Doing"), ("C", "Todo"), ("D", "Todo"), ("E", "Doing")] {
+            p.items.iter_mut().find(|i| i.id == id).unwrap().status = Some(st.into());
+        }
+        a.cursors.clear();
+    }
+
+    /// Moves in status sections: neighbours come from the own section; the first issue
+    /// of a section goes before the next one ("before" for the top of the project);
+    /// a move across a section header (= a status change) is refused.
+    #[test]
+    fn moves_inside_status_sections() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E"]);
+        sectioned(&mut a);
+        a.focus = Focus::List;
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 3> A C D");
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        // C up: first of Todo → directly before A, which is first in the project
+        focus(&mut a, "C");
+        a.on_key(k('K'));
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 3> C A D");
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].contains("item_id: \"C\", after_id: None, before_id: Some(\"A\")"), "{ops:?}");
+        // A down: after D, its neighbour in the same section (not E from Doing)
+        focus(&mut a, "A");
+        a.on_key(k('J'));
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 3> C D A");
+        let ops = sent_ops();
+        assert!(ops[0].contains("item_id: \"A\", after_id: Some(\"D\")"), "{ops:?}");
+        // C up again: across the "Todo" header into Doing → refused, nothing sent
+        focus(&mut a, "C");
+        a.on_key(k('K'));
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 3> C D A");
+        assert!(sent_ops().is_empty());
+        assert!(a.message.as_ref().unwrap().0.contains("another status"));
+    }
+
+    /// Jira with rank writes: J/K on allowlisted issues send Move ops; others are refused
+    /// before anything changes; more than CONFIRM_OVER issues ask first (naming them);
+    /// undo is a rank write, too.
+    #[test]
+    fn rank_writes_with_allowlist_and_confirmation() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E", "F"]);
+        let keys = ["PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4", "PROJ-5", "PROJ-6"];
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: keys[..5].iter().map(|k| k.to_string()).collect(), // not PROJ-6
+                fields: vec!["rank".into()],
+                per_minute: 100,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        for (it, key) in a.project.as_mut().unwrap().items.iter_mut().zip(keys) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+        }
+        a.focus = Focus::List;
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        // allowlisted: moves and sends
+        focus(&mut a, "A");
+        a.on_key(k('J'));
+        assert_eq!(layout(&a), "B A C D E F");
+        assert_eq!(sent_ops().len(), 1);
+        // undo is allowed (and sent)
+        a.on_key(k('u'));
+        assert_eq!(layout(&a), "A B C D E F");
+        assert_eq!(sent_ops().len(), 1);
+        // not allowlisted: refused before anything changes
+        focus(&mut a, "F");
+        a.on_key(k('K'));
+        assert_eq!(layout(&a), "A B C D E F");
+        assert!(a.message.as_ref().unwrap().0.contains("PROJ-6"));
+        assert!(sent_ops().is_empty());
+        // four issues at once: a question that names them; "n" cancels
+        for id in ["A", "B", "C", "D"] {
+            a.selected.insert(id.into());
+        }
+        focus(&mut a, "E");
+        a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL)); // to the bottom
+        let q = a.confirm.as_ref().expect("asks first").0.clone();
+        assert!(q.contains("4 issues") && q.contains("PROJ-1") && q.contains("PROJ-4"), "{q}");
+        a.on_key(k('n'));
+        assert_eq!(layout(&a), "A B C D E F");
+        assert!(sent_ops().is_empty());
+        // ... "y" sends them
+        a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        a.on_key(k('y'));
+        assert_ne!(layout(&a), "A B C D E F");
+        assert_eq!(sent_ops().len(), 4);
+        // other edits stay refused
+        a.selected.clear();
+        focus(&mut a, "A");
+        a.on_key(k('d'));
+        a.on_key(k('r'));
+        assert!(a.input.is_none(), "title is not on the field allowlist");
+        assert!(sent_ops().is_empty());
     }
 
     /// Jira with title writes enabled: `r` works on allowlisted issues only, every other

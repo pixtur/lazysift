@@ -124,6 +124,10 @@ pub enum RemoteOp {
         project_id: String,
         item_id: String,
         after_id: Option<String>,
+        /// The item that follows at the new place (for trackers that need "before Y"
+        /// when there is no "after", e.g. Jira at the top of the list).
+        #[serde(default)]
+        before_id: Option<String>,
     },
     UpdateText {
         content_id: String,

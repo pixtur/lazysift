@@ -1,13 +1,13 @@
 //! Jira Data Center / Server backend (REST API v2, personal access token).
 //!
-//! **Read-only, except the title of allowlisted issues** (`[jira.writes]` in the personal
-//! config file, off by default, dry run by default). The client's only write request is
-//! `Client::put_summary`; every other write method returns an error. A title write
-//! passes these guards, in this order (see "Remote writes" in CLAUDE.md):
-//! writes enabled, issue and field on the allowlists, session limit, loaded in this
-//! session, description unchanged, still inside the scope, unchanged in Jira since
-//! loading (`updated` and title), journal entry on disk, dry run, then the PUT with only
-//! the summary, and reading the issue back to verify it.
+//! **Read-only, except the title and the rank of allowlisted issues** (`[jira.writes]` in
+//! the personal config file, off by default, dry run by default). The client's only
+//! write requests are `Client::put_summary` and `Client::put_rank`; every other write
+//! method returns an error. A write passes these guards, in this order (see "Remote
+//! writes" in CLAUDE.md): writes enabled, issue and field on the allowlists, session
+//! limit, loaded in this session, (title: description unchanged), still inside the
+//! scope, unchanged in Jira since loading (`updated` and title), journal entry on disk,
+//! dry run, then the request with only that change, and reading back to verify it.
 //!
 //! Everything specific to one Jira installation (column roles, version scheme)
 //! comes from the config file (rule 6 in CLAUDE.md). Defaults come from Jira's own
@@ -24,7 +24,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const READ_ONLY: &str = "Jira is read-only in this version of lazysift";
-pub const TITLES_ONLY: &str = "Jira: only titles of allowlisted issues can be changed";
+pub const LIMITED: &str = "Jira: only the allowlisted fields of allowlisted issues can be changed";
 /// Name of the status panel entry for statuses the board doesn't show.
 pub const OFF_BOARD: &str = "Off board";
 
@@ -92,7 +92,31 @@ impl Client {
         Ok(v)
     }
 
-    /// The only write request: set the summary of one issue. Nothing else is sent.
+    /// Rank one issue directly after / before another (Jira Agile API).
+    async fn put_rank(&self, key: &str, after: bool, reference: &str, field_id: u64) -> Result<()> {
+        if !crate::config::is_issue_key(key) || !crate::config::is_issue_key(reference) {
+            bail!("not an issue key: {key} / {reference}");
+        }
+        let path = "/rest/agile/1.0/issue/rank";
+        let resp = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .json(&rank_body(key, after, reference, field_id))
+            .send()
+            .await
+            .with_context(|| format!("PUT {path}"))?;
+        let status = resp.status();
+        // 204: done. 207 (multi-status) means at least one issue failed: an error here.
+        if status.as_u16() != 204 {
+            let v: Value = resp.json().await.unwrap_or_default();
+            bail!("Jira HTTP {status} for PUT {path}: {v}");
+        }
+        Ok(())
+    }
+
+    /// Set the summary of one issue. Nothing else is sent.
     async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
         if !crate::config::is_issue_key(key) {
             bail!("not an issue key: {key}");
@@ -114,6 +138,12 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// The JSON of a rank write: one issue, placed directly after (or before) another.
+fn rank_body(key: &str, after: bool, reference: &str, field_id: u64) -> Value {
+    let side = if after { "rankAfterIssue" } else { "rankBeforeIssue" };
+    serde_json::json!({ "issues": [key], side: reference, "rankCustomFieldId": field_id })
 }
 
 /// The JSON of a title write: the summary and nothing else.
@@ -225,6 +255,82 @@ impl Jira {
         if self.writes.load(Ordering::SeqCst) >= w.session_limit {
             return Err(format!("Jira: write limit of this session reached ({}); restart lazysift to continue", w.session_limit));
         }
+        Ok(())
+    }
+
+    /// The board's rank field (`ranking.rankCustomFieldId`), from the last full load.
+    fn rank_field(&self) -> Option<u64> {
+        self.meta.lock().unwrap().as_ref()?.board.as_ref()?["ranking"]["rankCustomFieldId"].as_u64()
+    }
+
+    /// Place one issue directly after (or before) another, through every guard.
+    async fn write_rank(&self, key: &str, after_id: Option<&str>, before_id: Option<&str>) -> Result<()> {
+        self.allowed(key, "rank").map_err(|e| anyhow!(e))?;
+        let (after, reference) = match (after_id, before_id) {
+            (Some(a), _) => (true, a),
+            (None, Some(b)) => (false, b),
+            (None, None) => bail!("{key}: no issue to place it next to; nothing sent"),
+        };
+        if !crate::config::is_issue_key(key) || !crate::config::is_issue_key(reference) || key == reference {
+            bail!("not a valid rank change: {key} next to {reference}");
+        }
+        let Some(field) = self.rank_field() else { bail!("ranking needs [jira.board] (its rank field); nothing sent") };
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        let now = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[
+                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
+                    ("maxResults", "2".into()),
+                    ("fields", format!("summary,updated,customfield_{field}")),
+                ],
+            )
+            .await?;
+        still_as_loaded(key, &before, &now)?;
+        let old_rank = now["issues"][0]["fields"][format!("customfield_{field}")].clone();
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let place = if after { serde_json::json!({ "after": reference }) } else { serde_json::json!({ "before": reference }) };
+        let request = serde_json::json!({ "method": "PUT", "path": "/rest/agile/1.0/issue/rank", "body": rank_body(key, after, reference, field) });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "rank",
+                "old": old_rank, "new": place, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would rank {key} {} {reference} (not sent; see {})", if after { "after" } else { "before" }, self.journal.display());
+        }
+        if let Err(e) = self.client.put_rank(key, after, reference, field).await {
+            let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+            return Err(e);
+        }
+        // Read back: the two issues in rank order.
+        let v = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[
+                    ("jql", format!("key in ({key}, {reference}) ORDER BY cf[{field}] ASC")),
+                    ("maxResults", "2".into()),
+                    ("fields", "updated".into()),
+                ],
+            )
+            .await?;
+        let order: Vec<String> = v["issues"].as_array().into_iter().flatten().filter_map(|i| str_of(&i["key"])).collect();
+        let want = if after { vec![reference.to_string(), key.to_string()] } else { vec![key.to_string(), reference.to_string()] };
+        if order != want {
+            let _ = journal(&self.journal, entry(&format!("sent, but Jira's order is {order:?}")));
+            bail!("{key}: Jira shows a different order after the change; reloading");
+        }
+        let updated = v["issues"].as_array().into_iter().flatten().find(|i| i["key"] == key).and_then(|i| str_of(&i["fields"]["updated"])).unwrap_or_default();
+        // Does ranking change `updated`? (It decides whether the refresh sees reorders.)
+        let _ = journal(&self.journal, entry(&format!("verified (updated changed: {})", updated != before.updated)));
+        self.loaded.lock().unwrap().insert(key.to_string(), Loaded { updated, ..before });
         Ok(())
     }
 
@@ -423,7 +529,7 @@ impl Backend for Jira {
         format!("jira-{safe}-{:016x}", fnv1a(&self.cfg.scope))
     }
     fn read_only(&self) -> Option<&'static str> {
-        Some(if self.cfg.writes.enabled { TITLES_ONLY } else { READ_ONLY })
+        Some(if self.cfg.writes.enabled { LIMITED } else { READ_ONLY })
     }
     fn check_write(&self, content_id: &str, field: &str) -> Result<(), String> {
         self.allowed(content_id, field)
@@ -442,7 +548,7 @@ impl Backend for Jira {
     }
     fn write_mode(&self) -> Option<String> {
         let w = &self.cfg.writes;
-        w.enabled.then(|| format!("titles · {}", if w.dry_run { "dry run" } else { "LIVE" }))
+        w.enabled.then(|| format!("{} · {}", w.fields.join(", "), if w.dry_run { "dry run" } else { "LIVE" }))
     }
     fn load(&self) -> BoxFut<'_, Project> {
         Box::pin(self.load_project())
@@ -460,7 +566,8 @@ impl Backend for Jira {
         Box::pin(async move {
             match op {
                 RemoteOp::UpdateText { content_id, title, body, .. } => self.write_title(content_id, title, body).await,
-                _ => Err(anyhow!(TITLES_ONLY)),
+                RemoteOp::Move { item_id, after_id, before_id, .. } => self.write_rank(item_id, after_id.as_deref(), before_id.as_deref()).await,
+                _ => Err(anyhow!(LIMITED)),
             }
         })
     }
@@ -917,8 +1024,8 @@ mod tests {
         assert_eq!(off.check_write("PROJ-2", "title"), Err(READ_ONLY.to_string()));
         assert_eq!(off.write_mode(), None);
         let j = Jira::new(writes_cfg(true), "t".into());
-        assert_eq!(j.read_only(), Some(TITLES_ONLY), "everything else stays refused");
-        assert_eq!(j.write_mode().as_deref(), Some("titles · dry run"));
+        assert_eq!(j.read_only(), Some(LIMITED), "everything else stays refused");
+        assert_eq!(j.write_mode().as_deref(), Some("title · dry run"));
         assert!(j.check_write("PROJ-2", "title").is_ok());
         assert!(j.check_write("PROJ-3", "title").unwrap_err().contains("allowlist"));
         assert!(j.check_write("PROJ-2", "labels").unwrap_err().contains("allowlist"));
@@ -938,8 +1045,11 @@ mod tests {
         };
         let err = |op: RemoteOp| rt().block_on(j.execute(&op)).map_err(|e| e.to_string());
         // other ops
-        let mv = RemoteOp::Move { project_id: "p".into(), item_id: "PROJ-2".into(), after_id: None };
-        assert_eq!(err(mv).unwrap_err(), TITLES_ONLY);
+        let comment = RemoteOp::AddComment { content_id: "PROJ-2".into(), body: "x".into() };
+        assert_eq!(err(comment).unwrap_err(), LIMITED);
+        // rank: not on the field allowlist (this config allows the title only)
+        let mv = RemoteOp::Move { project_id: "p".into(), item_id: "PROJ-2".into(), after_id: Some("PROJ-1".into()), before_id: None };
+        assert!(err(mv).unwrap_err().contains("rank is not on the write allowlist"));
         // not on the allowlist
         assert!(err(text("PROJ-3", "New", "")).unwrap_err().contains("allowlist"));
         // not loaded in this session
@@ -957,6 +1067,40 @@ mod tests {
         // same title: nothing to do
         assert!(err(text("PROJ-2", "Old", "The *description*")).is_ok());
         assert_eq!(j.writes.load(Ordering::SeqCst), 0, "refusals don't count");
+    }
+
+    /// Rank writes: the JSON names one issue and one neighbour; refusals happen before
+    /// anything is sent.
+    #[test]
+    fn rank_body_and_refusals() {
+        assert_eq!(
+            rank_body("PROJ-2", true, "PROJ-1", 10019).to_string(),
+            r#"{"issues":["PROJ-2"],"rankAfterIssue":"PROJ-1","rankCustomFieldId":10019}"#
+        );
+        assert_eq!(
+            rank_body("PROJ-2", false, "PROJ-3", 10019).to_string(),
+            r#"{"issues":["PROJ-2"],"rankBeforeIssue":"PROJ-3","rankCustomFieldId":10019}"#
+        );
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["rank".into()];
+        let j = Jira::new(c, "t".into());
+        let mv = |item: &str, after: Option<&str>, before: Option<&str>| RemoteOp::Move {
+            project_id: "p".into(),
+            item_id: item.into(),
+            after_id: after.map(String::from),
+            before_id: before.map(String::from),
+        };
+        let err = |op: RemoteOp| rt().block_on(j.execute(&op)).unwrap_err().to_string();
+        assert!(err(mv("PROJ-3", Some("PROJ-2"), None)).contains("allowlist"));
+        assert!(err(mv("PROJ-2", None, None)).contains("no issue to place it next to"));
+        assert!(err(mv("PROJ-2", Some("x/../y"), None)).contains("not a valid rank change"));
+        assert!(err(mv("PROJ-2", Some("PROJ-2"), None)).contains("not a valid rank change"));
+        // no board loaded: no rank field, nothing sent
+        assert!(err(mv("PROJ-2", Some("PROJ-1"), None)).contains("needs [jira.board]"));
+        // title is not on this field allowlist
+        let t = RemoteOp::UpdateText { content_id: "PROJ-2".into(), is_pr: false, title: "x".into(), body: String::new() };
+        assert!(err(t).contains("title is not on the write allowlist"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
     }
 
     /// The incremental refresh asks for the scope, changed in the last minutes.

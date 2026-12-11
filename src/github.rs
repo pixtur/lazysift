@@ -324,7 +324,7 @@ impl Client {
             })
             .await?;
         }
-        self.execute(&RemoteOp::Move { project_id: project_id.clone(), item_id: item_id.clone(), after_id: after_id.clone() })
+        self.execute(&RemoteOp::Move { project_id: project_id.clone(), item_id: item_id.clone(), after_id: after_id.clone(), before_id: None })
             .await?;
         Ok(Created { item_id, content_id, number, url })
     }
@@ -381,7 +381,7 @@ impl Client {
                 "mutation($id:ID!){reopenPullRequest(input:{pullRequestId:$id}){clientMutationId}}",
                 json!({"id": content_id}),
             ),
-            RemoteOp::Move { project_id, item_id, after_id } => (
+            RemoteOp::Move { project_id, item_id, after_id, .. } => (
                 "mutation($p:ID!,$i:ID!,$a:ID){updateProjectV2ItemPosition(input:{projectId:$p,itemId:$i,afterId:$a}){clientMutationId}}",
                 json!({"p": project_id, "i": item_id, "a": after_id}),
             ),

@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live on one test ticket) · next: Stage 2 (Rank) after the user's go · last updated 2026-12-11
+Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 built** (rank) · next: the user tests ranking on the test ticket · last updated 2026-12-11
 
 ## Goal
 
@@ -180,8 +180,20 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 
 ### Stage 2: Rank
 
-- [ ] Moves in the list, including moves inside a filtered list and group moves.
-- [ ] Confirmation when a single action ranks more than a few issues.
+- [x] Moves in the list, including moves inside a filtered list and group moves:
+      `RemoteOp::Move` (+ `before_id` for the top), `PUT /rest/agile/1.0/issue/rank` with
+      one issue and `rankAfterIssue` / `rankBeforeIssue` and the board's rank field
+      (`Client::put_rank`). Same guards as titles; field `rank` on the allowlist.
+      Verified by reading both issues in rank order; the journal notes whether
+      `updated` changed (the open question of the incremental refresh).
+- [x] Status sections: neighbours from the own section only (`placements`), the first
+      issue of a section goes before the next one; a move across a header is refused
+      (that is a status change, Stage 5).
+- [x] Confirmation when a single action changes more than `CONFIRM_OVER` (3) issues,
+      naming them. Undo (`u`) allowed; its changes pass the same checks.
+- [ ] Tested by the user: dry run, then live, on the test ticket inside its section.
+- [ ] Later, the user's decision: widen the allowlist beyond test tickets (e.g. a
+      wildcard for the whole scope, per field).
 
 ### Stage 3: labels and Fix Version
 

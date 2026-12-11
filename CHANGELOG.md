@@ -26,6 +26,9 @@ All notable changes to lazysift. The format follows
   changes since the last session).
 - Jira: incremental refresh every 10 seconds (only issues changed in the last minutes,
   merged in place; a key check every 2 minutes notices issues that came or went).
+- Jira: **ranking** allowlisted issues with the move keys (`[jira.writes] fields = ["rank"]`),
+  with the same guards as titles; an action on more than three issues asks first; undo
+  works for moves and renames. In status sections, issues move only inside their section.
 - Jira: changing the **title** of allowlisted issues (`r`), off by default and only
   possible from `.lazysift.local.toml` (`[jira.writes]`). Dry run by default; checks scope
   and remote changes before sending, keeps a journal, sends only the title and verifies it;
