@@ -4992,6 +4992,29 @@ mod tests {
         assert_eq!(ms[..ms.find("Milestone  ").unwrap()].chars().count(), x, "{ms}");
     }
 
+    /// Search words are marked in the cursor row too (its background no longer covers
+    /// them) and in the detail panel (title, description).
+    #[test]
+    fn search_marks_in_cursor_row_and_detail() {
+        let (mut a, _rt) = app(&["Improve display of tire-check result", "Other"]);
+        a.project.as_mut().unwrap().items[0].body = "The integrated tire-check".into();
+        a.focus = Focus::List;
+        a.search = "tire".into();
+        focus(&mut a, "Improve display of tire-check result");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 24)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let mark = crate::ui::search_mark_bg();
+        let marked: Vec<(u16, u16)> = (0..24u16)
+            .flat_map(|y| (0..160u16).map(move |x| (x, y)))
+            .filter(|&(x, y)| buf[(x, y)].bg == mark && buf[(x, y)].symbol() == "t")
+            .collect();
+        let detail_x = 100;
+        assert!(marked.iter().any(|&(x, _)| x < detail_x), "the cursor row: {marked:?}");
+        let in_detail = marked.iter().filter(|&&(x, _)| x >= detail_x).count();
+        assert!(in_detail >= 2, "detail title and description: {marked:?}");
+    }
+
     /// The editor wraps at spaces; only a word longer than a row is split.
     #[test]
     fn editor_wraps_at_words() {

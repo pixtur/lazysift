@@ -60,6 +60,11 @@ fn panel_block(focused: bool) -> Block<'static> {
 
 /// Draw a "├────┤" rule joining the borders of `outer` at row `y`.
 /// `text` with every occurrence of the search words marked (case-insensitive).
+/// The background of a search match.
+pub fn search_mark_bg() -> Color {
+    blend(PEACH, BASE, 0.28)
+}
+
 fn highlight(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
     let chars: Vec<char> = text.chars().collect();
     let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
@@ -76,7 +81,7 @@ fn highlight(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
         }
     }
     // a light shade behind the match; the text keeps its color
-    let mark = base.bg(blend(PEACH, BASE, 0.28));
+    let mark = base.bg(search_mark_bg());
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
@@ -647,6 +652,20 @@ fn field_lines(key: Span<'static>, values: Vec<Span<'static>>, sep: &str, width:
     out
 }
 
+/// Mark the search words in rendered lines (detail panel), keeping each span's style.
+fn mark_matches(lines: Vec<Line<'static>>, query: &str) -> Vec<Line<'static>> {
+    if query.trim().is_empty() {
+        return lines;
+    }
+    lines
+        .into_iter()
+        .map(|l| {
+            let spans: Vec<Span> = l.spans.into_iter().flat_map(|s| highlight(&s.content, query, s.style)).collect();
+            Line { spans, ..l }
+        })
+        .collect()
+}
+
 /// Color of a title prefix and the labels it names.
 const PREFIX_COLOR: Color = SAPPHIRE;
 
@@ -803,9 +822,18 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         let k = 1.0 - since.as_secs_f32() / LAND_FADE.as_secs_f32();
         (k > 0.0).then_some((k * k, &a.items))
     });
+    // scrolled with the wheel: keep the view instead of pulling it back to the cursor
+    let free = app.list_free == Some(app.list_cursor);
+    // the cursor row's background is its row style: the table's highlight style would be
+    // painted over the search marks
+    let cur_bg = Style::default().bg(cursor_bg(app, focused));
     let rows: Vec<Row> = vis
         .iter()
-        .map(|&r| match r {
+        .enumerate()
+        .map(|(k, &r)| (!free && k == app.list_cursor, r))
+        .map(|(is_cur, r)| match r {
+            RowRef::Item(i) if is_cur && !flying.iter().any(|(id, _)| *id == p.items[i].id) => item_row(app, &p.items[i], &ctx).style(cur_bg),
+            RowRef::Extra(i) if is_cur => item_row(app, &p.items[i], &ctx).style(cur_bg.add_modifier(Modifier::DIM)),
             RowRef::Item(i) if !flying.iter().any(|(id, _)| *id == p.items[i].id) => {
                 let row = item_row(app, &p.items[i], &ctx);
                 match landed {
@@ -817,16 +845,14 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             }
             // search match outside the filters: dimmed a little
             RowRef::Extra(i) => item_row(app, &p.items[i], &ctx).style(Style::default().add_modifier(Modifier::DIM)),
+            // separators, section headers: drawn on top later, the cursor tint below them
+            _ if is_cur => Row::new(vec![Cell::from("")]).style(cur_bg),
             _ => Row::new(vec![Cell::from("")]),
         })
         .collect();
 
     let widths = ctx.widths(app, table_area.width);
-    let table = Table::new(rows, widths.clone())
-        .column_spacing(1)
-        .row_highlight_style(Style::default().bg(cursor_bg(app, focused)));
-    // scrolled with the wheel: keep the view instead of pulling it back to the cursor
-    let free = app.list_free == Some(app.list_cursor);
+    let table = Table::new(rows, widths.clone()).column_spacing(1);
     if !free {
         app.list_free = None;
     }
@@ -1342,7 +1368,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     lines.extend(tail);
 
     f.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)),
+        Paragraph::new(mark_matches(lines, &app.search)).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)),
         inner,
     );
 }
