@@ -59,14 +59,46 @@ fn panel_block(focused: bool) -> Block<'static> {
 }
 
 /// Draw a "├────┤" rule joining the borders of `outer` at row `y`.
+/// `text` with every occurrence of the search words marked (case-insensitive).
+fn highlight(text: &str, query: &str, base: Style) -> Vec<Span<'static>> {
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let mut hit = vec![false; chars.len()];
+    for term in query.split_whitespace() {
+        let t: Vec<char> = term.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect();
+        if t.is_empty() || t.len() > lower.len() {
+            continue;
+        }
+        for i in 0..=lower.len() - t.len() {
+            if lower[i..i + t.len()] == t[..] {
+                hit[i..i + t.len()].iter_mut().for_each(|h| *h = true);
+            }
+        }
+    }
+    // a light shade behind the match; the text keeps its color
+    let mark = base.bg(blend(PEACH, BASE, 0.28));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let j = (i..chars.len()).find(|&j| hit[j] != hit[i]).unwrap_or(chars.len());
+        out.push(Span::styled(chars[i..j].iter().collect::<String>(), if hit[i] { mark } else { base }));
+        i = j;
+    }
+    out
+}
+
 fn rule(f: &mut Frame, outer: Rect, y: u16, focused: bool) {
+    rule_color(f, outer, y, if focused { LAVENDER } else { SURFACE1 });
+}
+
+fn rule_color(f: &mut Frame, outer: Rect, y: u16, color: Color) {
     let w = outer.width as usize;
     if w < 2 {
         return;
     }
     let s = format!("├{}┤", "─".repeat(w - 2));
     f.render_widget(
-        Paragraph::new(s).style(fg(if focused { LAVENDER } else { SURFACE1 })),
+        Paragraph::new(s).style(fg(color)),
         Rect { x: outer.x, y, width: outer.width, height: 1 },
     );
 }
@@ -174,7 +206,7 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     f.render_widget(Paragraph::new(header), parts[0]);
     for (i, (panel, e)) in entries.iter().enumerate() {
         let (name, icon) = match panel {
-            Focus::Milestones => ("Milestones", ic.milestone),
+            Focus::Milestones => (if app.is_jira() { "Versions" } else { "Milestones" }, ic.milestone),
             Focus::Status => ("Status", ic.status),
             Focus::State => ("State", ic.state),
             Focus::Type => ("Type", ic.tag),
@@ -244,15 +276,12 @@ fn draw_section(
         .enumerate()
         .map(|(i, e)| {
             let active = i == cur;
-            let progress = (panel == Focus::Milestones).then(|| app.milestone_progress(&e.filter));
-            let count = match progress {
-                Some((d, t)) => format!("{d}/{t}"),
-                None => counts[i].to_string(),
-            };
+            let count = if e.more { String::new() } else { counts[i].to_string() };
             let marker = if active { "▍" } else { " " };
-            let left_w = w.saturating_sub(count.width() + 4);
+            let mark = e.mark.as_ref().map(|m| format!("{m} ")).unwrap_or_default();
+            let left_w = w.saturating_sub(count.width() + mark.width() + 4);
             let label = trunc(&e.label, left_w);
-            let pad = w.saturating_sub(label.width() + count.width() + 3);
+            let pad = w.saturating_sub(mark.width() + label.width() + count.width() + 3);
             // Status / label entries keep their color; milestones are plain text.
             let base = if e.dim {
                 OVERLAY0
@@ -261,7 +290,7 @@ fn draw_section(
             } else {
                 TEXT
             };
-            let mut lstyle = fg(base);
+            let mut lstyle = if e.more { fg(OVERLAY0).italic() } else { fg(base) };
             if active {
                 lstyle = lstyle.fg(if e.color == TEXT { LAVENDER } else { e.color }).bold();
             }
@@ -280,20 +309,11 @@ fn draw_section(
                     Some(false) => Span::styled("◦", fg(PEACH)),
                     None => Span::raw(" "),
                 },
+                Span::styled(mark, fg(if e.dim { OVERLAY0 } else { e.color })),
                 Span::styled(label, lstyle),
                 Span::raw(" ".repeat(pad)),
-            ]
-            .into_iter()
-            .chain(match progress {
-                // done in the usual count color, total darker, slash darkest
-                Some((d, t)) => vec![
-                    Span::styled(d.to_string(), fg(if t == 0 { SURFACE1 } else { OVERLAY0 })),
-                    Span::styled("/", fg(SURFACE0)),
-                    Span::styled(t.to_string(), fg(SURFACE1)),
-                ],
-                None => vec![Span::styled(count, fg(if counts[i] == 0 { SURFACE1 } else { OVERLAY0 }))],
-            })
-            .collect::<Vec<_>>()))
+                Span::styled(count, fg(if counts[i] == 0 { SURFACE1 } else { OVERLAY0 })),
+            ]))
         })
         .collect();
     let mut st = ListState::default()
@@ -455,7 +475,11 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
                 Cell::from(Span::styled(m, fg(col)))
             }
             C::Key => Cell::from(Span::styled(ctx.key_text(it), fg(OVERLAY0))),
-            C::Title => Cell::from(Span::styled(clean(&it.title), if is_sel { fg(tcol).bold() } else { fg(tcol) })),
+            C::Title => Cell::from(Line::from(highlight(
+                &clean(&it.title),
+                &app.search,
+                if is_sel { fg(tcol).bold() } else { fg(tcol) },
+            ))),
             C::Assignee => Cell::from(match it.assignees.first().and_then(|a| ctx.people.get(a)) {
                 Some(s) => Span::styled(s.clone(), fg(PEOPLE[crate::people::color_index(s, PEOPLE.len())])),
                 None => Span::raw(""),
@@ -494,7 +518,16 @@ fn label_spans(labels: &[Label]) -> Vec<Span<'static>> {
 fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let ic = icons();
     let focused = app.focus == Focus::List;
-    let border = if focused { LAVENDER } else { SURFACE1 };
+    // Modes color the whole frame, so they can't be missed: typing a search (peach),
+    // issues selected (yellow).
+    let mode = if app.search_active {
+        Some(PEACH)
+    } else if !app.selected.is_empty() {
+        Some(YELLOW)
+    } else {
+        None
+    };
+    let border = mode.unwrap_or(if focused { LAVENDER } else { SURFACE1 });
     let vis = app.view_rows();
 
     let mut crumbs: Vec<String> = Vec::new();
@@ -520,9 +553,10 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     bottom.push((format!("{pos}/{}", vis.len()), SUBTEXT));
 
     let block = panel_block(focused)
+        .border_style(fg(border))
         .title(Line::from(vec![
             Span::styled("┤", fg(border)),
-            Span::styled(" 0 ", fg(if focused { LAVENDER } else { OVERLAY0 })),
+            Span::styled(" 0 ", fg(if mode.is_some() || focused { border } else { OVERLAY0 })),
             Span::styled("├", fg(border)),
         ]))
         .title_bottom(segs(&bottom, border));
@@ -538,19 +572,26 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         Span::styled(clean(&crumbs.join("  ›  ")), fg(BLUE).bold()),
     ]);
     f.render_widget(Paragraph::new(title), Rect { height: 1, ..inner });
-    rule(f, area, inner.y + 1, focused);
+    rule_color(f, area, inner.y + 1, border);
+    let matches = vis.iter().filter(|r| matches!(r, RowRef::Item(_) | RowRef::Extra(_))).count();
+    let found = format!("   {matches} match{}", if matches == 1 { "" } else { "es" });
     let search = if app.search_active {
         Line::from(vec![
-            Span::styled(format!(" {} ", ic.search), fg(YELLOW)),
-            Span::styled(app.search.clone(), fg(TEXT)),
-            Span::styled("▏", fg(LAVENDER)),
+            Span::styled(format!(" {} ", ic.search), fg(PEACH).bold()),
+            Span::styled(app.search.clone(), fg(TEXT).bold()),
+            Span::styled("▏", fg(PEACH)),
+            Span::styled(found, fg(PEACH)),
+            Span::styled("   enter keep · esc clear", fg(SUBTEXT)),
         ])
+        .style(Style::default().bg(blend(PEACH, BASE, 0.22)))
     } else if !app.search.is_empty() {
         Line::from(vec![
-            Span::styled(format!(" {} ", ic.search), fg(GREEN)),
-            Span::styled(app.search.clone(), fg(TEXT)),
-            Span::styled("   (esc to clear)", fg(OVERLAY0)),
+            Span::styled(format!(" {} ", ic.search), fg(YELLOW).bold()),
+            Span::styled(app.search.clone(), fg(YELLOW).bold()),
+            Span::styled(found, fg(YELLOW)),
+            Span::styled("   esc clear", fg(OVERLAY0)),
         ])
+        .style(Style::default().bg(blend(YELLOW, BASE, 0.12)))
     } else {
         Line::from(vec![
             Span::styled(format!(" {} ", ic.search), fg(GREEN)),
@@ -985,8 +1026,18 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         lines.extend(markdown(&it.body));
     }
 
-    if it.comment_count > 0 {
-        let head = format!(" {} Comments ({}) ", ic.comment, it.comment_count);
+    // Jira doesn't report a count up front: show the number once they are loaded.
+    let loaded = match app.comments.get(&it.id) {
+        Some(CommentState::Loaded(cs)) => Some(cs.len()),
+        _ => None,
+    };
+    let has = loaded.map_or(it.comment_count > 0, |n| n > 0);
+    if has {
+        let head = match loaded {
+            Some(n) => format!(" {} Comments ({n}) ", ic.comment),
+            None if jira => format!(" {} Comments ", ic.comment),
+            None => format!(" {} Comments ({}) ", ic.comment, it.comment_count),
+        };
         lines.push(Line::raw(""));
         lines.push(Line::from(vec![
             Span::styled("──", fg(SURFACE1)),

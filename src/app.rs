@@ -55,7 +55,14 @@ pub struct Entry {
     #[allow(dead_code)] // sidebar is icon-free now; kept for a possible compact mode
     pub icon: &'static str,
     pub dim: bool,
+    /// Symbol drawn before the label (status panel: the column's icon).
+    pub mark: Option<String>,
+    /// The "show N more…" line of a shortened list (no filter of its own).
+    pub more: bool,
 }
+
+/// Milestones (versions) shown before "show N more…".
+pub const MILESTONES_SHOWN: usize = 4;
 
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -411,6 +418,8 @@ pub struct App {
     backend: Arc<dyn Backend>,
     /// Set when the backend can't change anything (Jira for now): every edit is refused.
     pub read_only: Option<&'static str>,
+    /// The milestone panel shows all milestones (the user moved onto "show N more…").
+    ms_more: bool,
     /// List columns, people aliases, type icons (from the config file).
     pub display: crate::config::Display,
     msg_tx: UnboundedSender<Msg>,
@@ -493,6 +502,7 @@ impl App {
             known_sep_ids: HashSet::new(),
             rt,
             read_only: backend.read_only(),
+            ms_more: false,
             display,
             backend,
             msg_tx,
@@ -520,7 +530,7 @@ impl App {
     fn apply_state(&mut self, st: UiState) {
         for &f in &SIDEBAR {
             if let Some(label) = st.filters.get(Self::panel_name(f)) {
-                if let Some(i) = self.entries(f).iter().position(|e| &e.label == label) {
+                if let Some(i) = self.entries_with(f, false).iter().position(|e| &e.label == label) {
                     self.cursors.insert(f, i);
                 }
             }
@@ -695,7 +705,17 @@ impl App {
         out
     }
 
+    /// Reaching "show N more…" opens the full milestone list; leaving the panel closes it.
+    fn update_more(&mut self) {
+        if self.focus != Focus::Milestones {
+            self.ms_more = false;
+        } else if self.entries(Focus::Milestones).get(self.cursor(Focus::Milestones)).is_some_and(|e| e.more) {
+            self.ms_more = true;
+        }
+    }
+
     pub fn tick(&mut self) {
+        self.update_more();
         if self.anim.is_some() && !self.animating() {
             self.anim = None;
         }
@@ -747,6 +767,11 @@ impl App {
     }
 
     pub fn entries(&self, f: Focus) -> Vec<Entry> {
+        self.entries_with(f, true)
+    }
+
+    /// Entries of a sidebar panel; `shorten`: the milestone list may end in "show N more…".
+    fn entries_with(&self, f: Focus, shorten: bool) -> Vec<Entry> {
         let ic = theme::icons();
         let Some(p) = &self.project else { return vec![] };
         let e = |label: &str, filter: Filt, color: Color, icon: &'static str| Entry {
@@ -755,17 +780,34 @@ impl App {
             color,
             icon,
             dim: false,
+            mark: None,
+            more: false,
         };
         match f {
             Focus::Milestones => {
                 let mut v = vec![
                     e("All", Filt::Any, theme::TEXT, ic.all),
-                    e("Inbox", Filt::Missing, theme::PEACH, ic.inbox),
+                    e(self.no_milestone_label(), Filt::Missing, theme::PEACH, ic.inbox),
                 ];
-                for (t, open) in p.milestones() {
+                // latest first
+                let ms: Vec<(String, bool)> = p.milestones().into_iter().rev().collect();
+                // Shortened unless the user opened the rest, or a hidden one is the filter.
+                let fixed = v.len();
+                let expanded = !shorten
+                    || (self.ms_more && self.focus == Focus::Milestones)
+                    || self.cursor(Focus::Milestones) >= fixed + MILESTONES_SHOWN;
+                let shown = if expanded { ms.len() } else { ms.len().min(MILESTONES_SHOWN) };
+                for (t, open) in &ms[..shown] {
                     v.push(Entry {
                         dim: !open,
-                        ..e(&t, Filt::Is(t.clone()), theme::BLUE, ic.milestone)
+                        ..e(t, Filt::Is(t.clone()), theme::BLUE, ic.milestone)
+                    });
+                }
+                if shown < ms.len() {
+                    v.push(Entry {
+                        dim: true,
+                        more: true,
+                        ..e(&format!("show {} more…", ms.len() - shown), Filt::Any, theme::OVERLAY0, ic.all)
                     });
                 }
                 v
@@ -776,6 +818,7 @@ impl App {
                     for c in &p.columns {
                         v.push(Entry {
                             dim: c.role == Role::Closed,
+                            mark: Some(c.icon.clone()),
                             ..e(&c.name, Filt::Is(c.name.clone()), theme::role_color(c.role), "●")
                         });
                     }
@@ -854,10 +897,11 @@ impl App {
             return true;
         }
         let hay = format!(
-            "#{} {} {} {} {} {}",
+            "#{} {} {} {} {} {} {}",
             it.number.unwrap_or(0),
             it.key.as_deref().unwrap_or(""),
             it.title,
+            it.body,
             it.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" "),
             it.assignees.join(" "),
             it.author.clone().unwrap_or_default()
@@ -880,13 +924,13 @@ impl App {
 
     /// (closed, total) issues in a milestone entry, regardless of other filters
     /// (like GitHub's milestone progress).
-    pub fn milestone_progress(&self, filter: &Filt) -> (usize, usize) {
-        let Some(p) = &self.project else { return (0, 0) };
-        p.items
-            .iter()
-            .filter(|i| matches!(i.kind, Kind::Issue | Kind::PullRequest))
-            .filter(|i| Self::panel_match(Focus::Milestones, filter, i))
-            .fold((0, 0), |(d, t), i| (d + i.closed as usize, t + 1))
+    /// The milestone panel's entry for issues without one.
+    pub fn no_milestone_label(&self) -> &'static str {
+        if self.is_jira() { "No version" } else { "No milestone" }
+    }
+
+    pub fn is_jira(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.jira)
     }
 
     pub fn active_filters(&self) -> Vec<(Focus, Filt)> {
@@ -1620,6 +1664,11 @@ impl App {
     // ───────────────────────── mouse ─────────────────────────
 
     pub fn on_mouse(&mut self, m: MouseEvent) {
+        self.on_mouse_inner(m);
+        self.update_more();
+    }
+
+    fn on_mouse_inner(&mut self, m: MouseEvent) {
         let pos = Position::new(m.column, m.row);
         let row_in = |r: Rect, offset: usize| -> Option<usize> {
             r.contains(pos).then(|| offset + (pos.y - r.y) as usize)
@@ -1738,7 +1787,9 @@ impl App {
                     }
                     self.list_cursor = row;
                     // only the filtered list can be reordered by dragging
-                    if row < self.rows().len() && self.read_only.is_none() {
+                    // read-only: separators may still be dragged (they are local)
+                    let sep = matches!(self.rows().get(row), Some(RowRef::Sep(_)));
+                    if row < self.rows().len() && (self.read_only.is_none() || sep) {
                         self.drag = Some(Drag { from_row: row, over: None });
                     }
                 }
@@ -2121,7 +2172,8 @@ impl App {
             PopupKind::Milestone | PopupKind::MilestoneDone => {
                 let done = kind == PopupKind::MilestoneDone;
                 let mut o = if done { vec![] } else { vec![none("(none)")] };
-                for (t, open) in p.milestones() {
+                // latest first, like the panel
+                for (t, open) in p.milestones().into_iter().rev() {
                     if open || done || first.milestone.as_deref() == Some(&t) {
                         o.push(PopOpt {
                             name: t.clone(),
@@ -2254,7 +2306,7 @@ impl App {
             }
         }
         let subj = self.subject(targets);
-        let name = milestone.clone().unwrap_or_else(|| "Inbox".into());
+        let name = milestone.clone().unwrap_or_else(|| self.no_milestone_label().into());
         let group = if n == 0 {
             String::new()
         } else {
@@ -2881,6 +2933,11 @@ impl App {
     // ───────────────────────── keys ─────────────────────────
 
     pub fn on_key(&mut self, k: KeyEvent) {
+        self.on_key_inner(k);
+        self.update_more();
+    }
+
+    fn on_key_inner(&mut self, k: KeyEvent) {
         if self.input.is_some() {
             return self.input_key(k);
         }
@@ -3141,8 +3198,12 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         let on_sep = self.focused_sep().is_some();
+        // Moving only a separator line changes nothing but its local position.
+        let sep_only = on_sep && self.selected.is_empty();
         match k.code {
+            KeyCode::Up | KeyCode::Down if shift && !ctrl => sep_only,
             KeyCode::Up | KeyCode::Down => !ctrl && !shift,
+            KeyCode::Char('J' | 'K') => sep_only && !ctrl,
             KeyCode::Char('j' | 'k') => !ctrl,
             KeyCode::Char('d' | 'u') => ctrl,
             KeyCode::Char('g' | 'G' | 'h' | 'l' | ' ' | 'V' | 'C' | 'y' | 'o') => true,
@@ -3808,6 +3869,70 @@ mod tests {
         assert_eq!(a.apply_group(vec![Change::Move { item: "A".into(), after: Some("C".into()) }], true), 0);
         a.send_op(RemoteOp::AddComment { content_id: "C_A".into(), body: "x".into() });
         assert!(sent_ops().is_empty());
+    }
+
+    /// Read-only: a separator line can still be moved (it is local), its group can't.
+    #[test]
+    fn read_only_moves_separator_lines_locally() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D"]);
+        sep(&mut a, 1, Some("C"), "later");
+        a.read_only = Some(crate::jira::READ_ONLY);
+        let issues_before: Vec<String> = a.project.as_ref().unwrap().items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(layout(&a), "A B [later] C D");
+        a.list_cursor = a.rows().iter().position(|r| matches!(r, RowRef::Sep(1))).unwrap();
+        a.on_key(KeyEvent::new(KeyCode::Char('K'), KeyModifiers::SHIFT));
+        assert_eq!(layout(&a), "A [later] B C D");
+        a.on_key(KeyEvent::new(KeyCode::Down, KeyModifiers::SHIFT));
+        assert_eq!(layout(&a), "A B [later] C D");
+        // Ctrl+J on the separator would move the whole group: refused
+        a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        assert_eq!(layout(&a), "A B [later] C D");
+        let issues_after: Vec<String> = a.project.as_ref().unwrap().items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(issues_after, issues_before);
+        assert!(sent_ops().is_empty());
+    }
+
+    /// More than MILESTONES_SHOWN milestones: the panel ends in "show N more…", which
+    /// opens the rest when reached; leaving the panel closes it again, unless a hidden
+    /// milestone is the filter.
+    #[test]
+    fn long_milestone_list_is_shortened() {
+        let (mut a, _rt) = app(&["A"]);
+        let ms: Vec<crate::model::Milestone> = (1..=7)
+            .map(|k| crate::model::Milestone { id: format!("M{k}"), title: format!("v{k}"), open: true, number: k })
+            .collect();
+        a.project.as_mut().unwrap().repos[0].milestones = ms;
+        let labels = |a: &App| a.entries(Focus::Milestones).iter().map(|e| e.label.clone()).collect::<Vec<_>>();
+        assert_eq!(labels(&a), vec!["All", "No milestone", "v7", "v6", "v5", "v4", "show 3 more…"]);
+        a.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        for _ in 0..6 {
+            a.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+        }
+        // reaching "show 3 more…" opened the list; the cursor is on v3
+        assert_eq!(labels(&a).len(), 9);
+        assert_eq!(a.filter_of(Focus::Milestones), Filt::Is("v3".into()));
+        // leaving the panel keeps it open, because v3 is hidden otherwise
+        a.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert_eq!(labels(&a).len(), 9);
+        // back up to v5 and leave: shortened again
+        a.on_key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
+        a.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        a.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        a.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
+        assert_eq!(labels(&a).last().map(String::as_str), Some("show 3 more…"));
+        assert_eq!(a.filter_of(Focus::Milestones), Filt::Is("v5".into()));
+    }
+
+    /// Milestones are listed latest first; M still steps to the next (later) one.
+    #[test]
+    fn milestones_latest_first_and_step_forward() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let labels: Vec<String> = a.entries(Focus::Milestones).iter().map(|e| e.label.clone()).collect();
+        assert_eq!(labels, vec!["All", "No milestone", "v2", "v1"]);
+        a.project.as_mut().unwrap().items[0].milestone = Some("v1".into());
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::SHIFT));
+        assert_eq!(a.project.as_ref().unwrap().items[0].milestone.as_deref(), Some("v2"));
     }
 
     /// Jira: the status panel lists the board columns (with roles), and there is

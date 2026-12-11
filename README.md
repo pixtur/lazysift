@@ -155,7 +155,7 @@ List columns: `state`, `status`, `type`, `priority`, `key`, `title`, `assignee`,
 
 | Area | Number | What it shows |
 |---|---|---|
-| **Milestones** | `1` | All / Inbox (no milestone) / each milestone. Closed milestones are dimmed. |
+| **Milestones** | `1` | All / No milestone / each milestone, latest first (four, then "show N more…"). Closed milestones are dimmed. (Jira: *Versions*, *No version*.) |
 | **Status** | `2` | The project's *Status* field (Todo, In progress, Done, …) |
 | **State** | `3` | Open / Closed / All / **Mismatch** |
 | **Labels** | `4` | All / No labels / each label |
@@ -165,6 +165,8 @@ List columns: `state`, `status`, `type`, `priority`, `key`, `title`, `assignee`,
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.
 - The numbers next to sidebar entries count matching issues under the other active filters.
+- The list frame changes color in special modes: peach while typing a search, yellow while
+  issues are selected.
 - A peach **`•`** next to sidebar entries marks the values of the issue under the cursor
   (its milestone, status, state and labels).
 - The detail panel hides on narrow terminals (< 110 columns).
@@ -176,7 +178,8 @@ List columns: `state`, `status`, `type`, `priority`, `key`, `title`, `assignee`,
 ### Filters
 
 The five sidebar panels combine with AND. Move the cursor in a panel to filter
-immediately. `/` adds a text search over title, number, labels and people.
+immediately. `/` adds a text search over title, number, description, labels and people. Matches are
+highlighted in the titles, and the search bar shows how many issues match.
 Matches that the filters hide (done, another milestone, …) are listed below a dashed
 line, dimmed. You can open and edit them there (`d`, `m`, `t`, …), but not reorder them.
 

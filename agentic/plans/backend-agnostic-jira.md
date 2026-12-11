@@ -118,6 +118,21 @@ Notes from Stage 0:
   First target: ~900 issues in ~1.3 s, rustls TLS works.
 - `companion` is parsed and validated, but not used before Stage 3.
 
+### Read-only follow-ups (from the user's first use)
+
+- [x] Comment count from the loaded comments; single counts in the milestone panel;
+      "No milestone" / "No version"; status icons in the status panel; search covers
+      descriptions, highlights matches, shows the match count; frame color per mode.
+- [ ] **Status sections:** with Status *All*, the list is split into one foldable section
+      per column (header `▾ In Progress (9)`, `Space` / `Enter` folds, state remembered),
+      rank order inside each section. Separators: shown inside a section when the issue
+      they are attached to is in that section (to be tried; otherwise hidden in this view).
+- [ ] **Searching comments:** while searching, offer an action "Download and search
+      comments for N issues" (the issues currently matching the other filters). Not
+      downloaded by default.
+- [ ] Later, if wanted: image previews (kitty graphics / Sixel, block fallback), or first a
+      key that opens an issue's attachments.
+
 ### Stage 1: the first write, the title of one allowlisted issue
 
 - [ ] Write guards: `writes.enabled`, allowlists of issues and fields, scope check,

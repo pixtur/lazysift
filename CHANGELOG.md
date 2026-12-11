@@ -18,6 +18,19 @@ All notable changes to lazysift. The format follows
   Every key that would change something is refused.
 - Configurable list columns (`[list] columns`), icons per issue type, short names for
   people (`[people]`).
+- Search also covers descriptions, highlights matches in the titles and shows the
+  number of matches.
+
+### Changed
+
+- Special modes stand out: the list frame and search bar turn peach while typing a
+  search, yellow while a search filter is active or issues are selected.
+- The milestone panel shows one count (matching issues), like the other panels, instead
+  of closed/total.
+- "Inbox" is now called "No milestone" (Jira: "No version").
+- Milestones (Jira: versions) are listed latest first, in the panel and in the `m` popup.
+- The milestone panel shows the latest four; "show N more…" opens the rest, and leaving the
+  panel closes it again (unless a hidden milestone is selected).
 
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.
