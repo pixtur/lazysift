@@ -49,6 +49,8 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- Text boxes: `↑`/`↓` keep the screen column, also across shorter lines, and move by
+  wrapped line in the title box too.
 - Detail panel: links show as their domain (`figma.com/…`, no `https://`), underlined,
   with a copy icon after them. A click opens the link in the browser, a click on the icon
   copies it. Links to issues of the project read `#123: title`; a click selects that

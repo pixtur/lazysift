@@ -288,12 +288,15 @@ pub struct Drag {
 pub struct TextInput {
     pub chars: Vec<char>,
     pub cursor: usize,
+    /// Column kept by up/down: (the cursor and text length it belongs to, column).
+    /// Any other move or edit changes one of them and so forgets it.
+    goal: Option<(usize, usize, usize)>,
 }
 
 impl TextInput {
     pub fn new(s: &str) -> Self {
         let chars: Vec<char> = s.chars().collect();
-        Self { cursor: chars.len(), chars }
+        Self { cursor: chars.len(), chars, goal: None }
     }
     pub fn text(&self) -> String {
         self.chars.iter().collect()
@@ -368,26 +371,28 @@ impl TextInput {
     fn col_of(&self, s: usize) -> usize {
         self.chars[s..self.cursor].iter().map(|&c| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)).sum()
     }
-    /// Up/down by displayed (wrapped) line, keeping the column.
+    /// Up/down by displayed (wrapped) line, keeping the screen column: also across
+    /// shorter lines in between. Past the first / last line: start / end of the text.
     pub fn up_visual(&mut self, width: usize) {
-        let rows = wrap_rows(&self.chars, width);
-        let r = self.visual_row(&rows);
-        if r == 0 {
-            self.cursor = 0;
-            return;
-        }
-        let col = self.col_of(rows[r].0);
-        self.cursor = self.col_to_pos(rows[r - 1], col);
+        self.move_visual(width, false)
     }
     pub fn down_visual(&mut self, width: usize) {
+        self.move_visual(width, true)
+    }
+    fn move_visual(&mut self, width: usize, down: bool) {
         let rows = wrap_rows(&self.chars, width);
         let r = self.visual_row(&rows);
-        if r + 1 >= rows.len() {
-            self.cursor = self.chars.len();
-            return;
-        }
-        let col = self.col_of(rows[r].0);
-        self.cursor = self.col_to_pos(rows[r + 1], col);
+        let col = match self.goal {
+            Some((c, n, col)) if c == self.cursor && n == self.chars.len() => col,
+            _ => self.col_of(rows[r].0),
+        };
+        self.cursor = match (down, r) {
+            (false, 0) => 0,
+            (false, r) => self.col_to_pos(rows[r - 1], col),
+            (true, r) if r + 1 >= rows.len() => self.chars.len(),
+            (true, r) => self.col_to_pos(rows[r + 1], col),
+        };
+        self.goal = Some((self.cursor, self.chars.len(), col));
     }
     fn newline(&mut self) {
         self.chars.insert(self.cursor, '\n');
@@ -3519,10 +3524,9 @@ impl App {
                 let now_split = self.new_issue_plan(&text).is_ok();
                 self.new_issue_split = Some(!now_split);
             }
-            KeyCode::Up if ip.kind == InputKind::NewIssue => ip.input.up_visual(self.input_wrap),
-            KeyCode::Down if ip.kind == InputKind::NewIssue => ip.input.down_visual(self.input_wrap),
-            KeyCode::Up if ip.kind == InputKind::Comment => ip.input.up_visual(self.input_wrap),
-            KeyCode::Down if ip.kind == InputKind::Comment => ip.input.down_visual(self.input_wrap),
+            // by displayed line in every box (a long title wraps too)
+            KeyCode::Up => ip.input.up_visual(self.input_wrap),
+            KeyCode::Down => ip.input.down_visual(self.input_wrap),
             KeyCode::Enter => self.submit_input(),
             KeyCode::Char('e') if ctrl && ip.kind == InputKind::Comment => self.compose_external = true,
             _ => {
@@ -5151,6 +5155,41 @@ mod tests {
         assert_eq!(crate::ui::short_url("https://example.org?q=1"), "example.org/…");
     }
 
+    /// Up/down in text boxes keep the screen column, also across a shorter line, and
+    /// work in the title box too (by wrapped line).
+    #[test]
+    fn text_box_up_down_keep_the_column() {
+        let mut t = TextInput::new("abcdefghij\nxy\n0123456789");
+        t.cursor = 7; // under 'h'
+        t.down_visual(40);
+        assert_eq!(t.cursor, 13, "end of the short line");
+        t.down_visual(40);
+        assert_eq!(t.chars[t.cursor], '7', "the column comes back");
+        t.up_visual(40);
+        t.up_visual(40);
+        assert_eq!(t.cursor, 7);
+        // another move forgets the column
+        t.down_visual(40);
+        t.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        t.down_visual(40);
+        assert_eq!(t.chars[t.cursor], '1');
+        // wrapped rows: "one two " / "three"
+        let mut t = TextInput::new("one two three");
+        t.cursor = 2;
+        t.down_visual(8);
+        assert_eq!(t.chars[t.cursor], 'r');
+        t.up_visual(8);
+        assert_eq!(t.cursor, 2);
+
+        let (mut a, _rt) = app(&["A long title that wraps in the box"]);
+        a.focus = Focus::List;
+        a.input = Some(InputPopup { kind: InputKind::Rename, item_id: "x".into(), title: String::new(), input: TextInput::new("one two three") });
+        a.input_wrap = 8;
+        a.input.as_mut().unwrap().input.cursor = 10;
+        a.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(a.input.as_ref().unwrap().input.cursor, 2, "title box: up a wrapped row");
+    }
+
     /// The editor wraps at spaces; only a word longer than a row is split.
     #[test]
     fn editor_wraps_at_words() {
@@ -5179,9 +5218,9 @@ mod tests {
         t.down_visual(10);
         assert_eq!(t.cursor, 26, "next logical line 'dd', clamped");
         t.up_visual(10);
-        assert_eq!(t.cursor, 22, "back to column 2 of the c row");
+        assert_eq!(t.cursor, 23, "column 3 kept across the short line");
         t.up_visual(10);
-        assert_eq!(t.cursor, 12);
+        assert_eq!(t.cursor, 13);
         t.cursor = 15;
         t.up_visual(10);
         assert_eq!(t.cursor, 5);
