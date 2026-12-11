@@ -196,8 +196,21 @@ pub struct Hits {
     pub search: Rect,
     pub table: Rect,
     pub detail: Rect,
+    /// Links in the detail panel: (where, what a click does)
+    pub links: Vec<(Rect, LinkAction)>,
     pub popup: Rect,
     pub popup_list: Rect,
+}
+
+/// What a click on a link in the detail panel does.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkAction {
+    /// open in the browser
+    Open(String),
+    /// copy the URL
+    Copy(String),
+    /// show this issue (item id) in the list
+    Reveal(String),
 }
 
 /// Issues gliding from their old screen row to their new one after a move.
@@ -2498,8 +2511,46 @@ impl App {
             } else if scroll < 0 {
                 self.detail_scroll = self.detail_scroll.saturating_sub(3);
             } else if down {
-                self.focus = Focus::Detail;
+                let hit = self.hits.links.iter().find(|(r, _)| r.contains(pos)).map(|(_, a)| a.clone());
+                match hit {
+                    Some(LinkAction::Open(url)) => self.open_url(&url),
+                    Some(LinkAction::Copy(url)) => self.copy(url, "link"),
+                    Some(LinkAction::Reveal(id)) => self.reveal(&id),
+                    None => self.focus = Focus::Detail,
+                }
             }
+        }
+    }
+
+    /// Put the cursor on an issue (a link in the detail panel): its section unfolds;
+    /// an issue the filters hide is named, not shown.
+    pub fn reveal(&mut self, id: &str) {
+        let Some(p) = &self.project else { return };
+        let Some(it) = p.items.iter().find(|i| i.id == id) else { return };
+        let name = it.display_id();
+        let col = it.status.as_deref().and_then(|s| p.columns.iter().find(|c| c.name == s)).cloned();
+        if let Some(col) = col {
+            if self.is_folded(&col) {
+                let mut f: HashSet<String> = match &self.folded {
+                    Some(f) => f.clone(),
+                    None => p.columns.iter().filter(|c| self.is_folded(c)).map(|c| c.name.clone()).collect(),
+                };
+                f.remove(&col.name);
+                self.folded = Some(f);
+            }
+        }
+        let at = self
+            .view_rows()
+            .iter()
+            .position(|&r| matches!(r, RowRef::Item(i) | RowRef::Extra(i) if self.item(i).id == id));
+        match at {
+            Some(i) => {
+                self.list_cursor = i;
+                self.list_free = None;
+                self.focus = Focus::List;
+                self.info(format!("Showing {name}"));
+            }
+            None => self.info(format!("{name} is hidden by the filters")),
         }
     }
 
@@ -3405,6 +3456,12 @@ impl App {
 
     fn open_browser(&mut self) {
         if let Some(url) = self.focused().and_then(|i| i.url.clone()) {
+            self.open_url(&url);
+        }
+    }
+
+    pub fn open_url(&mut self, url: &str) {
+        {
             // explorer.exe copes with '&' in URLs (cmd's `start` doesn't)
             let opener = if cfg!(windows) {
                 "explorer"
@@ -3418,7 +3475,7 @@ impl App {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn();
-            self.info(format!("Opened {url}"));
+            self.info(format!("Opened {}", crate::ui::short_url(url)));
         }
     }
 
@@ -5040,6 +5097,58 @@ mod tests {
                 "plain",
             ]
         );
+    }
+
+    /// Links in the detail panel: shortened to the domain, underlined, a copy icon after
+    /// them. A link to an issue of the project reads "#2: title"; clicking it shows that
+    /// issue in the list (its folded section opens). Works for two made-up projects.
+    #[test]
+    fn detail_links_short_and_clickable() {
+        for (host, key, park) in [("jira.example.com", "PROJ-2", "Parked"), ("tracker.example.org", "OPS-2", "Someday")] {
+            let (mut a, _rt) = app(&["Host", "Other"]);
+            let url = format!("https://{host}/browse/{key}");
+            {
+                let p = a.project.as_mut().unwrap();
+                p.columns = vec![
+                    Column { name: "Todo".into(), role: Role::Active },
+                    Column { name: park.into(), role: Role::Muted },
+                ];
+                let mut t = item("Target");
+                t.key = Some(key.into());
+                t.url = Some(url.clone());
+                t.title = "Second issue".into();
+                t.status = Some(park.into());
+                p.items.push(t);
+                p.items[0].body = format!(
+                    "Figma\n\n<https://www.figma.com/design/abc/x?node-id=1-2&t=z>\n\nSee {url}?focusedCommentId=5 and [the docs](https://example.org/x)."
+                );
+            }
+            a.focus = Focus::List;
+            focus(&mut a, "Host");
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let d = a.hits.detail;
+            let text: String = (d.top()..d.bottom())
+                .map(|y| (d.left()..d.right()).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n")
+                .collect();
+            assert!(text.contains("figma.com/…") && !text.contains("https://"), "{text}");
+            assert!(text.contains("#2: Second issue") && text.contains("the docs"), "{text}");
+            let links = a.hits.links.clone();
+            let figma = "https://www.figma.com/design/abc/x?node-id=1-2&t=z".to_string();
+            assert!(links.iter().any(|(_, l)| *l == LinkAction::Open(figma.clone())), "{links:?}");
+            assert!(links.iter().any(|(_, l)| *l == LinkAction::Copy(figma.clone())), "{links:?}");
+            assert!(links.iter().any(|(_, l)| *l == LinkAction::Open("https://example.org/x".into())), "{links:?}");
+            // the issue link: a click shows it, its folded section opens
+            let (r, _) = links.iter().find(|(_, l)| *l == LinkAction::Reveal("Target".into())).cloned().expect("issue link");
+            assert!(!a.rows().iter().any(|&r| matches!(r, RowRef::Item(i) if a.item(i).id == "Target")), "folded before");
+            a.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: r.x, row: r.y, modifiers: KeyModifiers::NONE });
+            assert_eq!(a.focused().map(|i| i.id.as_str()), Some("Target"));
+            assert_eq!(a.focus, Focus::List);
+        }
+        assert_eq!(crate::ui::short_url("https://example.org"), "example.org");
+        assert_eq!(crate::ui::short_url("http://www.example.org/"), "example.org");
+        assert_eq!(crate::ui::short_url("https://example.org?q=1"), "example.org/…");
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.

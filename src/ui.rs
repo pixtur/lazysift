@@ -138,9 +138,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         };
         draw_sidebar(f, cols[0], app);
         draw_list(f, cols[1], app);
+        app.hits.links.clear();
         if show_detail {
+            set_issue_urls(app);
+            LINKS.with(|l| l.borrow_mut().clear());
             draw_detail(f, cols[2], app);
             app.hits.detail = cols[2];
+            app.hits.links = link_hits(f.buffer_mut(), cols[2]);
             if app.group_prefix {
                 draw_group_picker(f, cols[2], app, true);
             }
@@ -1004,6 +1008,156 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
 
 // ───────────────────────── detail ─────────────────────────
 
+/// What a link in rendered markdown points to.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LinkTarget {
+    Url(String),
+    /// an issue of the project: (item id, its URL)
+    Issue(String, String),
+}
+
+thread_local! {
+    /// Links of the frame being drawn (ids are their positions), and the project's
+    /// issues by URL (url → item id, "#123", title), set before the detail panel draws.
+    static LINKS: std::cell::RefCell<Vec<LinkTarget>> = const { std::cell::RefCell::new(Vec::new()) };
+    static ISSUE_URLS: std::cell::RefCell<std::collections::HashMap<String, (String, String, String)>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// A URL without query, fragment and trailing slash: how issue links are matched.
+fn url_key(url: &str) -> &str {
+    url.split(['?', '#']).next().unwrap_or(url).trim_end_matches('/')
+}
+
+/// The project's issues by URL, for links to them in descriptions and comments.
+fn set_issue_urls(app: &App) {
+    let map = app
+        .project
+        .as_ref()
+        .map(|p| {
+            p.items
+                .iter()
+                .filter_map(|it| {
+                    let url = it.url.as_deref()?;
+                    let num = match (&it.key, it.number) {
+                        (Some(k), _) => format!("#{}", k.rsplit('-').next().unwrap_or(k)),
+                        (None, Some(n)) => format!("#{n}"),
+                        (None, None) => return None,
+                    };
+                    Some((url_key(url).to_string(), (it.id.clone(), num, clean(&it.title))))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ISSUE_URLS.with(|m| *m.borrow_mut() = map);
+}
+
+/// Where the links ended up on screen (after wrapping): each copy icon carries its
+/// link's id; the underlined text before it (also its end on the row above) is the link.
+fn link_hits(buf: &ratatui::buffer::Buffer, area: Rect) -> Vec<(Rect, crate::app::LinkAction)> {
+    use crate::app::LinkAction as A;
+    let links = LINKS.with(|l| l.borrow().clone());
+    let is_text = |x: u16, y: u16| {
+        let c = &buf[(x, y)];
+        c.fg == LINK_COLOR && c.modifier.contains(Modifier::UNDERLINED)
+    };
+    let tag = |x: u16, y: u16| -> Option<usize> {
+        let c = &buf[(x, y)];
+        match c.underline_color {
+            Color::Rgb(a, b, d) if !c.modifier.contains(Modifier::UNDERLINED) => {
+                Some(((a as usize) << 16) | ((b as usize) << 8) | d as usize)
+            }
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    for y in area.top()..area.bottom() {
+        let mut x = area.left();
+        while x < area.right() {
+            let Some(id) = tag(x, y) else {
+                x += 1;
+                continue;
+            };
+            let start = x;
+            while x < area.right() && tag(x, y) == Some(id) {
+                x += 1;
+            }
+            let Some(target) = links.get(id) else { continue };
+            let (text_action, url) = match target {
+                LinkTarget::Url(u) => (A::Open(u.clone()), u.clone()),
+                LinkTarget::Issue(i, u) => (A::Reveal(i.clone()), u.clone()),
+            };
+            out.push((Rect::new(start, y, x - start, 1), A::Copy(url)));
+            // the text: left of the space before the icon
+            let mut l = start.saturating_sub(1);
+            while l > area.left() && is_text(l - 1, y) {
+                l -= 1;
+            }
+            if l + 1 < start {
+                out.push((Rect::new(l, y, start - 1 - l, 1), text_action.clone()));
+            }
+            // wrapped: its beginning ends the row above
+            if y > area.top() && (area.left()..l).all(|x| !is_text(x, y)) {
+                let py = y - 1;
+                if let Some(end) = (area.left()..area.right()).rev().find(|&x| buf[(x, py)].symbol().trim() != "" && buf[(x, py)].symbol() != "│") {
+                    if is_text(end, py) {
+                        let mut b = end;
+                        while b > area.left() && is_text(b - 1, py) {
+                            b -= 1;
+                        }
+                        out.push((Rect::new(b, py, end + 1 - b, 1), text_action));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The color of links.
+const LINK_COLOR: Color = SAPPHIRE;
+
+/// A URL shortened for display: the domain without `www.`, then `/…` if there is more.
+pub fn short_url(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.strip_prefix("www.").unwrap_or(rest);
+    match rest.split_once(['/', '?', '#']) {
+        Some((host, more)) if !more.is_empty() => format!("{host}/…"),
+        Some((host, _)) => host.to_string(),
+        None => rest.to_string(),
+    }
+}
+
+/// A link: its text (underlined), then a copy icon that carries the link's id.
+fn link_spans(text: Option<&str>, url: &str, base: Style) -> Vec<Span<'static>> {
+    let issue = ISSUE_URLS.with(|m| m.borrow().get(url_key(url)).cloned());
+    let (shown, target) = match issue {
+        Some((id, num, title)) => (
+            text.map(str::to_string).unwrap_or_else(|| format!("{num}: {}", trunc(&title, 32))),
+            LinkTarget::Issue(id, url.to_string()),
+        ),
+        None => (text.map(str::to_string).unwrap_or_else(|| short_url(url)), LinkTarget::Url(url.to_string())),
+    };
+    let id = LINKS.with(|l| {
+        let mut l = l.borrow_mut();
+        l.push(target);
+        l.len() - 1
+    });
+    // the id rides in the icon's underline color (invisible: the icon isn't underlined)
+    let tag = Color::Rgb((id >> 16) as u8, (id >> 8) as u8, id as u8);
+    vec![
+        Span::styled(shown, base.fg(LINK_COLOR).underlined()),
+        Span::raw(" "),
+        Span::styled(icons().copy.to_string(), Style { underline_color: Some(tag), ..fg(OVERLAY0) }),
+    ]
+}
+
+/// The end of a bare URL starting at the beginning of `s`.
+fn url_len(s: &str) -> usize {
+    let end = s.find(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"' | '\'' | ')' | ']' | '|')).unwrap_or(s.len());
+    s[..end].trim_end_matches(['.', ',', ';', ':', '!', '?']).len()
+}
+
 fn inline(s: &str, base: Style) -> Vec<Span<'static>> {
     let ic = icons();
     let mut out = Vec::new();
@@ -1045,13 +1199,30 @@ fn inline(s: &str, base: Style) -> Vec<Span<'static>> {
                             let alt = if text.is_empty() { "image" } else { text };
                             out.push(Span::styled(format!("{} {alt}", ic.image), base.fg(TEAL)));
                         } else {
-                            out.push(Span::styled(text.to_string(), base.fg(SAPPHIRE).underlined()));
+                            let url = &rest[close + 2..close + end];
+                            out.extend(link_spans(Some(text), url, base));
                         }
                         rest = &rest[close + end + 1..];
                         continue;
                     }
                 }
             }
+        }
+        // <https://…> and bare URLs (at a word start)
+        if rest.starts_with("<http://") || rest.starts_with("<https://") {
+            if let Some(end) = rest.find('>') {
+                flush!();
+                out.extend(link_spans(None, &rest[1..end], base));
+                rest = &rest[end + 1..];
+                continue;
+            }
+        }
+        if (rest.starts_with("http://") || rest.starts_with("https://")) && buf.chars().last().is_none_or(|c| c.is_whitespace() || c == '(') {
+            let n = url_len(rest);
+            flush!();
+            out.extend(link_spans(None, &rest[..n], base));
+            rest = &rest[n..];
+            continue;
         }
         if rest.starts_with("<img") {
             if let Some(end) = rest.find('>') {

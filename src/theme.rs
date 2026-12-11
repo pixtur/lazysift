@@ -98,6 +98,7 @@ pub struct Icons {
     pub selected: &'static str,
     pub image: &'static str,
     pub warn: &'static str,
+    pub copy: &'static str,
 }
 
 const NERD: Icons = Icons {
@@ -117,6 +118,7 @@ const NERD: Icons = Icons {
     selected: "●",
     image: "\u{f03e}",
     warn: "\u{f071}",
+    copy: "\u{f0c5}",
 };
 
 const ASCII: Icons = Icons {
@@ -136,6 +138,7 @@ const ASCII: Icons = Icons {
     selected: "*",
     image: "[img]",
     warn: "!",
+    copy: "[c]",
 };
 
 pub fn icons() -> &'static Icons {

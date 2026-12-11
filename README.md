@@ -468,6 +468,8 @@ Press **`?`** in the app for the same list.
 | Click | Pick a filter, focus an issue, choose a popup entry |
 | `Ctrl`+click, or click the `●` column | Toggle selection |
 | Drag an issue | Reorder (drop position shown while dragging) |
+| Click a link in the detail panel | Open it in the browser; a link to an issue of the project (`#123: title`) selects that issue in the list and opens its folded section |
+| Click the copy icon after a link | Copy the full URL |
 | Wheel | Scroll the issue list (the focused issue stays), sidebar panels (the filter stays) and the detail panel; move in popups |
 
 ## Editing text
