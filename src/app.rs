@@ -2822,6 +2822,16 @@ impl App {
                     let label = if Some(n) == me.as_ref() { format!("{n} (me)") } else { n.clone() };
                     o.push(PopOpt { name: label, value: Some(n.clone()), color: theme::TEXT, checked: false });
                 }
+                // the current assignee: ● all targets, ◐ some of them
+                let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
+                for (i, opt) in o.iter_mut().enumerate() {
+                    let has = |it: &&Item| it.assignees.first() == opt.value.as_ref();
+                    if items.iter().all(has) {
+                        opt.checked = true;
+                    } else if items.iter().any(has) {
+                        mixed.insert(i);
+                    }
+                }
                 ("Assign to", o, first.assignees.first().cloned())
             }
             PopupKind::Labels => {
@@ -5468,6 +5478,17 @@ mod tests {
         let pp = a.popup.as_ref().unwrap();
         let names: Vec<&str> = pp.options.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names, ["(nobody)", "Doe, Jane (me)", "Roe, Rick"]);
+        let checked: Vec<bool> = pp.options.iter().map(|o| o.checked).collect();
+        assert_eq!(checked, [false, true, false], "the current assignee is marked");
+        let sc = {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..40u16).map(|y| (0..160u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect::<String>()
+        };
+        assert!(sc.lines().any(|l| l.contains("● JD") && l.contains("Doe, Jane (me)")), "{sc}");
+        assert!(sc.lines().any(|l| l.contains("○ RR") && l.contains("Roe, Rick")), "{sc}");
+        let pp = a.popup.as_ref().unwrap();
         let rick = pp.visible().iter().position(|&i| pp.options[i].name == "Roe, Rick").unwrap();
         a.popup.as_mut().unwrap().cursor = rick;
         a.on_key(KeyEvent::from(KeyCode::Enter));

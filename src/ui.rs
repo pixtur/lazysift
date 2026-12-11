@@ -1078,7 +1078,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     lines.push(Line::from(ls));
     if !it.assignees.is_empty() {
         lines.push(Line::from(vec![
-            key("Assignees"),
+            key(if it.assignees.len() == 1 { "Assignee" } else { "Assignees" }),
             Span::styled(
                 if jira { it.assignees.join(", ") } else { it.assignees.iter().map(|a| format!("@{a}")).collect::<Vec<_>>().join(" ") },
                 fg(TEAL),
@@ -1386,7 +1386,8 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
     let rows = if pp.top.is_empty() { pp.options.len() - pp.more.map_or(0, |_| 1) } else { pp.top.len() + 1 };
     let h = if is_confirm { pp.options.len() as u16 + 2 } else { (rows as u16 + 4).clamp(6, 26) };
     let miller = pp.kind == PopupKind::Milestone;
-    let r = centered(area, if is_confirm { 60 } else if miller { 78 } else { 44 }, h);
+    let wide = pp.kind == PopupKind::Assignee;
+    let r = centered(area, if is_confirm { 60 } else if miller { 78 } else if wide { 52 } else { 44 }, h);
     f.render_widget(Clear, r);
     let hint = if pp.multi() {
         "space toggle · enter apply"
@@ -1424,6 +1425,14 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
         f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });
         rule(f, r, inner.y + 1, true);
     }
+    // initials as in the list's assignee column (the viewer too)
+    let people = if pp.kind == PopupKind::Assignee {
+        let p = app.project.as_ref();
+        let names = p.into_iter().flat_map(|p| p.items.iter().flat_map(|i| i.assignees.iter().map(String::as_str)).chain([p.viewer.as_str()]));
+        crate::people::short_names(names.filter(|n| !n.is_empty()), &app.display.people)
+    } else {
+        Default::default()
+    };
     let items: Vec<ListItem> = vis
         .iter()
         .map(|&i| {
@@ -1431,6 +1440,31 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
             let mut s = vec![Span::raw(" ")];
             if pp.is_more(i) {
                 s.push(Span::styled(format!("  {}", o.name), fg(OVERLAY0).italic()));
+                return ListItem::new(Line::from(s));
+            }
+            if pp.kind == PopupKind::Assignee {
+                // one assignee: a radio mark, the colored initials as in the list,
+                // the name with its bracketed parts faded
+                s.push(if o.checked {
+                    Span::styled("● ", fg(GREEN))
+                } else if pp.mixed.contains(&i) {
+                    Span::styled("◐ ", fg(YELLOW))
+                } else {
+                    Span::styled("○ ", fg(OVERLAY0))
+                });
+                let short = o.value.as_ref().and_then(|v| people.get(v));
+                s.push(match short {
+                    Some(sh) => Span::styled(format!("{sh:<3} "), fg(PEOPLE[crate::people::color_index(sh, PEOPLE.len())]).bold()),
+                    None => Span::raw("    "),
+                });
+                let name = clean(&o.name);
+                if o.value.is_none() {
+                    s.push(Span::styled(name, fg(OVERLAY0).italic()));
+                } else {
+                    let cut = [" (", " ["].iter().filter_map(|b| name.find(b)).min().unwrap_or(name.len());
+                    s.push(Span::styled(name[..cut].to_string(), fg(o.color)));
+                    s.push(Span::styled(name[cut..].to_string(), fg(OVERLAY0)));
+                }
                 return ListItem::new(Line::from(s));
             }
             if pp.multi() {
