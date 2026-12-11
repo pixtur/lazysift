@@ -251,6 +251,33 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 - [x] Live read-only check: 23 people known, none ambiguous, the viewer among them.
 - [ ] Tested by the user: dry run, then live.
 
+### Stage 4c: creating issues (asked for by the user, 2026-12-11)
+
+Read-only check of a real project (`GET /issue/createmeta/{project}/issuetypes[/{id}]`,
+the Data Center API since Jira 9):
+
+- Required for Task and Bug: summary, issue type, project, **reporter**. Everything
+  else is optional; priority has a default. The scope's components can be chosen.
+- Components, Fix Versions, labels, assignee, priority and description are on the create
+  screen. **Rank is not**: the new issue is placed with a rank write afterwards.
+- Project-specific custom fields exist but none is required there. Other projects may
+  differ: read createmeta at create time and refuse (nothing sent) when a required
+  field has no value and no default.
+
+Plan:
+
+- [ ] `create` on the field allowlist. Issue allowlists don't apply (no key yet);
+      writes stay limited to the project of the scope.
+- [ ] Fields: project and type from `[jira.create]`, component from config, summary,
+      reporter = the viewer, plus description, Fix Version, labels, assignee from the
+      active filters. Nothing else is sent.
+- [ ] Before sending: the new issue must match the scope (check the values against the
+      scope's project/type/component, or refuse); a required field without a value
+      refuses.
+- [ ] Journal, dry run, limits; read back by key; then the rank write below the cursor.
+- [ ] Undo can't delete (never implemented): undo of a create is refused with a hint
+      to close it in Jira (or, after Stage 5, a close).
+
 ### Stage 5: status transitions (`d`, `x`, status panel)
 
 - [ ] Load transitions per issue (`/transitions`). Never guess a transition id.
