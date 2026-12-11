@@ -61,6 +61,8 @@ pub struct Entry {
 
 /// Milestones (versions) shown before "show N more…".
 pub const MILESTONES_SHOWN: usize = 4;
+/// Most frequent labels shown before "show N more…" (plus those of the focused issue).
+pub const LABELS_SHOWN: usize = 8;
 
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -421,6 +423,11 @@ pub struct App {
     pub read_only: Option<&'static str>,
     /// The milestone panel shows all milestones (the user moved onto "show N more…").
     ms_more: bool,
+    /// The label panel shows all labels (the user moved onto "show N more…").
+    pub labels_more: bool,
+    /// The label filter, kept by value: the label list reorders itself (by count, the
+    /// focused issue's labels), so a position would silently switch the filter.
+    label_filter: Filt,
     /// Folded status sections (column names); None until the user folds one: then the
     /// default applies (muted and closed sections folded).
     folded: Option<HashSet<String>>,
@@ -507,6 +514,8 @@ impl App {
             rt,
             read_only: backend.read_only(),
             ms_more: false,
+            labels_more: false,
+            label_filter: Filt::Any,
             folded: None,
             display,
             backend,
@@ -538,8 +547,15 @@ impl App {
         }
         for &f in &SIDEBAR {
             if let Some(label) = st.filters.get(Self::panel_name(f)) {
+                if let Some(e) = self.entries_with(f, false).into_iter().find(|e| &e.label == label) {
+                    if f == Focus::Labels {
+                        self.label_filter = e.filter;
+                    }
+                }
                 if let Some(i) = self.entries_with(f, false).iter().position(|e| &e.label == label) {
-                    self.cursors.insert(f, i);
+                    if f != Focus::Labels {
+                        self.cursors.insert(f, i);
+                    }
                 }
             }
         }
@@ -629,7 +645,16 @@ impl App {
                     self.last_loaded = Some(Instant::now());
                     return;
                 }
+                // a label filter that no longer exists falls back to "All"
+                if let Filt::Is(t) = &self.label_filter {
+                    if !self.project.as_ref().unwrap().labels().iter().any(|l| &l.name == t) {
+                        self.label_filter = Filt::Any;
+                    }
+                }
                 for (f, label) in labels {
+                    if f == Focus::Labels {
+                        continue;
+                    }
                     let entries = self.entries(f);
                     let idx = label
                         .and_then(|l| entries.iter().position(|e| e.label == l))
@@ -720,6 +745,9 @@ impl App {
 
     /// Reaching "show N more…" opens the full milestone list; leaving the panel closes it.
     fn update_more(&mut self) {
+        if self.focus != Focus::Labels {
+            self.labels_more = false;
+        }
         if self.focus != Focus::Milestones {
             self.ms_more = false;
         } else if self.entries(Focus::Milestones).get(self.cursor(Focus::Milestones)).is_some_and(|e| e.more) {
@@ -776,7 +804,43 @@ impl App {
     // ───────────────────────── filtering ─────────────────────────
 
     pub fn cursor(&self, f: Focus) -> usize {
+        if f == Focus::Labels {
+            return self.entries(f).iter().position(|e| !e.more && e.filter == self.label_filter).unwrap_or(0);
+        }
         *self.cursors.get(&f).unwrap_or(&0)
+    }
+
+    /// Move a panel's cursor. Labels: the entry's filter is remembered; "show N more…"
+    /// opens the full list and picks the entry that takes its place.
+    pub fn set_cursor(&mut self, f: Focus, i: usize) {
+        if f != Focus::Labels {
+            self.cursors.insert(f, i);
+            return;
+        }
+        let mut entries = self.entries(f);
+        if entries.get(i).is_some_and(|e| e.more) {
+            self.labels_more = true;
+            entries = self.entries(f);
+        }
+        if let Some(e) = entries.get(i.min(entries.len().saturating_sub(1))) {
+            self.label_filter = e.filter.clone();
+        }
+    }
+
+    /// The issues the sidebar describes: the selected ones, else those of the
+    /// separator group under the cursor, else the focused issue.
+    pub fn described_items(&self) -> Vec<&Item> {
+        let Some(p) = &self.project else { return vec![] };
+        if !self.selected.is_empty() {
+            return p.items.iter().filter(|i| self.selected.contains(&i.id)).collect();
+        }
+        match self.focused_sep() {
+            Some(_) => {
+                let ids = self.group_ids_at_cursor();
+                p.items.iter().filter(|i| ids.contains(&i.id)).collect()
+            }
+            None => self.focused().into_iter().collect(),
+        }
     }
 
     pub fn entries(&self, f: Focus) -> Vec<Entry> {
@@ -856,11 +920,48 @@ impl App {
                 v
             }
             Focus::Labels => {
-                let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
-                for l in p.labels() {
-                    v.push(e(&l.name, Filt::Is(l.name.clone()), theme::label_color(&l.color), ic.tag));
+                let mut v = vec![
+                    e("All", Filt::Any, theme::TEXT, ic.all),
+                    e("No labels", Filt::Missing, theme::OVERLAY0, ic.tag),
+                ];
+                // most frequent in the current list first (other filters and search apply)
+                let filters = self.active_filters();
+                let mut count: HashMap<&str, usize> = HashMap::new();
+                for it in p.items.iter().filter(|it| self.matches(it, Some(Focus::Labels), &filters)) {
+                    for l in &it.labels {
+                        *count.entry(l.name.as_str()).or_default() += 1;
+                    }
                 }
-                v.push(e("No labels", Filt::Missing, theme::OVERLAY0, ic.tag));
+                let mut labels = p.labels();
+                labels.sort_by_key(|l| std::cmp::Reverse(count.get(l.name.as_str()).copied().unwrap_or(0)));
+                // Shortened: the most frequent, the focused / selected issues' labels and
+                // the active filter.
+                let expanded = !shorten || (self.labels_more && self.focus == Focus::Labels);
+                let keep: HashSet<String> = if expanded {
+                    HashSet::new()
+                } else {
+                    let mut k: HashSet<String> = self.described_items().iter().flat_map(|it| it.labels.iter().map(|l| l.name.clone())).collect();
+                    if let Filt::Is(t) = &self.label_filter {
+                        k.insert(t.clone());
+                    }
+                    k
+                };
+                let mut hidden = 0;
+                for (k, l) in labels.iter().enumerate() {
+                    let used = count.get(l.name.as_str()).is_some_and(|&n| n > 0);
+                    if expanded || (k < LABELS_SHOWN && used) || keep.contains(&l.name) {
+                        v.push(e(&l.name, Filt::Is(l.name.clone()), theme::label_color(&l.color), ic.tag));
+                    } else {
+                        hidden += 1;
+                    }
+                }
+                if hidden > 0 {
+                    v.push(Entry {
+                        dim: true,
+                        more: true,
+                        ..e(&format!("show {hidden} more…"), Filt::Any, theme::OVERLAY0, ic.all)
+                    });
+                }
                 v
             }
             Focus::Type => {
@@ -876,6 +977,9 @@ impl App {
     }
 
     pub fn filter_of(&self, f: Focus) -> Filt {
+        if f == Focus::Labels {
+            return self.label_filter.clone();
+        }
         self.entries(f)
             .get(self.cursor(f))
             .map(|e| e.filter.clone())
@@ -1843,7 +1947,7 @@ impl App {
             if scroll != 0 {
                 let c = (self.cursor(panel) as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
                 if c != self.cursor(panel) {
-                    self.cursors.insert(panel, c);
+                    self.set_cursor(panel, c);
                     self.list_cursor = 0;
                 }
             } else if down {
@@ -1851,7 +1955,7 @@ impl App {
                 self.last_sidebar = panel;
                 if let Some(row) = row_in(list, offset).filter(|&r| r < n) {
                     if row != self.cursor(panel) {
-                        self.cursors.insert(panel, row);
+                        self.set_cursor(panel, row);
                         self.list_cursor = 0;
                     }
                 }
@@ -3236,7 +3340,7 @@ impl App {
             _ => return,
         };
         if new != c {
-            self.cursors.insert(f, new);
+            self.set_cursor(f, new);
             self.list_cursor = 0;
         }
     }
@@ -4109,6 +4213,80 @@ mod tests {
         assert!(screen(&mut a).contains("2 matches"));
     }
 
+    /// Labels: most frequent first; beyond LABELS_SHOWN only the focused issue's labels
+    /// and the active filter, then "show N more…". The filter is kept by name while the
+    /// list reorders.
+    #[test]
+    fn labels_by_count_shortened_and_stable() {
+        let names: Vec<String> = (0..12).map(|i| format!("I{i}")).collect();
+        let ids: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut a, _rt) = app(&ids);
+        {
+            let p = a.project.as_mut().unwrap();
+            // label Lk is on k+1 issues (L0 on 1 … L10 on 11), "rare" only on the last issue
+            let mut defs = vec![];
+            for k in 0..11 {
+                defs.push(crate::model::LabelDef { id: format!("l{k}"), name: format!("L{k}"), color: "888888".into() });
+                for it in p.items.iter_mut().take(k + 1) {
+                    it.labels.push(Label { name: format!("L{k}"), color: "888888".into() });
+                }
+            }
+            defs.push(crate::model::LabelDef { id: "r".into(), name: "rare".into(), color: "888888".into() });
+            p.items[11].labels.push(Label { name: "rare".into(), color: "888888".into() });
+            p.repos[0].labels = defs;
+        }
+        let shown = |a: &App| a.entries(Focus::Labels).iter().map(|e| e.label.clone()).collect::<Vec<_>>().join(",");
+        a.focus = Focus::List;
+        a.list_cursor = 0; // I0 has every L label but not "rare"
+        assert_eq!(shown(&a), "All,No labels,L10,L9,L8,L7,L6,L5,L4,L3,L2,L1,L0,show 1 more…");
+        a.list_cursor = 11; // I11: only "rare" → pinned, the rest shortened
+        assert_eq!(shown(&a), "All,No labels,L10,L9,L8,L7,L6,L5,L4,L3,rare,show 3 more…");
+        // pick L3 in the panel, then focus another issue: the filter stays L3
+        a.focus = Focus::Labels;
+        let l3 = a.entries(Focus::Labels).iter().position(|e| e.label == "L3").unwrap();
+        a.set_cursor(Focus::Labels, l3);
+        assert_eq!(a.filter_of(Focus::Labels), Filt::Is("L3".into()));
+        a.focus = Focus::List;
+        a.list_cursor = 2;
+        assert_eq!(a.filter_of(Focus::Labels), Filt::Is("L3".into()));
+        assert_eq!(a.entries(Focus::Labels)[a.cursor(Focus::Labels)].label, "L3");
+        // moving onto "show N more…" opens the full list
+        a.set_cursor(Focus::Labels, 0);
+        a.focus = Focus::Labels;
+        let more = a.entries(Focus::Labels).iter().position(|e| e.more).unwrap();
+        a.set_cursor(Focus::Labels, more);
+        assert!(!a.entries(Focus::Labels).iter().any(|e| e.more));
+        assert_eq!(a.entries(Focus::Labels).len(), 2 + 12);
+        assert!(matches!(a.filter_of(Focus::Labels), Filt::Is(_)), "the entry in its place is picked");
+    }
+
+    /// The viewer's own initials are bold in the assignee column.
+    #[test]
+    fn own_assignee_is_bold() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        {
+            let p = a.project.as_mut().unwrap();
+            p.viewer = "Doe, Jane".into();
+            p.items[0].assignees = vec!["Doe, Jane".into()];
+            p.items[1].assignees = vec!["Roe, Rick".into()];
+        }
+        a.display.list.columns = Some(vec![crate::config::ListColumn::Title, crate::config::ListColumn::Assignee]);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let bold_at = |text: &str| {
+            (0..20u16).find_map(|y| {
+                let line: Vec<String> = (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                let s: String = line.concat();
+                let byte = s.find(&format!(" {text}│"))?;
+                let x = s[..byte + 1].chars().count() as u16;
+                Some(buf[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+            })
+        };
+        assert_eq!(bold_at("JD"), Some(true));
+        assert_eq!(bold_at("RR"), Some(false));
+    }
+
     /// Milestones are listed latest first; M still steps to the next (later) one.
     #[test]
     fn milestones_latest_first_and_step_forward() {
@@ -4285,10 +4463,10 @@ mod tests {
             vec![crate::model::LabelDef { id: "L_ui".into(), name: "UI".into(), color: "ff0000".into() }];
         let ms = a.entries(Focus::Milestones).iter().position(|e| e.label == "v2").unwrap();
         a.cursors.insert(Focus::Milestones, ms);
-        let lab = a.entries(Focus::Labels).iter().position(|e| e.label == "UI").unwrap();
-        a.cursors.insert(Focus::Labels, lab);
         // the label filter hides D E F (no labels) → give E the label so the list isn't empty
         a.project.as_mut().unwrap().items[4].labels = vec![Label { name: "UI".into(), color: "ff0000".into() }];
+        let lab = a.entries(Focus::Labels).iter().position(|e| e.label == "UI").unwrap();
+        a.set_cursor(Focus::Labels, lab);
         assert_eq!(layout(&a), "E");
         sent_ops();
         a.focus = Focus::List;

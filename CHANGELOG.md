@@ -34,6 +34,10 @@ All notable changes to lazysift. The format follows
 - Milestones (Jira: versions) are listed latest first, in the panel and in the `m` popup.
 - The milestone panel shows the latest four; "show N more…" opens the rest, and leaving the
   panel closes it again (unless a hidden milestone is selected).
+- Labels are sorted by how often they occur in the current list. The panel shows the top
+  eight plus the labels of the focused or selected issues; "show N more…" opens all of
+  them, and the other panels shrink to make room.
+- Your own initials are bold in the assignee column.
 
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.

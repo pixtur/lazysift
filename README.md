@@ -161,7 +161,7 @@ List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 | **Milestones** | `1` | All / No milestone / each milestone, latest first (four, then "show N more…"). Closed milestones are dimmed. (Jira: *Versions*, *No version*.) |
 | **Status** | `2` | The project's *Status* field (Todo, In progress, Done, …) |
 | **State** | `3` | Open / Closed / All / **Mismatch** |
-| **Labels** | `4` | All / No labels / each label |
+| **Labels** | `4` | All / No labels / labels, most frequent in the current list first: the top eight, plus those of the focused or selected issues, then "show N more…" (opens all and gives the panel the room of the others) |
 | **Type** | `5` | All / each organization issue type (Bug, Feature, …) / No type |
 | **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
 | **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments |
@@ -172,6 +172,7 @@ List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
   issues are selected.
 - A peach **`•`** next to sidebar entries marks the values of the issue under the cursor
   (its milestone, status, state and labels).
+- Your own initials are bold in the assignee column.
 - The detail panel hides on narrow terminals (< 110 columns).
 - The footer shows the keys relevant to the current context, plus sync status
   (`⟳ loading…`, `⟳ 2 syncing`, `✓ synced 3m ago`, or an error).

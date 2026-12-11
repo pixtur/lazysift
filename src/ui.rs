@@ -193,8 +193,12 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     ];
     let entries: Vec<(Focus, Vec<Entry>)> = SIDEBAR.iter().map(|&f| (f, app.entries(f))).collect();
     let mut cons = vec![Constraint::Length(3)];
+    // the full label list takes the room of the other panels (they show their filter only)
+    let labels_open = app.labels_more && app.focus == Focus::Labels;
     for (f, e) in &entries {
-        cons.push(if *f == Focus::Labels {
+        cons.push(if labels_open && *f != Focus::Labels {
+            Constraint::Length(3.min(e.len() as u16 + 2))
+        } else if *f == Focus::Labels {
             Constraint::Min(3)
         } else if *f == Focus::Milestones {
             Constraint::Max(e.len() as u16 + 2)
@@ -253,18 +257,7 @@ fn draw_section(
     let cur = app.cursor(panel);
     // Which entries describe the selected issues (or the issue under the cursor)?
     // Some(true) = all of them, Some(false) = some of them.
-    let described: Vec<&Item> = if app.selected.is_empty() {
-        match app.focused_sep() {
-            // on a separator: the issues of its group
-            Some(_) => {
-                let ids = app.group_ids_at_cursor();
-                app.project.as_ref().map_or(vec![], |p| p.items.iter().filter(|i| ids.contains(&i.id)).collect())
-            }
-            None => app.focused().into_iter().collect(),
-        }
-    } else {
-        app.project.as_ref().map_or(vec![], |p| p.items.iter().filter(|i| app.selected.contains(&i.id)).collect())
-    };
+    let described = app.described_items();
     let describes = |e: &Entry| -> Option<bool> {
         if e.filter == Filt::Any || described.is_empty() {
             return None;
@@ -481,8 +474,13 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
                 &app.search,
                 if is_sel { fg(tcol).bold() } else { fg(tcol) },
             ))),
-            C::Assignee => Cell::from(match it.assignees.first().and_then(|a| ctx.people.get(a)) {
-                Some(s) => Span::styled(s.clone(), fg(PEOPLE[crate::people::color_index(s, PEOPLE.len())])),
+            C::Assignee => Cell::from(match it.assignees.first().and_then(|a| Some((a, ctx.people.get(a)?))) {
+                Some((a, s)) => {
+                    let style = fg(PEOPLE[crate::people::color_index(s, PEOPLE.len())]);
+                    // your own issues stand out
+                    let me = app.project.as_ref().is_some_and(|p| !p.viewer.is_empty() && *a == p.viewer);
+                    Span::styled(s.clone(), if me { style.bold() } else { style })
+                }
                 None => Span::raw(""),
             }),
             C::Labels => Cell::from(Line::from(label_spans(&it.labels))),
