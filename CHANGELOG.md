@@ -49,6 +49,9 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- Detail panel: field names are right-aligned against their values; long label (and
+  version) lists wrap in the value column, whole labels only, instead of running back
+  under the field names.
 - List: a title prefix that names the issue's labels (`Summary: …`, `Admintool/Codes: …`,
   case, spaces and dashes ignored) is drawn in an accent color, and so are those labels,
   which move to the front of the labels column.

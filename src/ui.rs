@@ -616,6 +616,37 @@ fn cursor_bg(app: &App, focused: bool) -> Color {
     }
 }
 
+/// A detail field with several values: whole values packed into lines of `width`;
+/// wrapped lines start in the value column (under the first value, not the name).
+fn field_lines(key: Span<'static>, values: Vec<Span<'static>>, sep: &str, width: usize) -> Vec<Line<'static>> {
+    let indent = key.width();
+    let room = width.saturating_sub(indent).max(10);
+    let mut out: Vec<Line> = Vec::new();
+    let mut cur: Vec<Span> = vec![key];
+    let mut used = 0;
+    let n = values.len();
+    for (i, v) in values.into_iter().enumerate() {
+        let tail = if i + 1 < n { sep.trim_end() } else { "" };
+        let wid = v.width() + tail.width();
+        if used > 0 && used + 1 + wid > room {
+            out.push(Line::from(std::mem::replace(&mut cur, vec![Span::raw(" ".repeat(indent))])));
+            used = 0;
+        }
+        if used > 0 {
+            cur.push(Span::raw(" "));
+            used += 1;
+        }
+        let style = v.style;
+        cur.push(v);
+        if !tail.is_empty() {
+            cur.push(Span::styled(tail.to_string(), style));
+        }
+        used += wid;
+    }
+    out.push(Line::from(cur));
+    out
+}
+
 /// Color of a title prefix and the labels it names.
 const PREFIX_COLOR: Color = SAPPHIRE;
 
@@ -1112,7 +1143,10 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         ]),
         Line::raw(""),
     ];
-    let key = |k: &str| Span::styled(format!("{k:<11}"), fg(OVERLAY0));
+    // field names right-aligned against their values: as wide as the longest shown
+    // ("Milestone", or "Sub-issues" when there are some)
+    let name_w = if it.sub_issues.is_some() { 10 } else { 9 };
+    let key = |k: &str| Span::styled(format!("{k:>name_w$}  "), fg(OVERLAY0));
     let state = match (it.closed, it.state_reason.as_deref()) {
         (false, _) => ("Open".to_string(), GREEN),
         (true, Some(r)) => (format!("Closed ({})", r.to_lowercase().replace('_', " ")), MAUVE),
@@ -1153,18 +1187,18 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     // Jira: all Fix Versions, including those the milestone panel doesn't show
     let others: Vec<&String> = it.versions.iter().filter(|v| Some(*v) != it.milestone.as_ref()).collect();
     if !others.is_empty() {
-        lines.push(Line::from(vec![
-            key("Versions"),
-            Span::styled(clean(&others.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")), fg(SUBTEXT)),
-        ]));
+        let vs: Vec<Span> = others.iter().map(|v| Span::styled(clean(v), fg(SUBTEXT))).collect();
+        lines.extend(field_lines(key("Versions"), vs, ", ", w));
     }
-    let mut ls = vec![key("Labels")];
     if it.labels.is_empty() {
-        ls.push(Span::styled("—", fg(OVERLAY0)));
+        lines.push(Line::from(vec![key("Labels"), Span::styled("—", fg(OVERLAY0))]));
     } else {
-        ls.extend(label_spans(&it.labels));
+        // the labels the title names first, in their accent color
+        let named = title_prefix_labels(&clean(&it.title), &it.labels).map(|(_, n)| n).unwrap_or_default();
+        let mut ls: Vec<Span> = named.iter().map(|n| Span::styled(clean(n), fg(PREFIX_COLOR))).collect();
+        ls.extend(it.labels.iter().filter(|l| !named.contains(&l.name)).map(|l| Span::styled(clean(&l.name), fg(label_color(&l.color)))));
+        lines.extend(field_lines(key("Labels"), ls, " ", w));
     }
-    lines.push(Line::from(ls));
     if !it.assignees.is_empty() {
         lines.push(Line::from(vec![
             key(if it.assignees.len() == 1 { "Assignee" } else { "Assignees" }),

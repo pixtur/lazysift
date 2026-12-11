@@ -4940,6 +4940,53 @@ mod tests {
         assert_ne!(buf[(x + 9, y)].fg, buf[(x, y)].fg, "the rest of the title keeps its color");
     }
 
+    /// Detail panel: field names right-aligned; many labels wrap in the value column,
+    /// whole labels only.
+    #[test]
+    fn detail_labels_wrap_in_the_value_column() {
+        let (mut a, _rt) = app(&["A"]);
+        let names = ["Admintool", "BigFeature", "Design", "NationalCodes", "NeedsDesign", "UX-Roundtable", "Printing", "Settings"];
+        a.project.as_mut().unwrap().items[0].labels = names.iter().map(|n| Label { name: n.to_string(), color: String::new() }).collect();
+        a.focus = Focus::List;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let rows: Vec<String> = (0..30u16).map(|y| (0..130u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let first = rows.iter().position(|r| r.contains("Labels ")).unwrap();
+        // the name column starts 3 left of "Labels" (names are right-aligned in 9)
+        let x = rows[first][..rows[first].find("Labels").unwrap()].chars().count() + 6 - 9;
+        let value_x = x + 11;
+        let mut seen = Vec::new();
+        for r in &rows[first..] {
+            let chars: Vec<char> = r.chars().collect();
+            let rest: String = chars[x.min(chars.len())..].iter().collect();
+            let (name, values) = rest.split_at(11.min(rest.len()));
+            if !seen.is_empty() && !name.trim().is_empty() {
+                break; // the next field
+            }
+            let words: Vec<String> = values.split_whitespace().filter(|w| names.contains(w)).map(String::from).collect();
+            if words.is_empty() {
+                break;
+            }
+            assert!(name.trim().is_empty() || name.trim() == "Labels", "{r}");
+            let _ = value_x;
+            seen.extend(words);
+        }
+        assert_eq!(seen.len(), names.len(), "every label whole: {seen:?}");
+        // the labels start in the value column on every line; the name ends right before it
+        let label_rows: Vec<&String> = rows[first..].iter().take_while(|r| names.iter().any(|n| r.contains(n))).collect();
+        assert!(label_rows.len() > 1, "it does wrap here");
+        for r in &label_rows {
+            let c: Vec<char> = r.chars().collect();
+            assert!(c[value_x] != ' ' && c[value_x - 1] == ' ' && c[value_x - 2] == ' ', "{r}");
+        }
+        let c: Vec<char> = rows[first].chars().collect();
+        assert_eq!(c[value_x - 3], 's', "\"Labels\", two spaces, then the values: {}", rows[first]);
+        // the longest name ("Milestone") starts the column
+        let ms = rows.iter().find(|r| r.contains("Milestone  ")).unwrap();
+        assert_eq!(ms[..ms.find("Milestone  ").unwrap()].chars().count(), x, "{ms}");
+    }
+
     /// The editor wraps at spaces; only a word longer than a row is split.
     #[test]
     fn editor_wraps_at_words() {
