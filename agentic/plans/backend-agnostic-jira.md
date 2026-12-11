@@ -284,6 +284,23 @@ Plan:
 
 ### Stage 5: status transitions (`d`, `x`, status panel)
 
+Started with new issues (user, 2026-12-11): Jira creates an issue in the workflow's
+first status, often in a backlog column, so it left the section it was created in.
+
+- [x] Allowlist field `status`. `write_transition(key, section)`: allowlist, not the
+      off-board section, board column known, scope + unchanged check, already there →
+      nothing; `GET /issue/{key}/transitions`, the first of the column's statuses (board
+      order) with a direct transition (no board: the status of that name); journal, dry
+      run, `POST /issue/{key}/transitions` with only the id; read back.
+- [x] Create: the app sends the section around the cursor; after create + rank the issue
+      is moved there (if `status` is allowed). The issue is then fetched and mapped like
+      a load, and replaces the placeholder; the message names the section it landed in.
+- [x] Live read-only check: the transitions into the active columns exist (Backlog →
+      To Do among them).
+- [ ] Transitions with a screen (required fields, e.g. resolution) fail with Jira's
+      message; nothing fills them in yet.
+- [ ] Next: `d` / `x` and the status panel for existing issues.
+
 - [ ] Load transitions per issue (`/transitions`). Never guess a transition id.
 - [ ] Handle transitions that need a screen or a required field: refuse with a message.
 

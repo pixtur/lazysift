@@ -159,6 +159,29 @@ impl Client {
         str_of(&v["key"]).filter(|k| crate::config::is_issue_key(k)).ok_or_else(|| anyhow!("Jira created an issue but sent no key"))
     }
 
+    /// Run one workflow transition (its id) on one issue. Nothing else is sent.
+    async fn post_transition(&self, key: &str, id: &str) -> Result<()> {
+        if !crate::config::is_issue_key(key) || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+            bail!("not a valid transition: {key} / {id}");
+        }
+        let path = format!("/rest/api/2/issue/{key}/transitions");
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({ "transition": { "id": id } }))
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        if status.as_u16() != 204 {
+            let v: Value = resp.json().await.unwrap_or_default();
+            bail!("Jira HTTP {status} for POST {path}: {} {}", v["errorMessages"], v["errors"]);
+        }
+        Ok(())
+    }
+
     /// Set the summary of one issue. Nothing else is sent.
     async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
         self.put_issue(key, &summary_body(summary)).await
@@ -272,6 +295,34 @@ fn create_kind(cfg: &JiraConfig, stats: &ScopeStats, filter_type: Option<&str>) 
         None => None,
     };
     Ok((ty, component))
+}
+
+/// The status ids of a board column (None without a board: sections are statuses).
+fn column_status_ids(board: Option<&Value>, column: &str) -> Option<Vec<String>> {
+    let cols = board?["columnConfig"]["columns"].as_array()?;
+    let c = cols.iter().find(|c| c["name"].as_str() == Some(column))?;
+    Some(c["statuses"].as_array().into_iter().flatten().filter_map(|s| str_of(&s["id"])).collect())
+}
+
+/// Does a status (id, name) belong to the section? A board column holds status ids;
+/// without a board the section is the status name.
+fn in_section(ids: Option<&[String]>, section: &str, status_id: &str, status_name: &str) -> bool {
+    match ids {
+        Some(ids) => ids.iter().any(|i| i == status_id),
+        None => status_name == section,
+    }
+}
+
+/// The transition (id, target status name) into the section: the first of the
+/// column's statuses (board order) that the issue can move to directly.
+fn pick_transition(transitions: &Value, ids: Option<&[String]>, section: &str) -> Option<(String, String)> {
+    let list: Vec<&Value> = transitions["transitions"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let fits = |t: &&Value| in_section(ids, section, t["to"]["id"].as_str().unwrap_or(""), t["to"]["name"].as_str().unwrap_or(""));
+    let found = match ids {
+        Some(ids) => ids.iter().find_map(|id| list.iter().find(|t| t["to"]["id"].as_str() == Some(id.as_str()))).copied(),
+        None => list.iter().copied().find(fits),
+    }?;
+    Some((str_of(&found["id"])?, str_of(&found["to"]["name"]).unwrap_or_default()))
 }
 
 /// A new issue, checked and ready to send.
@@ -807,6 +858,16 @@ impl Jira {
         Ok(NewIssue { project: project.clone(), summary: summary.to_string(), type_name, versions, fields })
     }
 
+    /// Tests (live, read-only): the transition lazysift would use to move `key` into
+    /// `section` (Jira is only asked which transitions exist).
+    #[cfg(test)]
+    pub fn preview_transition(&self, key: &str, section: &str) -> Result<Option<(String, String)>> {
+        let rt = tokio::runtime::Runtime::new()?;
+        let ts = rt.block_on(self.client.get(&format!("/rest/api/2/issue/{key}/transitions"), &[]))?;
+        let board = self.meta.lock().unwrap().as_ref().and_then(|m| m.board.clone());
+        Ok(pick_transition(&ts, column_status_ids(board.as_ref(), section).as_deref(), section))
+    }
+
     /// Tests (live, read-only): what a new issue with this title would be sent as.
     #[cfg(test)]
     pub fn preview_create(&self, op: &RemoteOp) -> Result<Value> {
@@ -818,7 +879,7 @@ impl Jira {
     /// a type and component its issues have, checked against Jira's create screen;
     /// journaled before sending; read back; then placed after `after_id` (rank).
     async fn write_create(&self, op: &RemoteOp) -> Result<Created> {
-        let RemoteOp::CreateIssue { body, label_ids, after_id, .. } = op else {
+        let RemoteOp::CreateIssue { body, label_ids, after_id, section, .. } = op else {
             bail!("not a create");
         };
         self.allowed("", "create").map_err(|e| anyhow!(e))?;
@@ -873,8 +934,77 @@ impl Jira {
                 self.write_rank(&key, Some(after), None).await.with_context(|| format!("{key} was created, but placing it failed"))?;
             }
         }
+        // into the section it was created in (a transition with its guards)
+        if let Some(section) = section.as_deref().filter(|s| !s.is_empty()) {
+            if self.allowed(&key, "status").is_ok() {
+                self.write_transition(&key, section).await.with_context(|| format!("{key} was created, but moving it to {section} failed"))?;
+            }
+        }
+        // the issue as Jira has it now (status, rank, …), mapped like a load
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", issue_fields(&self.cfg, self.rank_field()))]).await?;
+        let meta = self.meta.lock().unwrap().clone();
+        let item = meta.and_then(|m| build_project(&self.cfg, &m.inputs(std::slice::from_ref(&v))).items.into_iter().next());
+        if let Some(it) = &item {
+            self.loaded.lock().unwrap().insert(key.clone(), Loaded::of(it));
+        }
         let number = key.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(0);
-        Ok(Created { item_id: key.clone(), content_id: key.clone(), number, url: format!("{}/browse/{key}", self.cfg.url), key: Some(key) })
+        Ok(Created { item_id: key.clone(), content_id: key.clone(), number, url: format!("{}/browse/{key}", self.cfg.url), key: Some(key), item })
+    }
+
+    /// Move one issue into a section (board column or status) with one workflow
+    /// transition, through every guard. Jira decides which transitions exist.
+    async fn write_transition(&self, key: &str, section: &str) -> Result<()> {
+        self.allowed(key, "status").map_err(|e| anyhow!(e))?;
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        if section == OFF_BOARD {
+            bail!("{key}: \"{section}\" isn't a status to move to; nothing sent");
+        }
+        let board = self.meta.lock().unwrap().as_ref().and_then(|m| m.board.clone());
+        let ids = column_status_ids(board.as_ref(), section);
+        if board.is_some() && ids.is_none() {
+            bail!("{key}: the board has no column \"{section}\"; nothing sent");
+        }
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        let now = self.check_current(key, &before, Some("status")).await?;
+        let (cur_id, cur_name) = (str_of(&now["status"]["id"]).unwrap_or_default(), str_of(&now["status"]["name"]).unwrap_or_default());
+        if in_section(ids.as_deref(), section, &cur_id, &cur_name) {
+            return Ok(()); // already there
+        }
+        let transitions = self.client.get(&format!("/rest/api/2/issue/{key}/transitions"), &[]).await?;
+        let Some((tid, to)) = pick_transition(&transitions, ids.as_deref(), section) else {
+            bail!("{key}: Jira has no direct way from {cur_name} to {section}; nothing sent");
+        };
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let request = serde_json::json!({ "method": "POST", "path": format!("/rest/api/2/issue/{key}/transitions"), "body": { "transition": { "id": tid } } });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "status",
+                "old": cur_name, "new": to, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would move {key} from {cur_name} to {to} (not sent; see {})", self.journal.display());
+        }
+        if let Err(e) = self.client.post_transition(key, &tid).await {
+            let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+            return Err(e);
+        }
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "status,updated".into())]).await?;
+        let st = &v["fields"]["status"];
+        if !in_section(ids.as_deref(), section, st["id"].as_str().unwrap_or(""), st["name"].as_str().unwrap_or("")) {
+            let _ = journal(&self.journal, entry(&format!("sent, but Jira shows {:?}", str_of(&st["name"]))));
+            bail!("{key}: Jira shows another status after the change; reloading");
+        }
+        let _ = journal(&self.journal, entry("verified"));
+        let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
+        self.loaded.lock().unwrap().insert(key.to_string(), Loaded { updated, ..before });
+        Ok(())
     }
 
     /// Assign one issue (to a person seen in the scope, by display name) or unassign it.
@@ -1920,6 +2050,39 @@ mod tests {
         assert!(check_create_screen(&json!({}), &f).is_err());
     }
 
+    /// Into a section: the first of the column's statuses (board order) with a direct
+    /// transition; without a board, the status of that name. Two made-up workflows.
+    #[test]
+    fn transition_into_a_section() {
+        let board = json!({ "columnConfig": { "columns": [
+            { "name": "Ideas", "statuses": [{ "id": "1" }, { "id": "2" }] },
+            { "name": "Doing", "statuses": [{ "id": "3" }, { "id": "4" }] },
+        ] } });
+        let t = |list: &[(&str, &str, &str)]| json!({ "transitions": list.iter().map(|(id, to_id, to)| json!({ "id": id, "to": { "id": to_id, "name": to } })).collect::<Vec<_>>() });
+        let ids = column_status_ids(Some(&board), "Doing");
+        assert_eq!(ids.as_deref(), Some(&["3".to_string(), "4".to_string()][..]));
+        assert_eq!(column_status_ids(Some(&board), "Shipped"), None);
+        // the column's first status wins over the transition order
+        let ts = t(&[("11", "4", "Testing"), ("12", "3", "Coding"), ("13", "1", "New")]);
+        assert_eq!(pick_transition(&ts, ids.as_deref(), "Doing"), Some(("12".into(), "Coding".into())));
+        assert_eq!(pick_transition(&t(&[("13", "1", "New")]), ids.as_deref(), "Doing"), None, "no direct way");
+        // project 2 without a board: sections are status names
+        let ts = t(&[("31", "7", "Selected"), ("32", "8", "Waiting")]);
+        assert_eq!(pick_transition(&ts, None, "Waiting"), Some(("32".into(), "Waiting".into())));
+        assert!(in_section(None, "Waiting", "8", "Waiting") && !in_section(ids.as_deref(), "Doing", "1", "Doing"));
+        // refusals before anything is sent
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["status".into()];
+        c.writes.issues = vec!["*".into()];
+        let j = Jira::new(c, "t".into());
+        let err = |key: &str, s: &str| rt().block_on(j.write_transition(key, s)).unwrap_err().to_string();
+        assert!(err("PROJ-1", OFF_BOARD).contains("isn't a status"));
+        assert!(err("PROJ-1", "Doing").contains("not loaded"));
+        let j = Jira::new(writes_cfg(true), "t".into());
+        assert!(rt().block_on(j.write_transition("PROJ-2", "Doing")).unwrap_err().to_string().contains("status is not on the write allowlist"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
+    }
+
     /// Creating: only with `create` on the field allowlist (the issue allowlist doesn't
     /// apply); refused before anything is sent when not loaded or the title is bad.
     #[test]
@@ -1936,6 +2099,7 @@ mod tests {
             project_id: String::new(),
             status: None,
             after_id: None,
+            section: None,
         };
         let j = Jira::new(writes_cfg(true), "t".into());
         let err = |j: &Jira, t: &str| rt().block_on(j.create_issue(&op(t))).unwrap_err().to_string();

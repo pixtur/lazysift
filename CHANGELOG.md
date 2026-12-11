@@ -49,6 +49,10 @@ All notable changes to lazysift. The format follows
   (`▸ State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- Jira: new issues land in the section they were created in: with `status` on the write
+  allowlist, lazysift moves them there with one workflow transition (Jira starts them in
+  the workflow's first status); otherwise the message says where they landed. The
+  placeholder is replaced by the issue as Jira has it.
 - Jira: **creating issues** (`n`, `fields = ["create"]`). Type, component, milestone and
   label come from the filters, the config or the scope's most common values; Jira's
   create screen is checked first; the new issue is read back, checked against the scope

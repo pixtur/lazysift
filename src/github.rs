@@ -326,7 +326,7 @@ impl Client {
         }
         self.execute(&RemoteOp::Move { project_id: project_id.clone(), item_id: item_id.clone(), after_id: after_id.clone(), before_id: None })
             .await?;
-        Ok(Created { item_id, content_id, number, url, key: None })
+        Ok(Created { item_id, content_id, number, url, key: None, item: None })
     }
 
     pub async fn execute(&self, op: &RemoteOp) -> Result<()> {

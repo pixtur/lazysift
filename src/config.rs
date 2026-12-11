@@ -96,9 +96,10 @@ pub struct JiraConfig {
 
 /// The fields lazysift can write to Jira: the title, the rank (the order), the
 /// milestone (Fix Versions matching the pattern, with their paired versions), labels,
-/// new comments, the assignee, and new issues (`create`: the issue allowlist doesn't
-/// apply to them, they have no key yet).
-pub const WRITABLE_FIELDS: &[&str] = &["title", "rank", "milestone", "labels", "comments", "assignee", "create"];
+/// new comments, the assignee, new issues (`create`: the issue allowlist doesn't apply
+/// to them, they have no key yet), and the status (one workflow transition; so far only
+/// to move a new issue into the section it was created in).
+pub const WRITABLE_FIELDS: &[&str] = &["title", "rank", "milestone", "labels", "comments", "assignee", "create", "status"];
 
 /// Switches and limits for changes sent to Jira. Every write must pass all of them.
 #[derive(Debug, Clone, PartialEq, Deserialize)]

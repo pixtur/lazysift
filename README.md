@@ -170,7 +170,7 @@ file never turns it on for the team):
 [jira.writes]
 enabled = true
 issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the scope)
-fields  = ["title", "rank", "milestone", "labels", "comments", "assignee", "create"]   # allowlist: what may change
+fields  = ["title", "rank", "milestone", "labels", "comments", "assignee", "create", "status"]   # allowlist: what may change
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session
 # per_minute = 3         # more than this per minute: lazysift asks (y/n)
@@ -210,7 +210,11 @@ doesn't apply, a new issue has no key yet). It gets:
 
 lazysift asks Jira's create screen first and refuses (nothing sent) when a required
 field would be missing. Afterwards it checks that the issue is inside the scope and ranks
-it below the cursor (if `rank` is allowed). At most 3 issues at once. lazysift never
+it below the cursor (if `rank` is allowed). Jira gives a new issue its workflow's
+starting status, which may sit in another section (e.g. a backlog column). With
+`status` allowed, lazysift then moves it into the section it was created in, with one of
+Jira's own transitions (the first status of that board column it can reach directly);
+otherwise it tells you where the issue landed. At most 3 issues at once. lazysift never
 deletes issues: one created by mistake has to be closed or deleted in Jira.
 
 Before sending, lazysift checks again that the issue is still inside the `scope` and that

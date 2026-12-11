@@ -873,15 +873,30 @@ impl App {
             },
             Msg::Created(temp, Ok(c)) => {
                 self.rename_item(&temp, &c.item_id, Some(&c.content_id));
+                let mut intended = None;
                 if let Some(it) = self.project.as_mut().and_then(|p| p.items.iter_mut().find(|i| i.id == c.item_id)) {
+                    intended = it.status.clone();
                     it.number = Some(c.number);
                     it.url = Some(c.url.clone());
                     it.key = c.key.clone();
+                    // the tracker's version of it (status, rank, …), in the same place
+                    if let Some(real) = &c.item {
+                        *it = real.clone();
+                    }
                 }
-                self.info(match &c.key {
-                    Some(k) => format!("Created {k}"),
-                    None => format!("Created #{}", c.number),
+                let name = c.key.clone().unwrap_or_else(|| format!("#{}", c.number));
+                let landed = c.item.as_ref().and_then(|i| i.status.clone());
+                self.info(match (&landed, &intended) {
+                    (Some(l), Some(i)) if l != i => {
+                        if self.backend.check_write(&c.content_id, "status").is_err() {
+                            format!("Created {name} in {l}, the tracker's starting status (\"status\" on the write allowlist moves new issues into their section)")
+                        } else {
+                            format!("Created {name} in {l}")
+                        }
+                    }
+                    _ => format!("Created {name}"),
                 });
+                self.clamp_cursor();
             }
             Msg::Created(_, Err(_)) => {} // reported by OpDone (→ reload removes the placeholder)
             Msg::Polled(r, started) => {
@@ -1660,6 +1675,16 @@ impl App {
             let f = p.status_field.as_ref()?;
             Some((f.id.clone(), f.option_id(s)?, s.clone()))
         });
+        // the section the issue is created in: the status section around the cursor
+        // (its header above), else the status of the issue it goes after
+        let section = rows[..=cur.min(rows.len().saturating_sub(1))]
+            .iter()
+            .rev()
+            .find_map(|r| match r {
+                RowRef::Section(c, _) => p.columns.get(*c).map(|c| c.name.clone()),
+                _ => None,
+            })
+            .or_else(|| after.as_ref().and_then(|a| p.items.iter().find(|i| &i.id == a)).and_then(|i| i.status.clone()));
         self.temp_counter += 1;
         let (temp_item, temp_content) = (format!("tmp:item:{}", self.temp_counter), format!("tmp:content:{}", self.temp_counter));
         let item = Item {
@@ -1678,7 +1703,8 @@ impl App {
             labels: labels.iter().map(|l| Label { name: l.name.clone(), color: l.color.clone() }).collect(),
             assignees: vec![],
             author: Some(p.viewer.clone()).filter(|v| !v.is_empty()),
-            status: status.as_ref().map(|s| s.2.clone()),
+            // without a status field (Jira) the status follows later (a transition)
+            status: status.as_ref().map(|s| s.2.clone()).or_else(|| p.status_field.is_none().then(|| section.clone()).flatten()),
             size: None,
             parent: None,
             sub_issues: None,
@@ -1703,6 +1729,7 @@ impl App {
             project_id: p.id.clone(),
             status: status.map(|s| (s.0, s.1)),
             after_id: after.clone(),
+            section,
         };
         let p = self.project.as_mut().unwrap();
         let pos = after.as_ref().and_then(|a| p.index_of(a)).map_or(0, |k| k + 1);
@@ -4916,11 +4943,19 @@ mod tests {
             project_id: String::new(),
             status: None,
             after_id: p.items.first().map(|i| i.id.clone()),
+            section: None,
         };
         println!("create preview: {:?}", backend.preview_create(&new(None, None)).map(|f| f.to_string()));
         println!("create preview with milestone: {:?}", backend.preview_create(&new(ms, None)).map(|f| f["fixVersions"].to_string()));
         for t in &p.issue_types {
             println!("create preview as {}: {:?}", t.name, backend.preview_create(&new(None, Some(t.id.clone()))).map(|f| f["issuetype"].to_string()));
+        }
+        // into each active section from the first issue of another section: the transition
+        for c in p.columns.iter().filter(|c| c.role == crate::model::Role::Active) {
+            if let Some(it) = p.items.iter().find(|i| i.status.as_deref() != Some(c.name.as_str()) && !i.closed) {
+                let key = it.key.clone().unwrap_or_default();
+                println!("transition {key} ({:?}) → {}: {:?}", it.status, c.name, backend.preview_transition(&key, &c.name));
+            }
         }
         let (known, ambiguous, me) = backend.people_summary(&p.viewer);
         let assignees: std::collections::HashSet<&String> = p.items.iter().flat_map(|i| &i.assignees).collect();
@@ -5723,11 +5758,28 @@ mod tests {
         assert!(a.message.as_ref().unwrap().0.contains("at most 3"), "{:?}", a.message);
         assert!(sent_ops().is_empty());
         a.input = None;
+        // created in A's section (Doing): the placeholder shows there, the op asks for it
+        let p = a.project.as_mut().unwrap();
+        p.status_field = None;
+        p.items[0].status = Some("Doing".into());
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
         a.on_paste("A new one");
         a.submit_input();
         let ops = sent_ops();
         assert!(ops.len() == 1 && ops[0].contains("CreateIssue") && ops[0].contains("A new one"), "{ops:?}");
+        assert!(ops[0].contains(r#"section: Some("Doing")"#), "{ops:?}");
+        let temp = a.project.as_ref().unwrap().items.iter().find(|i| i.id.starts_with("tmp:")).unwrap().clone();
+        assert_eq!(temp.status.as_deref(), Some("Doing"));
+        // Jira's answer: the issue in its starting status, elsewhere
+        let real = Item { id: "PROJ-9".into(), content_id: Some("PROJ-9".into()), key: Some("PROJ-9".into()), title: "A new one".into(), status: Some("Ideas".into()), ..Default::default() };
+        a.on_msg(Msg::Created(
+            temp.id.clone(),
+            Ok(crate::backend::Created { item_id: "PROJ-9".into(), content_id: "PROJ-9".into(), number: 9, url: "u".into(), key: Some("PROJ-9".into()), item: Some(real) }),
+        ));
+        let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "PROJ-9").unwrap();
+        assert_eq!(it.status.as_deref(), Some("Ideas"));
+        let msg = &a.message.as_ref().unwrap().0;
+        assert!(msg.contains("Created PROJ-9 in Ideas") && msg.contains("\"status\""), "{msg}");
     }
 
     /// Jira with comment writes: c on an allowlisted issue opens the box and sends the
@@ -6443,7 +6495,7 @@ mod tests {
         assert!(format!("{:?}", op.translate(&ids)).contains("I_real"));
         a.on_msg(Msg::Created(
             "tmp:item:1".into(),
-            Ok(crate::backend::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into(), key: None }),
+            Ok(crate::backend::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into(), key: None, item: None }),
         ));
         let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "PVTI_new").expect("renamed");
         assert_eq!((it.number, it.content_id.as_deref(), it.closed), (Some(1200), Some("I_real"), true));

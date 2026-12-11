@@ -98,6 +98,9 @@ pub enum RemoteOp {
         /// (field id, option id)
         status: Option<(String, String)>,
         after_id: Option<String>,
+        /// The section (status / board column) the issue was created in, for backends
+        /// that set the status afterwards (Jira: a transition).
+        section: Option<String>,
     },
     SetSelect {
         project_id: String,
@@ -177,6 +180,8 @@ pub struct Created {
     pub url: String,
     /// The tracker's key (Jira: `PROJ-123`).
     pub key: Option<String>,
+    /// The issue as the tracker has it now (Jira), to replace the placeholder.
+    pub item: Option<crate::model::Item>,
 }
 
 impl RemoteOp {
