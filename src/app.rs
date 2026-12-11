@@ -2484,7 +2484,9 @@ impl App {
             RowRef::Item(i) => Some(self.item(i).id.clone()),
             _ => None,
         }).collect();
-        let focus = self.sift_focus(&rows, &ids);
+        // the cursor goes along with the moved issue (scrolled into view): moving on to
+        // the next one made a second press move the wrong issue
+        let focus = Some(self.key(rows[cur.min(rows.len() - 1)]));
         for (k, r) in block.into_iter().enumerate() {
             rest.insert(pos + k, r);
         }
@@ -4740,6 +4742,33 @@ mod tests {
         assert!(l0 > l1 && l1 > l2, "highlight should fade: {bgs:?}");
         assert_eq!(bgs[2].1, Some(crate::theme::BASE), "fully faded after landing: {bgs:?}");
         assert!(!a.animating());
+    }
+
+    /// Ctrl+J / Ctrl+K: the moved issue keeps the cursor and is scrolled into view.
+    #[test]
+    fn ctrl_jk_keeps_the_moved_issue_focused() {
+        let names: Vec<String> = (0..60).map(|n| format!("Issue{n:02}x")).collect();
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut a, _rt) = app(&refs);
+        a.focus = Focus::List;
+        focus(&mut a, "Issue03x");
+        let ctrl = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL);
+        let visible = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..20u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        visible(&mut a);
+        a.on_key(ctrl('j'));
+        assert_eq!(a.focused().unwrap().title, "Issue03x");
+        let order: Vec<String> = a.view_rows().iter().filter_map(|&r| match r { RowRef::Item(i) => Some(a.item(i).title.clone()), _ => None }).collect();
+        assert_eq!(order.last().unwrap(), "Issue03x");
+        assert!(visible(&mut a).contains("Issue03x"), "scrolled to the moved issue");
+        a.on_key(ctrl('k'));
+        assert_eq!(a.focused().unwrap().title, "Issue03x");
+        let s = visible(&mut a);
+        assert!(s.contains("Issue03x") && s.contains("Issue00x"), "{s}");
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.

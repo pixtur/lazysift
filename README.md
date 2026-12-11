@@ -276,7 +276,7 @@ above the first separator are group `0` ("no group").
 - **Into another milestone's group:** in the `m` popup, press `→` on a milestone to see
   its groups, then pick one. The issue gets the milestone and lands at the top of that group.
 - `Ctrl+J`/`Ctrl+K` move the issue to the bottom/top of **its own** group. The cursor
-  then moves on to the next issue, so you can sift through a list quickly.
+  stays on the moved issue, and the list scrolls to keep it in view.
 - With the cursor **on a separator**, `Ctrl+J`/`Ctrl+K` move the whole group (separator plus
   its issues) past the neighbouring group.
 

@@ -48,6 +48,8 @@ All notable changes to lazysift. The format follows
 - Jira: **assigning** allowlisted issues (`fields = ["assignee"]`): `a` picks a person
   (you first, then everyone assigned in the project; with their colored initials, the
   current assignee marked ●), `A` assigns to you or unassigns.
+- `Ctrl+J`/`Ctrl+K` keep the cursor on the moved issue (and scroll to it) instead of
+  moving on to the next one: a second press no longer moves another issue by accident.
 - Text boxes (comments, rename, new issue) wrap at word boundaries instead of splitting
   words.
 - Detail panel: the latest comments stay visible. Of more than three only the last three
