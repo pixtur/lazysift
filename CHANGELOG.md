@@ -6,6 +6,11 @@ All notable changes to lazysift. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
+  milestone), below a dashed line. They can be viewed and edited, but not reordered.
+
 ## [0.1.0] - 2026-12-09
 
 First public release.

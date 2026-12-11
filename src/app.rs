@@ -319,6 +319,10 @@ pub struct InputPopup {
 pub enum RowRef {
     Item(usize),
     Sep(u64),
+    /// Line between the filtered list and search matches outside the filters.
+    Divider,
+    /// A search match that the sidebar filters hide (shown below the divider).
+    Extra(usize),
 }
 
 /// Stable identity of a row across reorders.
@@ -918,8 +922,9 @@ impl App {
 
     fn key(&self, r: RowRef) -> RowKey {
         match r {
-            RowRef::Item(i) => RowKey::Item(self.item(i).id.clone()),
+            RowRef::Item(i) | RowRef::Extra(i) => RowKey::Item(self.item(i).id.clone()),
             RowRef::Sep(s) => RowKey::Sep(s),
+            RowRef::Divider => RowKey::Sep(u64::MAX), // never stored; just a stable key
         }
     }
 
@@ -967,7 +972,8 @@ impl App {
         let id_at = |r: &RowRef| if let RowRef::Item(i) = r { Some(p.items[*i].id.clone()) } else { None };
         // position: after which project item (global order), and separator to re-anchor
         let (after, reanchor): (Option<String>, Option<u64>) = match rows.get(cur) {
-            Some(RowRef::Item(i)) => (Some(p.items[*i].id.clone()), None),
+            Some(RowRef::Item(i)) | Some(RowRef::Extra(i)) => (Some(p.items[*i].id.clone()), None),
+            Some(RowRef::Divider) => (p.items.last().map(|i| i.id.clone()), None),
             Some(RowRef::Sep(sid)) => {
                 let anchor = self.sep(*sid).and_then(|s| s.before.clone());
                 let after = match &anchor {
@@ -1178,6 +1184,38 @@ impl App {
         self.seps.list.iter().find(|s| s.id == id)
     }
 
+    /// Search matches hidden by the sidebar filters (project order).
+    pub fn extra_matches(&self) -> Vec<usize> {
+        let Some(p) = &self.project else { return vec![] };
+        if self.search.trim().is_empty() {
+            return vec![];
+        }
+        let filters = self.active_filters();
+        (0..p.items.len())
+            .filter(|&i| {
+                let it = &p.items[i];
+                self.search_match(it) && !filters.iter().all(|(f, filt)| Self::panel_match(*f, filt, it))
+            })
+            .collect()
+    }
+
+    /// What the list shows: the filtered rows, then (while searching) a divider and
+    /// the matches outside the filters. Reordering only ever uses `rows()`.
+    pub fn view_rows(&self) -> Vec<RowRef> {
+        let mut v = self.rows();
+        let extra = self.extra_matches();
+        if !extra.is_empty() {
+            v.push(RowRef::Divider);
+            v.extend(extra.into_iter().map(RowRef::Extra));
+        }
+        v
+    }
+
+    /// Cursor is below the divider (on a match outside the filters).
+    pub fn cursor_in_extras(&self) -> bool {
+        self.list_cursor >= self.rows().len() && !self.search.trim().is_empty()
+    }
+
     pub fn focused_sep(&self) -> Option<u64> {
         match self.rows().get(self.list_cursor) {
             Some(RowRef::Sep(s)) => Some(*s),
@@ -1186,15 +1224,12 @@ impl App {
     }
 
     pub fn focused_id(&self) -> Option<String> {
-        match self.rows().get(self.list_cursor) {
-            Some(RowRef::Item(i)) => Some(self.item(*i).id.clone()),
-            _ => None,
-        }
+        self.focused().map(|i| i.id.clone())
     }
 
     pub fn focused(&self) -> Option<&Item> {
-        match self.rows().get(self.list_cursor) {
-            Some(RowRef::Item(i)) => Some(self.item(*i)),
+        match self.view_rows().get(self.list_cursor) {
+            Some(RowRef::Item(i)) | Some(RowRef::Extra(i)) => Some(self.item(*i)),
             _ => None,
         }
     }
@@ -1341,7 +1376,7 @@ impl App {
     }
 
     fn clamp_cursor(&mut self) {
-        let n = self.rows().len();
+        let n = self.view_rows().len();
         if self.list_cursor >= n {
             self.list_cursor = n.saturating_sub(1);
         }
@@ -1642,7 +1677,7 @@ impl App {
 
         // Issue list
         if self.hits.list.contains(pos) {
-            let n = self.rows().len();
+            let n = self.view_rows().len();
             if scroll != 0 {
                 self.list_cursor = (self.list_cursor as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
             } else if down {
@@ -1653,7 +1688,7 @@ impl App {
                     self.search_active = false;
                     // Clicking the marker column (or ctrl-click) toggles selection.
                     if pos.x <= self.hits.table.x + 1 || m.modifiers.contains(KeyModifiers::CONTROL) {
-                        if let Some(&RowRef::Item(i)) = self.rows().get(row) {
+                        if let Some(&(RowRef::Item(i) | RowRef::Extra(i))) = self.view_rows().get(row) {
                             let id = self.item(i).id.clone();
                             if !self.selected.remove(&id) {
                                 self.selected.insert(id);
@@ -1661,7 +1696,10 @@ impl App {
                         }
                     }
                     self.list_cursor = row;
-                    self.drag = Some(Drag { from_row: row, over: None });
+                    // only the filtered list can be reordered by dragging
+                    if row < self.rows().len() {
+                        self.drag = Some(Drag { from_row: row, over: None });
+                    }
                 }
             }
             return;
@@ -1875,6 +1913,7 @@ impl App {
                     out.push((out.len(), name, 0));
                 }
                 RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
+                RowRef::Divider | RowRef::Extra(_) => {} // not part of rows()
             }
         }
         out
@@ -1930,7 +1969,7 @@ impl App {
         }
         let moved: HashSet<String> = pos.iter().filter_map(|&k| match rows[k] {
             RowRef::Item(i) => Some(self.item(i).id.clone()),
-            RowRef::Sep(_) => None,
+            _ => None,
         }).collect();
         // keep the cursor on the same row (if it was on the block, it moves along)
         let focus = Some(self.key(rows[cur]));
@@ -1989,7 +2028,7 @@ impl App {
                 let at = self.seps.list.iter().position(|x| x.id == *s).unwrap_or(0);
                 (self.seps.list[at].before.clone(), at)
             }
-            None => (None, self.seps.list.len()),
+            _ => (None, self.seps.list.len()),
         };
         self.seps.next_id += 1;
         let id = self.seps.next_id;
@@ -2117,6 +2156,7 @@ impl App {
             match r {
                 RowRef::Sep(s) => out.push((out.len(), self.sep(s).map(|x| x.name.clone()).unwrap_or_default(), 0)),
                 RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
+                RowRef::Divider | RowRef::Extra(_) => {}
             }
         }
         out
@@ -3012,7 +3052,36 @@ impl App {
 
     fn list_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        let n = self.rows().len();
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        // Below the divider: issues outside the filters can be edited, not ordered.
+        if self.cursor_in_extras() {
+            let structural = match k.code {
+                KeyCode::Char('J' | 'K' | '-' | ',' | 'n' | 'a') => true,
+                KeyCode::Char(c) if ")!@#$%^&*(".contains(c) => true,
+                KeyCode::Char('j' | 'k') => ctrl,
+                KeyCode::Up | KeyCode::Down => ctrl || shift,
+                _ => false,
+            };
+            if structural {
+                return self.info("Outside the filters — change the filters to reorder or group this issue");
+            }
+        }
+        let before = self.list_cursor;
+        self.list_key_inner(k);
+        // never rest on the divider line
+        if matches!(self.view_rows().get(self.list_cursor), Some(RowRef::Divider)) {
+            let n = self.view_rows().len();
+            self.list_cursor = if self.list_cursor < before || self.list_cursor + 1 >= n {
+                self.list_cursor.saturating_sub(1)
+            } else {
+                self.list_cursor + 1
+            };
+        }
+    }
+
+    fn list_key_inner(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let n = self.view_rows().len();
         let half = (self.list_height / 2).max(1);
         let on_sep = self.focused_sep();
         match k.code {
@@ -3402,6 +3471,7 @@ mod tests {
             .map(|&r| match r {
                 RowRef::Item(i) => a.item(i).id.clone(),
                 RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+                _ => "?".into(),
             })
             .collect::<Vec<_>>()
             .join(" ")
@@ -3831,6 +3901,7 @@ mod tests {
         let titles: Vec<String> = a.rows().iter().map(|&r| match r {
             RowRef::Item(i) => a.item(i).title.clone(),
             RowRef::Sep(_) => "|".into(),
+            _ => "?".into(),
         }).collect();
         assert_eq!(titles, vec!["A", "First", "Second", "Third", "B"]);
         let ops = sent_ops();
@@ -3933,6 +4004,46 @@ mod tests {
         assert_eq!(style_of(&mut a, "- two"), (TEXT, false));
     }
 
+    #[test]
+    fn search_shows_matches_outside_filters_below_divider() {
+        let (mut a, _rt) = app(&["Apple", "Banana", "Cherry", "Avocado"]);
+        a.project.as_mut().unwrap().items[3].closed = true; // hidden by State = Open
+        a.focus = Focus::List;
+        for c in ['/', 'a'] {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter)); // leave the search box
+        let view: Vec<String> = a.view_rows().iter().map(|&r| match r {
+            RowRef::Item(i) => a.item(i).id.clone(),
+            RowRef::Extra(i) => format!("+{}", a.item(i).id),
+            RowRef::Divider => "|".into(),
+            RowRef::Sep(_) => "[sep]".into(),
+        }).collect();
+        assert_eq!(view, vec!["Apple", "Banana", "|", "+Avocado"]);
+        // j from Banana skips the divider line
+        a.on_key(KeyEvent::from(KeyCode::Char('j')));
+        a.on_key(KeyEvent::from(KeyCode::Char('j')));
+        assert_eq!(a.focused().unwrap().id, "Avocado");
+        assert!(a.cursor_in_extras());
+        // can't reorder it, but can act on it
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('K')));
+        assert!(sent_ops().is_empty(), "reorder blocked outside the filters");
+        assert_eq!(a.focused().unwrap().id, "Avocado");
+        a.on_key(KeyEvent::from(KeyCode::Char('k'))); // back up skips the divider too
+        assert_eq!(a.focused().unwrap().id, "Banana");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: Vec<String> = (0..30u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let at = |t: &str| screen.iter().position(|l| l.contains(t));
+        assert!(at("1 more match outside the filters").is_some(), "divider label");
+        assert!(at("Banana") < at("outside the filters") && at("outside the filters") < at("Avocado"));
+        // no extra section without a search
+        a.on_key(KeyEvent::from(KeyCode::Esc));
+        assert_eq!(a.view_rows().len(), a.rows().len());
+    }
+
     fn ms_app() -> (App, tokio::runtime::Runtime) {
         let (mut a, rt) = app(&["A", "B", "C", "D", "E", "F"]);
         for it in a.project.as_mut().unwrap().items.iter_mut() {
@@ -3949,6 +4060,7 @@ mod tests {
             .map(|&r| match r {
                 RowRef::Item(i) => a.item(i).id.clone(),
                 RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+                _ => "?".into(),
             })
             .collect::<Vec<_>>()
             .join(" ")

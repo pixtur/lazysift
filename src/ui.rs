@@ -390,7 +390,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let ic = icons();
     let focused = app.focus == Focus::List;
     let border = if focused { LAVENDER } else { SURFACE1 };
-    let vis = app.rows();
+    let vis = app.view_rows();
 
     let mut crumbs: Vec<String> = Vec::new();
     for &pf in &SIDEBAR {
@@ -496,6 +496,8 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                     _ => row,
                 }
             }
+            // search match outside the filters: dimmed a little
+            RowRef::Extra(i) => item_row(app, &p.items[i], show_ms).style(Style::default().add_modifier(Modifier::DIM)),
             _ => Row::new(vec![Cell::from("")]),
         })
         .collect();
@@ -574,6 +576,19 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     // Separator rows: a full-width numbered line with the group name.
     let mut group = 0;
     for (k, r) in vis.iter().enumerate() {
+        if *r == RowRef::Divider && k >= app.list_offset && k < app.list_offset + table_area.height as usize {
+            let n = vis.len() - k - 1;
+            let label = format!(" {n} more match{} outside the filters ", if n == 1 { "" } else { "es" });
+            let w = table_area.width as usize;
+            let line = Line::from(vec![
+                Span::styled("╌╌", fg(OVERLAY0)),
+                Span::styled(label.clone(), fg(SUBTEXT).italic()),
+                Span::styled("╌".repeat(w.saturating_sub(2 + label.width())), fg(OVERLAY0)),
+            ]);
+            let y = table_area.y + (k - app.list_offset) as u16;
+            f.render_widget(Paragraph::new(line), Rect { y, height: 1, ..table_area });
+            continue;
+        }
         let RowRef::Sep(sid) = r else { continue };
         group += 1;
         if k < app.list_offset || k >= app.list_offset + table_area.height as usize {
