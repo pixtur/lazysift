@@ -123,3 +123,8 @@ pub fn save_state(key: &str, s: &UiState) {
         let _ = std::fs::write(path, data);
     }
 }
+
+/// Where a crash (panic) is logged, with a backtrace.
+pub fn crash_log_path() -> std::path::PathBuf {
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("lazysift").join("crash.log")
+}

@@ -37,6 +37,9 @@ All notable changes to lazysift. The format follows
   change a neighbour's rank silently, and an issue sometimes landed one place off (e.g. in
   the group above).
 - Popups: the filter cursor sits before the "type to filter" placeholder.
+- Fixed: a crash when one label change both removed and added labels.
+- A crash restores the terminal, prints the message and logs it with a backtrace to
+  `~/.local/share/lazysift/crash.log`.
 - Jira footer: a small spinner while the live refresh runs, instead of "loaded 4m ago"
   (the list is current anyway).
 - Jira: `issues = ["*"]` in `[jira.writes]` allows every issue inside the scope (each

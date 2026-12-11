@@ -91,11 +91,27 @@ fn main() -> Result<()> {
     let mut terminal = init_terminal();
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        if KITTY_KEYS.load(Ordering::Relaxed) {
-            let _ = execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        // the UI thread ends: back to the normal screen first, so the message stays
+        // readable (a background task's panic doesn't end the app: only logged)
+        let ui = std::thread::current().name() == Some("main");
+        if ui {
+            restore_terminal();
         }
-        let _ = execute!(std::io::stdout(), DisableMouseCapture, DisableBracketedPaste);
-        prev_hook(info);
+        let bt = std::backtrace::Backtrace::force_capture();
+        let path = cache::crash_log_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| std::io::Write::write_fmt(&mut f, format_args!("--- lazysift {} crashed (unix time {secs})\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"))));
+        if ui {
+            prev_hook(info);
+            eprintln!("\nlazysift crashed. Details: {}", path.display());
+        }
     }));
     let res = run(&mut terminal, &mut app, &mut msg_rx);
     restore_terminal();

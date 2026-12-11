@@ -2916,9 +2916,11 @@ impl App {
                 }
                 changes.push(Change::Labels { item: id.clone(), to });
             }
-            let mut parts: Vec<String> = added.iter().map(|a| format!("+{a}")).collect();
-            parts.extend(removed.iter().map(|r| format!("−{r}")));
-            parts.sort_by(|a, b| a[1..].cmp(&b[1..]));
+            // sorted by name ("−" is several bytes: sort by the names, then add the sign)
+            let mut parts: Vec<(&str, &str)> = added.iter().map(|a| ("+", a.as_str())).collect();
+            parts.extend(removed.iter().map(|r| ("−", r.as_str())));
+            parts.sort_by(|a, b| a.1.cmp(b.1));
+            let parts: Vec<String> = parts.into_iter().map(|(sign, name)| format!("{sign}{name}")).collect();
             toast = if parts.is_empty() {
                 String::new()
             } else {
@@ -5068,6 +5070,26 @@ mod tests {
         a.on_key(k('r'));
         assert!(a.input.is_none());
         assert!(sent_ops().is_empty());
+    }
+
+    /// Removing and adding labels in one go: the message lists both, sorted by name
+    /// (the "−" sign is several bytes; slicing after it used to crash).
+    #[test]
+    fn label_popup_add_and_remove() {
+        let (mut a, _rt) = app(&["A"]);
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].labels = ["X", "Y", "Z"].iter().map(|n| crate::model::LabelDef { id: n.to_string(), name: n.to_string(), color: String::new() }).collect();
+        p.items[0].labels = vec![Label { name: "Y".into(), color: String::new() }];
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('t')));
+        for name in ["Y", "Z"] {
+            let pp = a.popup.as_mut().unwrap();
+            pp.cursor = pp.visible().iter().position(|&i| pp.options[i].name == name).unwrap();
+            a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(a.message.as_ref().unwrap().0.ends_with("−Y +Z"), "{:?}", a.message);
     }
 
     /// A long title in the rename box is shown whole (the box grows), not just its end.
