@@ -1286,7 +1286,10 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(pp) = &app.popup else { return };
     let vis = pp.visible();
     let is_confirm = pp.kind == PopupKind::CloseMilestone;
-    let h = if is_confirm { pp.options.len() as u16 + 2 } else { (pp.options.len() as u16 + 4).clamp(6, 22) };
+    // as high as its rows (a shortened list: its rows and "show all"), up to 26 lines;
+    // the height stays while typing a filter
+    let rows = if pp.top.is_empty() { pp.options.len() - pp.more.map_or(0, |_| 1) } else { pp.top.len() + 1 };
+    let h = if is_confirm { pp.options.len() as u16 + 2 } else { (rows as u16 + 4).clamp(6, 26) };
     let miller = pp.kind == PopupKind::Milestone;
     let r = centered(area, if is_confirm { 60 } else if miller { 78 } else { 44 }, h);
     f.render_widget(Clear, r);
@@ -1331,11 +1334,18 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
         .map(|&i| {
             let o = &pp.options[i];
             let mut s = vec![Span::raw(" ")];
+            if pp.is_more(i) {
+                s.push(Span::styled(format!("  {}", o.name), fg(OVERLAY0).italic()));
+                return ListItem::new(Line::from(s));
+            }
             if pp.multi() {
-                s.push(Span::styled(
-                    if o.checked { "▣ " } else { "□ " },
-                    fg(if o.checked { GREEN } else { OVERLAY0 }),
-                ));
+                s.push(if pp.mixed.contains(&i) {
+                    Span::styled("◪ ", fg(YELLOW)) // some of the targets have it
+                } else if o.checked {
+                    Span::styled("▣ ", fg(GREEN))
+                } else {
+                    Span::styled("□ ", fg(OVERLAY0))
+                });
             }
             s.push(Span::styled(clean(&o.name), fg(o.color)));
             ListItem::new(Line::from(s))

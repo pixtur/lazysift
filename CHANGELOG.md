@@ -37,6 +37,10 @@ All notable changes to lazysift. The format follows
   change a neighbour's rank silently, and an issue sometimes landed one place off (e.g. in
   the group above).
 - Popups: the filter cursor sits before the "type to filter" placeholder.
+- Label popup: a label only some of the selected issues have is partly checked (`◪`);
+  left alone it stays as it is, Space cycles all → none → partly.
+- Label popup: with many labels, the 15 most used in the current list (sorted by name)
+  and those of the issue, then "show all N…"; typing searches all of them.
 - Fixed: a crash when one label change both removed and added labels.
 - A crash restores the terminal, prints the message and logs it with a backtrace to
   `~/.local/share/lazysift/crash.log`.

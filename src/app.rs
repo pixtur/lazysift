@@ -65,6 +65,8 @@ pub struct Entry {
 pub const MILESTONES_SHOWN: usize = 4;
 /// Most frequent labels shown before "show N more…" (plus those of the focused issue).
 pub const LABELS_SHOWN: usize = 8;
+/// Labels in the label popup before "show all N…" (most used, sorted by name).
+pub const POPUP_LABELS: usize = 15;
 
 #[derive(Clone, Debug)]
 pub enum Change {
@@ -115,17 +117,59 @@ pub struct Popup {
     pub col: u8,
     /// Milestone popup: 0 = keep position, 1 + n = group n
     pub gcursor: usize,
+    /// Shortened list (option indices), while not filtering; empty: all options.
+    pub top: Vec<usize>,
+    /// The "show all N…" option (no value), shown below a shortened list.
+    pub more: Option<usize>,
+    /// Multi-select: options some of the targets have (not all) when the popup opened,
+    /// and those still in that state (untouched: applying leaves them as they are).
+    pub mixed_initial: HashSet<usize>,
+    pub mixed: HashSet<usize>,
 }
 
 impl Popup {
     pub fn multi(&self) -> bool {
         self.kind == PopupKind::Labels
     }
-    /// Substring matches first, then looser fuzzy (subsequence) matches.
+    /// Space / click on a checkbox: on, off; an option some targets had cycles
+    /// partly → all → none → partly.
+    pub fn toggle(&mut self, i: usize) {
+        if self.mixed.remove(&i) {
+            self.options[i].checked = true;
+        } else if self.options[i].checked {
+            self.options[i].checked = false;
+        } else if self.mixed_initial.contains(&i) {
+            self.mixed.insert(i);
+        } else {
+            self.options[i].checked = true;
+        }
+    }
+
+    /// Is option `i` the "show all N…" line?
+    pub fn is_more(&self, i: usize) -> bool {
+        self.more == Some(i)
+    }
+    /// Show all options (after "show all N…"); the cursor goes to the first one that
+    /// was hidden.
+    pub fn expand(&mut self) {
+        let first_new = (0..self.options.len()).find(|i| !self.top.contains(i) && !self.is_more(*i));
+        self.top.clear(); // `more` stays: that option is never shown again
+        if let Some(i) = first_new {
+            self.cursor = self.visible().iter().position(|&v| v == i).unwrap_or(0);
+        }
+    }
+    /// Substring matches first, then looser fuzzy (subsequence) matches. Without a
+    /// filter, a shortened list shows its top options and "show all N…".
     pub fn visible(&self) -> Vec<usize> {
+        if self.filter.is_empty() && !self.top.is_empty() {
+            return self.top.iter().copied().chain(self.more).collect();
+        }
         let f = self.filter.to_lowercase();
         let (mut exact, mut loose) = (Vec::new(), Vec::new());
         for (i, o) in self.options.iter().enumerate() {
+            if self.is_more(i) {
+                continue;
+            }
             if o.name.to_lowercase().contains(&f) {
                 exact.push(i);
             } else if fuzzy(&f, &o.name) {
@@ -2220,9 +2264,11 @@ impl App {
             } else if down {
                 if let Some(row) = row_in(self.hits.popup_list, self.popup_offset).filter(|&r| r < n) {
                     pp.cursor = row;
-                    if pp.multi() {
-                        let i = pp.visible()[row];
-                        pp.options[i].checked = !pp.options[i].checked;
+                    let i = pp.visible()[row];
+                    if pp.is_more(i) {
+                        pp.expand();
+                    } else if pp.multi() {
+                        pp.toggle(i);
                     } else {
                         self.confirm_popup();
                     }
@@ -2677,6 +2723,8 @@ impl App {
             color: theme::OVERLAY0,
             checked: false,
         };
+        let mut short: (Vec<usize>, usize) = (vec![], 0);
+        let mut mixed: HashSet<usize> = HashSet::new();
         let (title, options, current): (&str, Vec<PopOpt>, Option<String>) = match kind {
             PopupKind::CloseMilestone => return,
             PopupKind::Status | PopupKind::Size => {
@@ -2734,7 +2782,7 @@ impl App {
             }
             PopupKind::Labels => {
                 let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
-                let o = p
+                let mut o: Vec<PopOpt> = p
                     .labels()
                     .into_iter()
                     .map(|l| PopOpt {
@@ -2744,6 +2792,31 @@ impl App {
                         color: theme::label_color(&l.color),
                     })
                     .collect();
+                // some targets have it, not all: partly checked
+                mixed = (0..o.len())
+                    .filter(|&i| !o[i].checked && items.iter().any(|it| it.labels.iter().any(|l| l.name == o[i].name)))
+                    .collect();
+                // Many labels: the most used in the current list (sorted by name, like the
+                // rest), those on the targets, then "show all N…". Typing searches all.
+                let filters = self.active_filters();
+                let mut count: HashMap<&str, usize> = HashMap::new();
+                for it in p.items.iter().filter(|it| self.matches(it, Some(Focus::Labels), &filters)) {
+                    for l in &it.labels {
+                        *count.entry(l.name.as_str()).or_default() += 1;
+                    }
+                }
+                if o.len() > POPUP_LABELS + 3 {
+                    let mut by_use: Vec<usize> = (0..o.len()).filter(|&i| count.contains_key(o[i].name.as_str())).collect();
+                    by_use.sort_by_key(|&i| std::cmp::Reverse(count[o[i].name.as_str()]));
+                    let on_targets = |i: &usize| items.iter().any(|it| it.labels.iter().any(|l| l.name == o[*i].name));
+                    let mut top: Vec<usize> = by_use.into_iter().take(POPUP_LABELS).collect();
+                    top.extend((0..o.len()).filter(on_targets));
+                    top.sort();
+                    top.dedup();
+                    let n = o.len();
+                    short = (top, n);
+                    o.push(PopOpt { name: format!("show all {n}…"), value: None, color: theme::OVERLAY0, checked: false });
+                }
                 ("Labels", o, None)
             }
         };
@@ -2758,6 +2831,7 @@ impl App {
             .collect();
         let suffix = if targets.len() > 1 { format!(" · {} items", targets.len()) } else { String::new() };
         self.popup_offset = 0;
+        let (top, more) = if short.0.is_empty() { (vec![], None) } else { (short.0, Some(short.1)) };
         self.popup = Some(Popup {
             kind,
             title: format!("{title}{suffix}"),
@@ -2768,6 +2842,10 @@ impl App {
             initial,
             col: 0,
             gcursor: 0,
+            top,
+            more,
+            mixed_initial: mixed.clone(),
+            mixed,
         });
     }
 
@@ -2899,7 +2977,12 @@ impl App {
                 .filter_map(|o| o.value.clone())
                 .collect();
             let added: Vec<&String> = now.difference(&pp.initial).collect();
-            let removed: HashSet<&String> = pp.initial.difference(&now).collect();
+            // removed: was on all or some targets, now plainly off (a partly checked
+            // option that wasn't touched stays as it is)
+            let still_mixed: HashSet<&String> = pp.mixed.iter().filter_map(|&i| pp.options[i].value.as_ref()).collect();
+            let was_mixed: HashSet<String> = pp.mixed_initial.iter().filter_map(|&i| pp.options[i].value.clone()).collect();
+            let removed: HashSet<&String> =
+                pp.initial.iter().chain(&was_mixed).filter(|v| !now.contains(*v) && !still_mixed.contains(v)).collect();
             let p = self.project.as_ref().unwrap();
             for id in &pp.targets {
                 let Some(it) = p.items.iter().find(|i| &i.id == id) else { continue };
@@ -2980,6 +3063,11 @@ impl App {
     fn popup_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let Some(pp) = self.popup.as_mut() else { return };
+        // "show all N…": Space / Enter open the whole list (the cursor stays on that row)
+        if matches!(k.code, KeyCode::Char(' ') | KeyCode::Enter) && pp.visible().get(pp.cursor).is_some_and(|&i| pp.is_more(i)) {
+            pp.expand();
+            return;
+        }
         let n = pp.visible().len();
         if pp.kind == PopupKind::Milestone {
             let groups = pp
@@ -3044,7 +3132,7 @@ impl App {
             }
             KeyCode::Tab | KeyCode::Char(' ') if pp.multi() => {
                 if let Some(&i) = pp.visible().get(pp.cursor) {
-                    pp.options[i].checked = !pp.options[i].checked;
+                    pp.toggle(i);
                 }
             }
             KeyCode::Backspace => {
@@ -3656,6 +3744,10 @@ impl App {
             initial: HashSet::new(),
             col: 0,
             gcursor: 0,
+            top: vec![],
+            more: None,
+            mixed_initial: HashSet::new(),
+            mixed: HashSet::new(),
         });
     }
 
@@ -5072,6 +5164,67 @@ mod tests {
         assert!(sent_ops().is_empty());
     }
 
+    /// Jira labels through the popup: t, Space, Enter sends one AddLabels; the dry-run
+    /// answer is shown and a reload follows.
+    #[test]
+    fn label_popup_on_jira() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let mut cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: Default::default(),
+        };
+        cfg.writes = crate::config::JiraWrites { enabled: true, issues: vec!["*".into()], fields: vec!["labels".into()], per_minute: 100, ..Default::default() };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].name = "PROJ".into();
+        p.repos[0].labels = ["Design", "WP3"].iter().map(|n| crate::model::LabelDef { id: n.to_string(), name: n.to_string(), color: "x".into() }).collect();
+        for (it, key) in p.items.iter_mut().zip(["PROJ-1", "PROJ-2"]) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+            it.repo = Some("PROJ".into());
+        }
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        for c in [KeyCode::Char('t'), KeyCode::Char(' '), KeyCode::Enter] {
+            a.on_key(KeyEvent::from(c));
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        }
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains(r#"AddLabels { content_id: "PROJ-1", label_ids: ["Design"] }"#), "{ops:?}");
+        a.on_msg(Msg::OpDone(Err("Dry run: would set labels of PROJ-1 to Design (not sent)".into())));
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        assert!(a.message.as_ref().unwrap().0.contains("Dry run"));
+    }
+
+    /// A shortened label list with many labels on the issue: every row fits, the
+    /// "show all" line included.
+    #[test]
+    fn label_popup_fits_its_rows() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let names: Vec<String> = (0..40).map(|k| format!("L{k:02}")).collect();
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].labels = names.iter().map(|n| crate::model::LabelDef { id: n.clone(), name: n.clone(), color: String::new() }).collect();
+        let lab = |n: &String| Label { name: n.clone(), color: String::new() };
+        p.items[0].labels = names[30..36].iter().map(lab).collect(); // 6 on the issue
+        p.items[1].labels = names[..15].iter().map(lab).collect(); // the 15 most used
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('t')));
+        assert_eq!(a.popup.as_ref().unwrap().visible().len(), 22);
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..50u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("show all 40…") && screen.contains("L00"), "{screen}");
+    }
+
     /// Removing and adding labels in one go: the message lists both, sorted by name
     /// (the "−" sign is several bytes; slicing after it used to crash).
     #[test]
@@ -5090,6 +5243,93 @@ mod tests {
         }
         a.on_key(KeyEvent::from(KeyCode::Enter));
         assert!(a.message.as_ref().unwrap().0.ends_with("−Y +Z"), "{:?}", a.message);
+    }
+
+    /// Labels some selected issues have are partly checked; untouched they stay as they
+    /// are; Space cycles all → none → partly.
+    #[test]
+    fn label_popup_partly_checked() {
+        let names = |a: &App, id: &str| {
+            let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap();
+            it.labels.iter().map(|l| l.name.clone()).collect::<Vec<_>>().join(" ")
+        };
+        let lab = |n: &str| Label { name: n.into(), color: String::new() };
+        // presses of Space on "Y" → labels of A and B afterwards
+        for (presses, a_after, b_after) in [(0, "X Y", "X"), (1, "X Y", "X Y"), (2, "X", "X"), (3, "X Y", "X")] {
+            let (mut a, _rt) = app(&["A", "B"]);
+            let p = a.project.as_mut().unwrap();
+            p.repos[0].labels = ["X", "Y"].iter().map(|n| crate::model::LabelDef { id: n.to_string(), name: n.to_string(), color: String::new() }).collect();
+            p.items[0].labels = vec![lab("X"), lab("Y")];
+            p.items[1].labels = vec![lab("X")];
+            a.selected.extend(["A".to_string(), "B".to_string()]);
+            a.focus = Focus::List;
+            a.on_key(KeyEvent::from(KeyCode::Char('t')));
+            let pp = a.popup.as_mut().unwrap();
+            let y = pp.options.iter().position(|o| o.name == "Y").unwrap();
+            assert!(pp.mixed.contains(&y) && !pp.options[y].checked);
+            pp.cursor = pp.visible().iter().position(|&i| i == y).unwrap();
+            for _ in 0..presses {
+                a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+            }
+            a.on_key(KeyEvent::from(KeyCode::Enter));
+            assert_eq!((names(&a, "A"), names(&a, "B")), (a_after.to_string(), b_after.to_string()), "{presses} presses");
+            if presses == 2 {
+                // removed and added together: the message names both (a crash before)
+                assert!(a.message.as_ref().unwrap().0.contains("−Y"), "{:?}", a.message);
+            }
+        }
+    }
+
+    /// Many labels: the popup shows the most used ones (sorted by name) and those of the
+    /// issue, then "show all N…"; typing searches all; the extra row is never a label.
+    #[test]
+    fn label_popup_shortened() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        let names: Vec<String> = (0..30).map(|k| format!("L{k:02}")).collect();
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].labels = names.iter().map(|n| crate::model::LabelDef { id: n.clone(), name: n.clone(), color: String::new() }).collect();
+        let lab = |n: &str| Label { name: n.into(), color: String::new() };
+        // L20..L29 on B and C (used twice), L00..L09 on C (once), L15 on A (the target)
+        p.items[0].labels = vec![lab("L15")];
+        p.items[1].labels = names[20..].iter().map(|n| lab(n)).collect();
+        p.items[2].labels = names[20..].iter().chain(&names[..10]).map(|n| lab(n)).collect();
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('t')));
+        let shown = |a: &App| {
+            let pp = a.popup.as_ref().unwrap();
+            pp.visible().iter().map(|&i| pp.options[i].name.clone()).collect::<Vec<_>>()
+        };
+        let v = shown(&a);
+        assert_eq!(v.len(), 15 + 1 + 1, "{v:?}"); // top 15, the target's label, "show all"
+        assert!(v.contains(&"L15".to_string()) && v.contains(&"L29".to_string()) && !v.contains(&"L12".to_string()));
+        assert_eq!(v.last().unwrap(), "show all 30…");
+        // the popup is high enough for every row, "show all" included
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 50)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..50u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        assert!(screen.contains("show all 30…"), "{screen}");
+        let mut sorted = v[..16].to_vec();
+        sorted.sort();
+        assert_eq!(sorted, v[..16].to_vec(), "sorted by name");
+        // typing searches all labels (never the "show all" row)
+        a.on_key(KeyEvent::from(KeyCode::Char('1')));
+        assert!(shown(&a).contains(&"L12".to_string()));
+        assert!(!shown(&a).iter().any(|n| n.starts_with("show all")));
+        a.on_key(KeyEvent::from(KeyCode::Backspace));
+        // Enter on "show all": everything, cursor on the first label that was hidden
+        let pp = a.popup.as_mut().unwrap();
+        pp.cursor = pp.visible().len() - 1;
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(shown(&a).len(), 30);
+        let pp = a.popup.as_ref().unwrap();
+        assert_eq!(pp.options[pp.visible()[pp.cursor]].name, "L05");
+        // toggling and applying works on labels only
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        let it = &a.project.as_ref().unwrap().items[0];
+        assert_eq!(it.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["L15", "L05"]);
     }
 
     /// A long title in the rename box is shown whole (the box grows), not just its end.

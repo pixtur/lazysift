@@ -381,7 +381,7 @@ Press **`?`** in the app for the same list.
 | `m` | Set milestone (popup). `→`/`Tab` opens a second column with that milestone's groups: pick one (`j`/`k` or its digit) to land at the top of that group; `←` goes back. The default *keep position* only changes the milestone |
 | `M` / `>` | Move to the next open milestone |
 | `<` | Move to the previous open milestone |
-| `t` | Labels (popup, multi-select) |
+| `t` | Labels (popup, multi-select; `◪` = only some of the selected issues have it, left as it is unless you toggle it) |
 | `T` | Issue type: Bug, Feature, … (popup; issues only, PRs have no type) |
 | `s` | Status (popup) |
 | `z` | Size (popup) |
