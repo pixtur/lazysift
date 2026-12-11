@@ -540,11 +540,22 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
                 Cell::from(Span::styled(m, fg(col)))
             }
             C::Key => Cell::from(Span::styled(ctx.key_text(it), fg(if is_cur { SUBTEXT } else { OVERLAY0 }))),
-            C::Title => Cell::from(Line::from(highlight(
-                &clean(&it.title),
-                &app.search,
-                if is_sel || is_cur { fg(tcol).bold() } else { fg(tcol) },
-            ))),
+            C::Title => {
+                let title = clean(&it.title);
+                let base = if is_sel || is_cur { fg(tcol).bold() } else { fg(tcol) };
+                // a prefix naming the issue's labels takes their accent color
+                let mut spans = Vec::new();
+                let rest = match title_prefix_labels(&title, &it.labels) {
+                    Some((n, _)) => {
+                        let at = title.char_indices().nth(n).map_or(title.len(), |(i, _)| i);
+                        spans.extend(highlight(&title[..at], &app.search, base.fg(PREFIX_COLOR)));
+                        title[at..].to_string()
+                    }
+                    None => title,
+                };
+                spans.extend(highlight(&rest, &app.search, base));
+                Cell::from(Line::from(spans))
+            }
             C::Assignee => Cell::from(match it.assignees.first().and_then(|a| Some((a, ctx.people.get(a)?))) {
                 Some((a, s)) => {
                     let style = fg(PEOPLE[crate::people::color_index(s, PEOPLE.len())]);
@@ -554,7 +565,25 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
                 }
                 None => Span::raw(""),
             }),
-            C::Labels => Cell::from(Line::from(label_spans(&it.labels))),
+            C::Labels => Cell::from(Line::from(match title_prefix_labels(&clean(&it.title), &it.labels) {
+                // the labels the title names come first, in the prefix's color
+                Some((_, named)) => {
+                    let mut v: Vec<Span> = Vec::new();
+                    for n in &named {
+                        if !v.is_empty() {
+                            v.push(Span::raw(" "));
+                        }
+                        v.push(Span::styled(clean(n), fg(PREFIX_COLOR)));
+                    }
+                    let others: Vec<Label> = it.labels.iter().filter(|l| !named.contains(&l.name)).cloned().collect();
+                    if !others.is_empty() && !v.is_empty() {
+                        v.push(Span::raw(" "));
+                    }
+                    v.extend(label_spans(&others));
+                    v
+                }
+                None => label_spans(&it.labels),
+            })),
             C::StatusName => Cell::from(Span::styled(it.status.clone().unwrap_or_default(), fg(status_color(it.status.as_deref())))),
             C::Size => Cell::from(Span::styled(
                 it.size.clone().unwrap_or_default(),
@@ -585,6 +614,27 @@ fn cursor_bg(app: &App, focused: bool) -> Color {
         (false, true) => SURFACE0,
         (false, false) => Color::Rgb(0x28, 0x28, 0x3a),
     }
+}
+
+/// Color of a title prefix and the labels it names.
+const PREFIX_COLOR: Color = SAPPHIRE;
+
+/// A title prefix that names the issue's labels, like `Summary:` or `Admintool/Codes:`:
+/// (prefix length in chars, including the colon; the labels it names). Every part
+/// (split at `/` and `,`) must be a label of the issue, ignoring case, spaces, `-`, `_`.
+pub fn title_prefix_labels(title: &str, labels: &[Label]) -> Option<(usize, Vec<String>)> {
+    let colon = title.find(": ")?;
+    let prefix = &title[..colon];
+    if prefix.trim().is_empty() || prefix.chars().count() > 40 {
+        return None;
+    }
+    let norm = |s: &str| s.chars().filter(|c| !matches!(c, ' ' | '-' | '_')).flat_map(char::to_lowercase).collect::<String>();
+    let mut found = Vec::new();
+    for part in prefix.split(['/', ',']).map(str::trim) {
+        let l = labels.iter().find(|l| !part.is_empty() && norm(&l.name) == norm(part))?;
+        found.push(l.name.clone());
+    }
+    Some((prefix.chars().count() + 1, found))
 }
 
 fn label_spans(labels: &[Label]) -> Vec<Span<'static>> {

@@ -235,7 +235,7 @@ GitHub, too): later changes build on the one that failed.
 | **State** | `3` | Open / Closed / All / **Mismatch** |
 | **Type** | `4` | All / each organization issue type (Bug, Feature, …) / No type |
 | **Labels** | `5` | All / No labels / labels, most frequent in the current list first: the top eight, plus those of the focused or selected issues, then "show N more…" (opens all and gives the panel the room of the others). Last, it takes the room the others leave |
-| **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
+| **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type. A title prefix that names the issue's labels (`Summary: …`, `Admintool/Codes: …`) is drawn in an accent color, like those labels |
 | **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments. Unfocused it keeps the last three comments in view and shortens a long description; `6` shows everything |
 
 **Folding panels.** `-` in a sidebar panel, or a click on its title line, folds it to

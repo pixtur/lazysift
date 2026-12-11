@@ -4906,6 +4906,40 @@ mod tests {
         assert!(!a.collapsed.contains(&Focus::State) && a.focus == Focus::State);
     }
 
+    /// A title prefix naming the issue's labels ("Summary: …") is found (case, spaces,
+    /// `-` and `_` ignored; every part of `A/B:` must be a label) and drawn in the
+    /// accent color, like those labels, which come first in the labels column.
+    #[test]
+    fn title_prefix_names_labels() {
+        use crate::ui::title_prefix_labels as tp;
+        let labs = |names: &[&str]| names.iter().map(|n| Label { name: n.to_string(), color: String::new() }).collect::<Vec<_>>();
+        let l = labs(&["Design", "Summary", "Admintool", "NationalCodes", "MAN-Code"]);
+        assert_eq!(tp("Summary: Link step 2", &l), Some((8, vec!["Summary".into()])));
+        assert_eq!(tp("Admin Tool: Improve landing", &l).unwrap().1, ["Admintool"]);
+        assert_eq!(tp("Admintool/NationalCodes: Options", &l).unwrap().1, ["Admintool", "NationalCodes"]);
+        assert_eq!(tp("man code: re-evaluate", &l).unwrap().1, ["MAN-Code"]);
+        assert_eq!(tp("Admintool/Printing: x", &l), None, "every part must be a label");
+        assert_eq!(tp("Printing: flags", &l), None);
+        assert_eq!(tp("Summary without colon", &l), None);
+        assert_eq!(tp("Summary:no space", &l), None);
+        // on screen: the prefix and the label share the accent color
+        let (mut a, _rt) = app(&["Summary: Link families", "Plain title"]);
+        a.project.as_mut().unwrap().items[0].labels = labs(&["Design", "Summary"]);
+        a.focus = Focus::List;
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // the list row: it holds the title and the labels column
+        let (y, row) = (0..20u16)
+            .map(|y| (y, (0..160u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()))
+            .find(|(_, r)| r.contains("Summary Design"))
+            .expect("labels column");
+        let col = |text: &str| row[..row.find(text).unwrap()].chars().count() as u16;
+        let (x, lx, ly) = (col("Summary: Link"), col("Summary Design"), y);
+        assert_eq!(buf[(x, y)].fg, buf[(lx, ly)].fg, "prefix and label: one color");
+        assert_ne!(buf[(x + 9, y)].fg, buf[(x, y)].fg, "the rest of the title keeps its color");
+    }
+
     /// The editor wraps at spaces; only a word longer than a row is split.
     #[test]
     fn editor_wraps_at_words() {
