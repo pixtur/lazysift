@@ -110,6 +110,8 @@ repositories involved.
 
 The five sidebar panels combine with AND. Move the cursor in a panel to filter
 immediately. `/` adds a text search over title, number, labels and people.
+Matches that the filters hide (done, another milestone, …) are listed below a dashed
+line, dimmed. You can open and edit them there (`d`, `m`, `t`, …), but not reorder them.
 
 The active filters are shown as a breadcrumb above the list (e.g. `v4.5 › Open`) and are
 **restored on the next start**, together with the focused issue.
