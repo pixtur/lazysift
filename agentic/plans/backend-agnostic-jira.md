@@ -137,7 +137,7 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 - [ ] **Searching comments:** while searching, offer an action "Download and search
       comments for N issues" (the issues currently matching the other filters). Not
       downloaded by default.
-- [ ] Detail panel: wrapped lines of list items (`1.`, `•`) continue indented under the
+- [x] Detail panel: wrapped lines of list items (`1.`, `•`) continue indented under the
       item's text, not at the left margin (hanging indent).
 - [ ] Wiki → markdown: Jira's `{*}` (a bold marker next to other characters, e.g.
       `*Expected behaviour{*}:*`) shows up as `{**}`; should become plain bold.

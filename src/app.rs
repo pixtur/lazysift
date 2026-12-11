@@ -4931,12 +4931,12 @@ mod tests {
         let (mut a, _rt) = app(&["Summary: Link families", "Plain title"]);
         a.project.as_mut().unwrap().items[0].labels = labs(&["Design", "Summary"]);
         a.focus = Focus::List;
-        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 20)).unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(200, 20)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
         let buf = term.backend().buffer().clone();
         // the list row: it holds the title and the labels column
         let (y, row) = (0..20u16)
-            .map(|y| (y, (0..160u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()))
+            .map(|y| (y, (0..200u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()))
             .find(|(_, r)| r.contains("Summary Design"))
             .expect("labels column");
         let col = |text: &str| row[..row.find(text).unwrap()].chars().count() as u16;
@@ -5013,6 +5013,33 @@ mod tests {
         assert!(marked.iter().any(|&(x, _)| x < detail_x), "the cursor row: {marked:?}");
         let in_detail = marked.iter().filter(|&&(x, _)| x >= detail_x).count();
         assert!(in_detail >= 2, "detail title and description: {marked:?}");
+    }
+
+    /// Wrapped list items and quotes in the detail panel: continuation lines start under
+    /// the item's text (quotes repeat their bar); words stay whole.
+    #[test]
+    fn detail_lists_wrap_with_hanging_indent() {
+        let md = "- first item that is long enough to wrap\n  - nested item that wraps around too\n1. numbered entry that also wraps\n> a quote that is long enough\nplain";
+        let rows: Vec<String> = crate::ui::hang_wrap(crate::ui::markdown(md), 20)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        let rows: Vec<&str> = rows.iter().map(|r| r.trim_end()).collect();
+        assert_eq!(
+            rows,
+            [
+                "• first item that is",
+                "  long enough to",
+                "  wrap",
+                "  • nested item that",
+                "    wraps around too",
+                "1. numbered entry",
+                "   that also wraps",
+                "▎ a quote that is",
+                "▎ long enough",
+                "plain",
+            ]
+        );
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.

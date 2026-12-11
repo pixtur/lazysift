@@ -130,7 +130,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else {
         let show_detail = main.width >= 110;
         let cols = if show_detail {
-            Layout::horizontal([Constraint::Length(25), Constraint::Min(50), Constraint::Percentage(28)]).split(main)
+            // the detail panel: 28% of the width plus 10 columns
+            let detail = main.width as u32 * 28 / 100 + 10;
+            Layout::horizontal([Constraint::Length(25), Constraint::Min(50), Constraint::Length(detail as u16)]).split(main)
         } else {
             Layout::horizontal([Constraint::Length(25), Constraint::Min(30)]).split(main)
         };
@@ -1137,6 +1139,73 @@ pub fn markdown(body: &str) -> Vec<Line<'static>> {
     res
 }
 
+/// Wrap list items and quotes to `width` with a hanging indent: continuation lines
+/// start under the item's text (quotes repeat their bar). Other lines are left to the
+/// paragraph's own wrapping.
+pub fn hang_wrap(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let lead = text.len() - text.trim_start().len();
+        let rest = &text[lead..];
+        let marker = ["• ", "☐ ", "☑ ", "▎ "].iter().find(|m| rest.starts_with(**m)).map(|m| m.width()).or_else(|| {
+            let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+            (digits > 0 && rest[digits..].starts_with(". ")).then_some(digits + 2)
+        });
+        let Some(marker) = marker else {
+            out.push(line);
+            continue;
+        };
+        let hang = text[..lead].width() + marker;
+        if line.width() <= width || hang + 10 > width {
+            out.push(line);
+            continue;
+        }
+        let quote = rest.starts_with("▎ ");
+        let prefix = |style: Style| -> Vec<Span<'static>> {
+            if quote {
+                vec![Span::raw(" ".repeat(hang - 2)), Span::styled("▎ ", style)]
+            } else {
+                vec![Span::raw(" ".repeat(hang))]
+            }
+        };
+        let bar_style = line.spans.iter().find(|s| s.content.contains('▎')).map_or(Style::default(), |s| s.style);
+        // words (with their trailing spaces), each with its span's style
+        let mut words: Vec<(String, Style)> = Vec::new();
+        for s in &line.spans {
+            let mut cur = String::new();
+            for ch in s.content.chars() {
+                if ch != ' ' && cur.ends_with(' ') {
+                    words.push((std::mem::take(&mut cur), s.style));
+                }
+                cur.push(ch);
+            }
+            if !cur.is_empty() {
+                words.push((cur, s.style));
+            }
+        }
+        let mut row: Vec<Span> = Vec::new();
+        let mut used = 0;
+        for (wd, st) in words {
+            let ww = wd.trim_end().width();
+            if used > hang && used + ww > width {
+                out.push(Line::from(std::mem::take(&mut row)));
+                row = prefix(bar_style);
+                used = hang;
+                if wd.trim().is_empty() {
+                    continue;
+                }
+            }
+            used += wd.width();
+            row.push(Span::styled(wd, st));
+        }
+        if !row.is_empty() {
+            out.push(Line::from(row));
+        }
+    }
+    out
+}
+
 fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     let ic = icons();
     let focused = app.focus == Focus::Detail;
@@ -1266,7 +1335,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     if it.body.trim().is_empty() {
         desc.push(Line::styled("No description.", fg(OVERLAY0).italic()));
     } else {
-        desc.extend(markdown(&it.body));
+        desc.extend(hang_wrap(markdown(&it.body), w));
     }
 
     // Jira doesn't report a count up front: show the number once they are loaded.
@@ -1302,7 +1371,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
                             Span::styled(format!("  {}", c.created_at.get(..10).unwrap_or("")), fg(OVERLAY0)),
                         ]),
                     ];
-                    b.extend(markdown(&c.body));
+                    b.extend(hang_wrap(markdown(&c.body), w));
                     blocks.push(b);
                 }
             }
