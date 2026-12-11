@@ -118,14 +118,11 @@ off_board = "closed"       # issues in statuses the board doesn't show
 "Testing" = "done"
 "Shipped" = "closed"
 
-[jira.board.icons]         # optional: symbol per column (default: fills up from left to right)
-"On hold" = "⊘"
-
 [jira.fields]
 milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'   # optional: Fix Versions shown as milestones
 
 [list]
-columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
+columns = ["type", "priority", "key", "title", "assignee", "labels"]
 
 [list.type_icons]
 Bug = "󰃤"
@@ -154,7 +151,7 @@ Bug = "󰃤"
 
 - `lazysift --show-config` prints what the config selects, without connecting.
 
-List columns: `state`, `status`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
+List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 `statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
 
 ## Layout

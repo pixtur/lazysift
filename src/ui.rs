@@ -279,10 +279,9 @@ fn draw_section(
             let active = i == cur;
             let count = if e.more { String::new() } else { counts[i].to_string() };
             let marker = if active { "▍" } else { " " };
-            let mark = e.mark.as_ref().map(|m| format!("{m} ")).unwrap_or_default();
-            let left_w = w.saturating_sub(count.width() + mark.width() + 4);
+            let left_w = w.saturating_sub(count.width() + 4);
             let label = trunc(&e.label, left_w);
-            let pad = w.saturating_sub(mark.width() + label.width() + count.width() + 3);
+            let pad = w.saturating_sub(label.width() + count.width() + 3);
             // Status / label entries keep their color; milestones are plain text.
             let base = if e.dim {
                 OVERLAY0
@@ -317,7 +316,6 @@ fn draw_section(
                     Some(false) => Span::styled("◦", fg(PEACH)),
                     None => Span::raw(" "),
                 },
-                Span::styled(mark, fg(if e.dim { OVERLAY0 } else { e.color })),
                 Span::styled(label, lstyle),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(count, fg(if counts[i] == 0 { SURFACE1 } else { OVERLAY0 })),
@@ -372,7 +370,7 @@ impl RowCtx {
         let jira = p.is_some_and(|p| p.jira);
         let mut cols = match &app.display.list.columns {
             Some(c) => c.clone(),
-            None if jira => vec![C::Status, C::Type, C::Priority, C::Key, C::Title, C::Assignee, C::Labels, C::Milestone],
+            None if jira => vec![C::Type, C::Priority, C::Key, C::Title, C::Assignee, C::Labels, C::Milestone],
             None => vec![C::State, C::Key, C::Type, C::Title, C::Labels, C::StatusName, C::Size, C::Milestone],
         };
         if !show_ms {
@@ -401,7 +399,7 @@ impl RowCtx {
         let items = p.map(|p| p.items.as_slice()).unwrap_or(&[]);
         let w = |c: C| -> u16 {
             match c {
-                C::State | C::Status | C::Priority => 1,
+                C::State | C::Priority => 1,
                 C::Type => app.display.list.type_icons.values().map(|i| i.width()).max().unwrap_or(1).max(1) as u16,
                 C::Key => items.iter().map(|i| self.key_text(i).width()).max().unwrap_or(4).clamp(3, 14) as u16,
                 C::Assignee => self.people.values().map(|s| s.width()).max().unwrap_or(0).min(5) as u16,
@@ -427,12 +425,11 @@ impl RowCtx {
     }
 }
 
-/// Symbol and color of an issue's status: its board column (Jira) or status name.
-fn status_mark(app: &App, it: &Item) -> (String, Color) {
-    let col = app.project.as_ref().and_then(|p| p.column(it.status.as_deref()?));
-    match col {
-        Some(c) => (c.icon.clone(), role_color(c.role)),
-        None => ("●".into(), status_color(it.status.as_deref())),
+/// Color of an issue's status: by its board column's role (Jira) or the status name.
+fn status_col(app: &App, it: &Item) -> Color {
+    match app.project.as_ref().and_then(|p| p.column(it.status.as_deref()?)) {
+        Some(c) => role_color(c.role),
+        None => status_color(it.status.as_deref()),
     }
 }
 
@@ -466,10 +463,6 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
             C::State => {
                 let (icon, icol) = item_icon(it);
                 Cell::from(Span::styled(icon, fg(icol)))
-            }
-            C::Status => {
-                let (icon, col) = status_mark(app, it);
-                Cell::from(Span::styled(icon, fg(col)))
             }
             C::Type => Cell::from(match &it.issue_type {
                 Some(t) => match app.display.list.type_icons.get(t) {
@@ -745,7 +738,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             let color = if col.role == Role::Closed { OVERLAY0 } else { role_color(col.role) };
             let y = table_area.y + (k - app.list_offset) as u16;
             let w = table_area.width as usize;
-            let head = format!("{} {} {} ", if folded { "▸" } else { "▾" }, col.icon, clean(&col.name));
+            let head = format!("{} {} ", if folded { "▸" } else { "▾" }, clean(&col.name));
             let count = format!(" {n} ");
             let line = Line::from(vec![
                 Span::styled(head.clone(), fg(color).bold()),
@@ -972,11 +965,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         (true, None) => ("Closed".into(), MAUVE),
     };
     lines.push(Line::from(vec![key("State"), Span::styled(state.0, fg(state.1))]));
-    let (smark, scol) = status_mark(app, it);
-    let mut st = vec![
-        key("Status"),
-        Span::styled(it.status.clone().map(|s| format!("{smark} {s}")).unwrap_or("—".into()), fg(scol)),
-    ];
+    let mut st = vec![key("Status"), Span::styled(it.status.clone().unwrap_or("—".into()), fg(status_col(app, it)))];
     // Jira: the workflow status, when it differs from the board column
     if let Some(n) = it.status_name.as_ref().filter(|n| Some(*n) != it.status.as_ref()) {
         st.push(Span::styled(format!("  ({n})"), fg(OVERLAY0)));

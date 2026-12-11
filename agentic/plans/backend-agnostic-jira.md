@@ -26,7 +26,7 @@ the git-ignored `CLAUDE.local.md`. This plan and everything in the repo use plac
 | Order | Jira **Rank**, via `PUT /rest/agile/1.0/issue/rank` with `rankAfterIssue` / `rankBeforeIssue`. | Same "place after X" operation as GitHub's project order. |
 | Milestone panel | Configurable field. Default for Jira: **Fix Version** (released = closed). Sprint can come later. An optional regex (`milestone_pattern`) limits which versions the panel shows. Other versions appear only in the detail panel. | The first target uses Fix Versions, with two naming schemes for the same cycle (release and planning increment). Other projects use sprints. |
 | Several Fix Versions | An issue matches a milestone entry if any of its versions does. `m` replaces only the versions that match `milestone_pattern` and keeps the others. An optional regex rewrite (`companion`) also sets a paired version (e.g. `2025.REL07.1` → `R25.07`). | Most issues of the first target have one version of each scheme. Replacing all of them would delete the other scheme. |
-| Status shown | Based on the **board columns** of one configured board (`[jira.board] id`), not on raw statuses. The status panel lists the columns in board order, plus "Off board" for statuses the board doesn't show. Each column has a **role**: `muted`, `active`, `done` or `closed`. The role sets the color. Default role: from the Jira status category. The icon fill grows with the column's position (○ ◔ ◑ ◕ ●) and can be overridden per column. | Columns are how the team sees its work. Many raw statuses map to one column, and many issues sit in statuses the board doesn't show. |
+| Status shown | Based on the **board columns** of one configured board (`[jira.board] id`), not on raw statuses. The status panel lists the columns in board order, plus "Off board" for statuses the board doesn't show. Each column has a **role**: `muted`, `active`, `done` or `closed`. The role sets the color. Default role: from the Jira status category. No status icons: the list's status sections name the column, the role colors carry the rest (icons were tried and dropped as noise). | Columns are how the team sees its work. Many raw statuses map to one column, and many issues sit in statuses the board doesn't show. |
 | Closed | An issue is closed if its column has the role `closed`, or if it's off the board and `off_board = "closed"`. Default without a board: the Jira *Done* category. The State panel's *Open* / *Closed* use this. | Jira's *Done* category can include review columns that the team still works in. |
 | Mismatch | No "Mismatch" entry for Jira. | Resolution is set too inconsistently to compare with status. |
 | Status changes | Jira statuses can only be changed by workflow **transitions**. `d` / `x` pick a transition into a column with the right role, chosen by role and category, never by name. | Workflows differ per issue type, and status names may be translated. |
@@ -121,15 +121,16 @@ Notes from Stage 0:
 ### Read-only follow-ups (from the user's first use)
 
 - [x] Comment count from the loaded comments; single counts in the milestone panel;
-      "No milestone" / "No version"; status icons in the status panel; search covers
+      "No milestone" / "No version"; search covers
       descriptions, highlights matches, shows the match count; frame color per mode.
 - [x] **Status sections:** with Status *All*, the list is split into one foldable section
       per column (`RowRef::Section`; `Space` / `Enter` / click folds; muted and closed start
       folded; remembered in the UI state; all open while searching), rank order inside.
       Separators show inside the section of the issue they are attached to.
       Column order (status panel and sections): role (active, done, muted, closed), then
-      closest to done first; `[jira.board] section_order` overrides. Icons keep the board
-      position. Moving issues across sections (= a status change) comes with Stage 5;
+      closest to done first; `[jira.board] section_order` overrides. The status icons
+      (per row, panel, headers; `[jira.board.icons]`) were dropped with the sections:
+      the headers name the column, so the icons were noise. Moving issues across sections (= a status change) comes with Stage 5;
       until then, moves inside sections only once ranking (Stage 2) exists.
 - [ ] **Searching comments:** while searching, offer an action "Download and search
       comments for N issues" (the issues currently matching the other filters). Not

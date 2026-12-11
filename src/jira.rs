@@ -3,7 +3,7 @@
 //! **Read-only.** This module sends GET requests only and contains no code that changes
 //! anything in Jira: every write method of the `Backend` trait returns an error.
 //!
-//! Everything specific to one Jira installation (column roles, icons, version scheme)
+//! Everything specific to one Jira installation (column roles, version scheme)
 //! comes from the config file (rule 6 in CLAUDE.md). Defaults come from Jira's own
 //! metadata: the board's column order, status categories, priority order.
 
@@ -228,15 +228,6 @@ pub struct Inputs<'a> {
     pub versions: &'a [(String, Value)],
 }
 
-/// Symbol by position on the board: the shape fills up from left to right.
-fn position_icon(i: usize, n: usize) -> &'static str {
-    const FILL: [&str; 5] = ["○", "◔", "◑", "◕", "●"];
-    if n <= 1 {
-        return FILL[4];
-    }
-    FILL[(i as f32 * 4.0 / (n - 1) as f32).round() as usize]
-}
-
 /// Display order of the columns (status panel, list sections): the configured ones
 /// first; then by role (active, done, muted, closed); within a role, the column
 /// closest to done (furthest right on the board) first. "Off board" stays last.
@@ -286,21 +277,19 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
     match (inp.board, &cfg.board) {
         (Some(b), Some(bc)) => {
             let cols = b["columnConfig"]["columns"].as_array().cloned().unwrap_or_default();
-            let n = cols.len();
-            for (k, c) in cols.iter().enumerate() {
+            for c in &cols {
                 let name = str_of(&c["name"]).unwrap_or_default();
                 let ids: Vec<String> = c["statuses"].as_array().into_iter().flatten().filter_map(|s| str_of(&s["id"])).collect();
                 let role = bc.columns.get(&name).copied().unwrap_or_else(|| {
                     let cats: Vec<&String> = ids.iter().filter_map(|id| category.get(id)).collect();
                     if !cats.is_empty() && cats.iter().all(|c| *c == "done") { Role::Closed } else { Role::Active }
                 });
-                let icon = bc.icons.get(&name).cloned().unwrap_or_else(|| position_icon(k, n).to_string());
                 for id in ids {
                     column_of.insert(id, name.clone());
                 }
-                columns.push(Column { name, role, icon });
+                columns.push(Column { name, role });
             }
-            for name in bc.columns.keys().chain(bc.icons.keys()) {
+            for name in bc.columns.keys() {
                 if !columns.iter().any(|c| &c.name == name) {
                     warnings.push(format!("Config names column \"{name}\", which board {} doesn't have", bc.id));
                 }
@@ -323,8 +312,7 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
             };
             seen.sort_by_key(|(_, c)| rank(c));
             for (name, cat) in seen {
-                let icon = ["○", "◑", "●"][rank(&cat)].to_string();
-                columns.push(Column { name, role: category_role(&cat), icon });
+                columns.push(Column { name, role: category_role(&cat) });
             }
         }
     }
@@ -423,7 +411,7 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
         });
     }
     if off_board && uses_off_board {
-        columns.push(Column { name: OFF_BOARD.into(), role: off_role, icon: "✓".into() });
+        columns.push(Column { name: OFF_BOARD.into(), role: off_role });
     }
     let order: &[String] = cfg.board.as_ref().map_or(&[], |b| b.section_order.as_slice());
     for name in order {
@@ -548,10 +536,8 @@ mod tests {
         roles.insert("On hold".to_string(), Role::Muted);
         roles.insert("Testing".to_string(), Role::Done);
         roles.insert("Nonexistent".to_string(), Role::Muted);
-        let mut icons = BTreeMap::new();
-        icons.insert("On hold".to_string(), "⊘".to_string());
         let c = cfg(
-            Some(JiraBoard { id: 100, off_board: None, columns: roles, icons, section_order: vec![] }),
+            Some(JiraBoard { id: 100, off_board: None, columns: roles, section_order: vec![] }),
             Some(r"^\d{4}\.REL\d{2}\.\d+$"),
         );
         let issues = vec![
@@ -575,17 +561,17 @@ mod tests {
             &Inputs { viewer: "Me".into(), board: Some(&board), priorities: &prios, issues: &issues, versions: &versions },
         );
 
-        let cols: Vec<(&str, Role, &str)> = p.columns.iter().map(|c| (c.name.as_str(), c.role, c.icon.as_str())).collect();
-        // sorted by role, closest to done first; icons keep the board position
+        let cols: Vec<(&str, Role)> = p.columns.iter().map(|c| (c.name.as_str(), c.role)).collect();
+        // sorted by role, closest to done first
         assert_eq!(
             cols,
             vec![
-                ("Doing", Role::Active, "◑"),
-                ("Ideas", Role::Active, "○"),
-                ("Testing", Role::Done, "◕"),
-                ("On hold", Role::Muted, "⊘"),
-                ("Shipped", Role::Closed, "●"),
-                (OFF_BOARD, Role::Closed, "✓"),
+                ("Doing", Role::Active),
+                ("Ideas", Role::Active),
+                ("Testing", Role::Done),
+                ("On hold", Role::Muted),
+                ("Shipped", Role::Closed),
+                (OFF_BOARD, Role::Closed),
             ]
         );
         assert_eq!(p.warnings.len(), 1);
@@ -648,18 +634,11 @@ mod tests {
     fn configured_section_order_comes_first() {
         let mut cols: Vec<Column> = ["A", "B", "C", OFF_BOARD]
             .iter()
-            .map(|n| Column { name: n.to_string(), role: if *n == "C" { Role::Muted } else { Role::Active }, icon: String::new() })
+            .map(|n| Column { name: n.to_string(), role: if *n == "C" { Role::Muted } else { Role::Active } })
             .collect();
         sort_sections(&mut cols, &["C".to_string()]);
         let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["C", "B", "A", OFF_BOARD]);
-    }
-
-    #[test]
-    fn position_icons_fill_up() {
-        let v: Vec<&str> = (0..10).map(|i| position_icon(i, 10)).collect();
-        assert_eq!(v, vec!["○", "○", "◔", "◔", "◑", "◑", "◕", "◕", "●", "●"]);
-        assert_eq!(position_icon(0, 1), "●");
     }
 
     #[test]

@@ -55,8 +55,6 @@ pub struct Entry {
     #[allow(dead_code)] // sidebar is icon-free now; kept for a possible compact mode
     pub icon: &'static str,
     pub dim: bool,
-    /// Symbol drawn before the label (status panel: the column's icon).
-    pub mark: Option<String>,
     /// The "show N more…" line of a shortened list (no filter of its own).
     pub more: bool,
 }
@@ -795,7 +793,6 @@ impl App {
             color,
             icon,
             dim: false,
-            mark: None,
             more: false,
         };
         match f {
@@ -833,7 +830,6 @@ impl App {
                     for c in &p.columns {
                         v.push(Entry {
                             dim: c.role == Role::Closed,
-                            mark: Some(c.icon.clone()),
                             ..e(&c.name, Filt::Is(c.name.clone()), theme::role_color(c.role), "●")
                         });
                     }
@@ -4046,9 +4042,9 @@ mod tests {
             let p = a.project.as_mut().unwrap();
             p.jira = true;
             p.columns = vec![
-                Column { name: "Doing".into(), role: Role::Active, icon: "◑".into() },
-                Column { name: "Todo".into(), role: Role::Active, icon: "○".into() },
-                Column { name: "Parked".into(), role: Role::Muted, icon: "⊘".into() },
+                Column { name: "Doing".into(), role: Role::Active },
+                Column { name: "Todo".into(), role: Role::Active },
+                Column { name: "Parked".into(), role: Role::Muted },
             ];
             for (id, st) in [("A", "Todo"), ("B", "Doing"), ("C", "Todo"), ("D", "Parked"), ("E", "Doing")] {
                 p.items.iter_mut().find(|i| i.id == id).unwrap().status = Some(st.into());
@@ -4134,9 +4130,9 @@ mod tests {
             let p = a.project.as_mut().unwrap();
             p.jira = true;
             p.columns = vec![
-                Column { name: "Ideas".into(), role: Role::Muted, icon: "○".into() },
-                Column { name: "Doing".into(), role: Role::Active, icon: "◑".into() },
-                Column { name: "Shipped".into(), role: Role::Closed, icon: "●".into() },
+                Column { name: "Ideas".into(), role: Role::Muted },
+                Column { name: "Doing".into(), role: Role::Active },
+                Column { name: "Shipped".into(), role: Role::Closed },
             ];
             p.items[0].status = Some("Doing".into());
             p.items[1].status = Some("Shipped".into());

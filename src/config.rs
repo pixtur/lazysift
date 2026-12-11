@@ -41,8 +41,6 @@ pub struct ListConfig {
 pub enum ListColumn {
     /// Open/closed icon (GitHub style).
     State,
-    /// Status column symbol, colored by its role (Jira board) or status name.
-    Status,
     Type,
     Priority,
     /// `#123` / `123` (the number; the full key is in the detail panel).
@@ -102,9 +100,6 @@ pub struct JiraBoard {
     /// Role per column name. Columns not listed get one from the Jira status category.
     #[serde(default)]
     pub columns: BTreeMap<String, Role>,
-    /// Symbol per column name. Others get one from the column's position.
-    #[serde(default)]
-    pub icons: BTreeMap<String, String>,
     /// Order of the status panel and the list sections. Columns not listed follow, in
     /// the default order: by role (active, done, muted, closed), closest to done first.
     #[serde(default)]
@@ -365,13 +360,11 @@ off_board = "closed"
 [jira.board.columns]
 "On hold" = "muted"
 "Shipped" = "closed"
-[jira.board.icons]
-"On hold" = "⊘"
 [jira.fields]
 milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'
 companion = { match = '^\d{2}(\d{2})\.REL(\d{2})\.\d+$', set = 'R$1.$2' }
 [list]
-columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
+columns = ["type", "priority", "key", "title", "assignee", "labels"]
 [list.type_icons]
 Bug = "b"
 "#,
@@ -384,8 +377,7 @@ Bug = "b"
         assert_eq!(b.id, 100);
         assert_eq!(b.off_board, Some(Role::Closed));
         assert_eq!(b.columns.get("On hold"), Some(&Role::Muted));
-        assert_eq!(b.icons.get("On hold").map(String::as_str), Some("⊘"));
-        assert_eq!(l.display.list.columns.as_ref().unwrap()[2], ListColumn::Priority);
+        assert_eq!(l.display.list.columns.as_ref().unwrap()[1], ListColumn::Priority);
         assert_eq!(l.display.list.type_icons.get("Bug").map(String::as_str), Some("b"));
         assert_eq!(l.display.people.get("Doe, Jane (ACME)").map(String::as_str), Some("JD"));
         let _ = std::fs::remove_dir_all(&d);

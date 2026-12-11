@@ -92,8 +92,6 @@ pub enum Role {
 pub struct Column {
     pub name: String,
     pub role: Role,
-    /// Short symbol for the list, e.g. `◔`.
-    pub icon: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
