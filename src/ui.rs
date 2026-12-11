@@ -195,10 +195,13 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     let mut cons = vec![Constraint::Length(3)];
     // the full label list takes the room of the other panels (they show their filter only)
     let labels_open = app.labels_more && app.focus == Focus::Labels;
-    for (f, e) in &entries {
-        let folded = app.collapsed.contains(f) && app.focus != *f;
+    let is_folded = |f: &Focus| app.collapsed.contains(f) && app.focus != *f;
+    for (i, (f, e)) in entries.iter().enumerate() {
+        let folded = is_folded(f);
+        // a blank line after a folded title, unless another folded title follows
+        let next_folded = entries.get(i + 1).is_none_or(|(n, _)| is_folded(n));
         cons.push(if folded {
-            Constraint::Length(1)
+            Constraint::Length(if next_folded { 1 } else { 2 })
         } else if labels_open && *f != Focus::Labels {
             Constraint::Length(3.min(e.len() as u16 + 2))
         } else if *f == Focus::Labels {
@@ -248,10 +251,17 @@ fn draw_section(
     let collapsed = app.collapsed.contains(&panel);
     let folded = collapsed && !focused;
     // the number key as a keycap
-    let key = Span::styled(format!(" {num} "), Style::default().fg(BASE).bg(if focused { LAVENDER } else { OVERLAY0 }));
-    let filtered = app.filter_of(panel) != Filt::Any;
+    let key = Span::styled(num.to_string(), Style::default().fg(MANTLE).bg(if focused { LAVENDER } else { blend(OVERLAY0, BASE, 0.55) }));
+    // a filter other than the panel's default (its first entry: All, or State's Open)
+    let filtered = app.cursor(panel) != 0;
     let name_style = fg(if filtered && folded { YELLOW } else { hc }).add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() });
-    let mut header = vec![Span::styled(if collapsed { "▸ " } else { "" }, fg(OVERLAY0)), Span::styled(name.to_string(), name_style)];
+    // ▸ folded; ▾ folded but open while focused
+    let mark = if folded { "▸ " } else if collapsed { "▾ " } else { "" };
+    // the mark sits in the padding left of the sidebar
+    if !mark.is_empty() && area.x > 0 {
+        f.render_widget(Paragraph::new(Span::styled(mark.trim_end(), fg(OVERLAY0))), Rect { x: area.x - 1, y: area.y, width: 1, height: 1 });
+    }
+    let mut header = vec![Span::styled(name.to_string(), name_style)];
     if folded {
         // one line: the values of the issue under the cursor (or the selection)
         let described = app.described_items();
@@ -272,7 +282,9 @@ fn draw_section(
     }
     let used: usize = header.iter().map(|s| s.width()).sum::<usize>() + key.width();
     header.push(Span::raw(" "));
-    header.push(Span::styled("─".repeat(w.saturating_sub(used + 2)), fg(if focused { LAVENDER } else { SURFACE1 })));
+    // a folded panel: a dark double line
+    let rule = if folded { "═" } else { "─" };
+    header.push(Span::styled(rule.repeat(w.saturating_sub(used + 2)), fg(if focused { LAVENDER } else { SURFACE1 })));
     header.push(Span::raw(" "));
     header.push(key);
     f.render_widget(Paragraph::new(Line::from(header)), Rect { height: 1, ..area });

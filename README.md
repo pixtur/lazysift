@@ -238,10 +238,11 @@ GitHub, too): later changes build on the one that failed.
 | **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
 | **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments. Unfocused it keeps the last three comments in view and shortens a long description; `6` shows everything |
 
-**Folding panels.** `-` in a sidebar panel folds it to its title line, which then shows
-the values of the focused (or selected) issues, e.g. `▸ State: Closed ── 3`. A folded
-panel opens while it has focus, so you can still filter; `-` there unfolds it for good.
-A folded panel with an active filter shows its name in yellow. lazysift remembers folded
+**Folding panels.** `-` in a sidebar panel, or a click on its title line, folds it to
+that line (with a double rule), which then shows the values of the focused (or selected)
+issues, e.g. `▸State: Closed ══ 3`. A folded panel opens while it has focus (`▾`), so you
+can still filter; `-` or a click on the title unfolds it for good.
+A folded panel whose filter isn't its default (the first entry) shows its name in yellow. lazysift remembers folded
 panels per project.
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.

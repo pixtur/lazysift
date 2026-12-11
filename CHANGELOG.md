@@ -45,8 +45,8 @@ All notable changes to lazysift. The format follows
   selected or not; `◦` = only other selected issues. Its labels stay in the shortened
   label list.
 - Fixed: a crash when one label change both removed and added labels.
-- Sidebar: panels fold with `-` to one title line that shows the focused issue's values
-  (`▸ State: Closed`); a folded panel opens while focused and is remembered per project.
+- Sidebar: panels fold with `-` or a click on their title to one title line that shows the focused issue's values
+  (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
 - Jira: new issues land in the section they were created in: with `status` on the write

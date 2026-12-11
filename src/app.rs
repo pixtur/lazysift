@@ -2422,6 +2422,17 @@ impl App {
                 let max = n.saturating_sub(height) as i32;
                 self.sidebar_offsets.insert(panel, (o + scroll * 3).clamp(0, max.max(0)) as usize);
                 self.sidebar_free.insert(panel);
+            } else if down && pos.y == section.y {
+                // the title line folds / unfolds the panel
+                if self.collapsed.remove(&panel) {
+                    self.focus = panel;
+                    self.last_sidebar = panel;
+                } else {
+                    self.collapsed.insert(panel);
+                    if self.focus == panel {
+                        self.focus = Focus::List;
+                    }
+                }
             } else if down {
                 self.focus = panel;
                 self.last_sidebar = panel;
@@ -4866,12 +4877,33 @@ mod tests {
         let s = side(&mut a);
         println!("{}", s.join("\n"));
         let line = s.iter().find(|l| l.contains("State")).unwrap();
-        assert!(line.contains("▸ State: Closed") && line.trim_end_matches(['│', ' ']).ends_with(" 3"), "{line}");
+        assert!(line.contains("▸State: Closed") && line.trim_end_matches(['│', ' ']).ends_with(" 3"), "{line}");
         assert!(!s.iter().any(|l| l.contains("Open ")), "no State entries while folded");
+        assert!(line.contains('═'), "a folded panel has a double line");
+        // two folded panels: no blank line between them, one after the last
+        a.collapsed.insert(Focus::Type);
+        let s = side(&mut a);
+        let at = |name: &str| s.iter().position(|l| l.contains(name)).unwrap();
+        assert_eq!(at("▸Type"), at("▸State") + 1, "{s:?}");
+        assert!(s[at("▸Type") + 1].trim_end_matches(['│', ' ']).is_empty() && s[at("▸Type") + 2].contains("Labels"), "{s:?}");
+        a.collapsed.remove(&Focus::Type);
         a.on_key(k('3'));
-        assert!(side(&mut a).iter().any(|l| l.contains("Open")), "focused: open");
+        let s = side(&mut a);
+        assert!(s.iter().any(|l| l.contains("Open")), "focused: open");
+        assert!(s.iter().any(|l| l.contains("▾State")) && !s.iter().any(|l| l.contains("▸State")), "{s:?}");
         a.on_key(k('-'));
         assert!(!a.collapsed.contains(&Focus::State));
+        // a click on the title line folds and unfolds
+        let click = |a: &mut App| {
+            side(a);
+            let (_, section, _, _) = *a.hits.sidebar.iter().find(|h| h.0 == Focus::State).unwrap();
+            a.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: section.x + 3, row: section.y, modifiers: KeyModifiers::NONE });
+        };
+        a.focus = Focus::List;
+        click(&mut a);
+        assert!(a.collapsed.contains(&Focus::State) && a.focus == Focus::List);
+        click(&mut a);
+        assert!(!a.collapsed.contains(&Focus::State) && a.focus == Focus::State);
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.
