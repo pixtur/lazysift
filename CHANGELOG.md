@@ -49,6 +49,11 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- New issue box: the title and the description are separate areas with a line between
+  them and placeholder texts. `Tab`/`Shift+Tab` (or `↑`/`↓`) move between them; in the
+  description `Enter` is a new line and `Ctrl+Enter` (`Alt+Enter`, `Ctrl+S`) creates.
+  A title starting with `- ` is a list, one issue per line (the description disappears).
+  `Tab` no longer switches between "one per line" and "one issue".
 - Text boxes: `↑`/`↓` keep the screen column, also across shorter lines, and move by
   wrapped line in the title box too.
 - Detail panel: links show as their domain (`figma.com/…`, no `https://`), underlined,

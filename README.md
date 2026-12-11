@@ -329,7 +329,13 @@ that entry **flashes** briefly so you see where it went.
 
 ### Creating issues
 
-`n` asks for a title and inserts the new issue **below the cursor**. On a separator, it goes
+`n` opens a box with a **title** and, below a line, an optional **description**
+(markdown). `Enter` in the title creates the issue; `Tab` (or `↓`) goes to the
+description, where `Enter` is a new line and `Ctrl+Enter` (or `Alt+Enter`, `Ctrl+S`)
+creates. `Shift+Tab` (or `↑`) goes back. A pasted text of several lines is split: the first
+line becomes the title, the rest the description.
+
+lazysift inserts the new issue **below the cursor**. On a separator, it goes
 to the **top of that group**. It takes what you are looking at from the filters:
 
 - the **milestone** filter (e.g. *v4.5*);
@@ -338,11 +344,10 @@ to the **top of that group**. It takes what you are looking at from the filters:
 - a **label** filter, as its label;
 - the **repository** of the issue next to it.
 
-**Several at once:** paste a list into the box. If every line starts with `- ` (or `* `),
-Enter creates **one issue per line**, in that order. The footer says e.g. *Create 3 issues*.
-Other multi-line text becomes **one issue**: the first line is the title, the rest the
-description. `Tab` switches between the two. `Alt+Enter` / `Shift+Enter` add a line break
-when typing.
+**Several at once:** start the title with `- ` (or paste a list). The description
+disappears, `Enter` starts the next `- ` line, and `Ctrl+Enter` (or `Alt+Enter`, `Ctrl+S`)
+creates **one issue per line**, in that order. The hint below the box says e.g.
+*create 3 issues*.
 
 The issue appears at once (`#…`) and gets its number when GitHub has created it. You
 can edit it right away. Add a description with `e`.

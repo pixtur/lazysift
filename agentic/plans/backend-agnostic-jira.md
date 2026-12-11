@@ -282,6 +282,12 @@ Plan:
       expected, with milestone pair and both types.
 - [ ] Tested by the user: dry run, then live.
 
+Decided against (user, 2026-12-12): a new-issue form in the detail panel (title,
+description and fields such as type, labels, assignee). It has too many side effects
+and would lose creating several issues at once (one per line). New issues stay in the
+`n` box; fields come from the filters and the config, and are set afterwards with the
+usual keys.
+
 ### Stage 5: status transitions (`d`, `x`, status panel)
 
 Started with new issues (user, 2026-12-11): Jira creates an issue in the workflow's

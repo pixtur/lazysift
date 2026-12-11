@@ -2058,15 +2058,109 @@ fn sync_mark(app: &App) -> String {
     }
 }
 
+/// Rows of a text input wrapped to `width`, scrolled so the cursor (shown only when
+/// `focused`) stays inside `view` rows.
+fn input_rows(inp: &crate::app::TextInput, width: usize, view: usize, focused: bool, style: Style) -> Vec<Line<'static>> {
+    let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
+    let chars = &inp.chars;
+    let cursor = inp.cursor;
+    let rows = wrap_rows(chars, width);
+    let cur_row = rows.iter().position(|&(s, e, last)| s <= cursor && (cursor < e || (cursor == e && last))).unwrap_or(0);
+    let top = if focused { cur_row.saturating_sub(view.saturating_sub(1)) } else { 0 };
+    let text = |a: usize, b: usize| chars[a..b].iter().collect::<String>();
+    rows.iter()
+        .enumerate()
+        .skip(top)
+        .take(view)
+        .map(|(row, &(s, e, _))| {
+            let mut spans = vec![Span::raw(" ")];
+            if focused && row == cur_row {
+                spans.push(Span::styled(text(s, cursor), style));
+                if cursor < e {
+                    spans.push(Span::styled(chars[cursor].to_string(), cursor_style));
+                    spans.push(Span::styled(text(cursor + 1, e), style));
+                } else {
+                    spans.push(Span::styled(" ", cursor_style));
+                }
+            } else {
+                spans.push(Span::styled(text(s, e), style));
+            }
+            Line::from(spans)
+        })
+        .collect()
+}
+
+/// The new-issue box: the title, a rule, the description (gone while the title is a
+/// `- ` list: one issue per line).
+fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
+    let Some(ip) = app.input.as_ref() else { return };
+    let w = area.width.saturating_sub(4).min(76);
+    // borders (2) + left pad (1) + room for the end-of-line cursor (1)
+    let width = (w as usize).saturating_sub(4).max(1);
+    let title = ip.input.text();
+    let list = crate::app::is_issue_list(&title);
+    let title_rows = wrap_rows(&ip.input.chars, width).len().clamp(1, if list { 12 } else { 4 });
+    let body_rows = if list { 0 } else { wrap_rows(&ip.body.chars, width).len().clamp(3, 10) };
+    let h = (2 + title_rows + if list { 0 } else { 1 + body_rows }) as u16;
+    let r = centered(area, w, h.min(area.height));
+    let placeholder = |text: &str, focused: bool| {
+        let mut s = vec![Span::raw(" ")];
+        if focused {
+            s.push(Span::styled(" ", Style::default().bg(LAVENDER).fg(BASE)));
+        }
+        s.push(Span::styled(text.to_string(), fg(OVERLAY0)));
+        Line::from(s)
+    };
+    let mut lines = if title.is_empty() {
+        vec![placeholder("Title  (start with - for several issues, one per line)", !ip.in_body)]
+    } else {
+        input_rows(&ip.input, width, title_rows, !ip.in_body, if list { fg(TEXT) } else { fg(TEXT).bold() })
+    };
+    if !list {
+        lines.push(Line::styled(format!(" {}", "─".repeat(width)), fg(SURFACE1)));
+        if ip.body.chars.is_empty() {
+            lines.push(placeholder("Description  (markdown, optional)", ip.in_body));
+        } else {
+            lines.extend(input_rows(&ip.body, width, body_rows, ip.in_body, fg(TEXT)));
+        }
+    }
+    let create = if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) { "ctrl-enter" } else { "alt-enter / ctrl-s" };
+    let hint = match crate::app::App::new_issue_plan(&title, &ip.body.text()) {
+        Ok(t) => {
+            let n = t.len();
+            let set_aside = if ip.body.chars.is_empty() { "" } else { " · description set aside" };
+            format!("{create} create {n} issue{} · enter next · esc{set_aside}", if n == 1 { "" } else { "s" })
+        }
+        Err(_) if ip.in_body => format!("{create} create · enter new line · shift-tab title · esc"),
+        Err(_) => "enter create · tab description · esc".into(),
+    };
+    // several issues: "New issues"
+    let several = crate::app::App::new_issue_plan(&title, "").is_ok_and(|t| t.len() > 1);
+    let head = match ip.title.strip_prefix("New issue") {
+        Some(rest) if several => format!("New issues{rest}"),
+        _ => ip.title.clone(),
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(fg(LAVENDER))
+        .style(Style::default().bg(BASE))
+        .title(Line::styled(format!(" {} ", trunc(&head, r.width as usize - 6)), fg(BLUE).bold()))
+        .title_bottom(segs(&[(hint, OVERLAY0)], LAVENDER));
+    f.render_widget(Clear, r);
+    f.render_widget(Paragraph::new(lines).block(block), r);
+    app.input_wrap = width;
+}
+
 fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(ip) = app.input.as_ref() else { return };
+    if ip.kind == InputKind::NewIssue {
+        return draw_new_issue(f, area, app);
+    }
     let comment = ip.kind == InputKind::Comment;
     let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
     let w = area.width.saturating_sub(4).min(76);
     let h = if comment {
         12
-    } else if ip.kind == InputKind::NewIssue {
-        (ip.input.text().lines().count().max(1) as u16 + 2).clamp(4, 16)
     } else {
         // as high as the wrapped text (a long title stays readable as a whole)
         let rows = wrap_rows(&ip.input.chars, (w as usize).saturating_sub(4).max(1)).len();
@@ -2096,18 +2190,8 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
         } else if cur_row >= app.editor_scroll + view {
             app.editor_scroll = cur_row + 1 - view;
         }
-        // New issue as "one issue": 1st line = title (bold), the rest = description (shaded)
-        let title_and_body =
-            ip.kind == InputKind::NewIssue && app.new_issue_plan(&ip.input.text()).is_err() && chars.contains(&'\n');
-        let first_nl = chars.iter().position(|&c| c == '\n').unwrap_or(chars.len());
         for (row, &(s, e, _)) in rows.iter().enumerate().skip(app.editor_scroll).take(view) {
-            let style = if !title_and_body {
-                fg(TEXT)
-            } else if s <= first_nl && first_nl > 0 && chars[..s].iter().all(|&c| c != '\n') {
-                fg(TEXT).bold()
-            } else {
-                fg(SUBTEXT)
-            };
+            let style = fg(TEXT);
             let mut spans = vec![Span::raw(" ")];
             if row == cur_row {
                 spans.push(Span::styled(chars[s..cursor].iter().collect::<String>(), style));
@@ -2125,17 +2209,6 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
     }
     app.input_wrap = width;
     let ip = app.input.as_ref().unwrap();
-    let new_issue_hint = if ip.kind == InputKind::NewIssue {
-        let text = ip.input.text();
-        let multi = text.trim().lines().filter(|l| !l.trim().is_empty()).count() >= 2;
-        match app.new_issue_plan(&text) {
-            Ok(t) => format!("enter: create {} issues · tab: one issue with description · esc", t.len()),
-            Err((_, b)) if multi && !b.is_empty() => "enter: create 1 issue (1st line = title) · tab: one per line · esc".into(),
-            Err(_) => "enter create · alt-enter new line · esc cancel".into(),
-        }
-    } else {
-        String::new()
-    };
     let hint: &str = match ip.kind {
         InputKind::Comment if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) => {
             "ctrl-enter send · enter newline · ctrl-e editor"
@@ -2145,8 +2218,7 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
         InputKind::MilestoneDue => "YYYY-MM-DD or empty · enter create",
         InputKind::Rename => "enter save · esc cancel",
         InputKind::Separator => "enter save (empty = plain line) · esc cancel",
-        InputKind::NewIssue => &new_issue_hint,
-        InputKind::Body => "",
+        InputKind::NewIssue | InputKind::Body => "",
     };
     f.render_widget(Clear, r);
     f.render_widget(

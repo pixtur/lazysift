@@ -398,6 +398,48 @@ impl TextInput {
         self.chars.insert(self.cursor, '\n');
         self.cursor += 1;
     }
+    pub fn insert(&mut self, text: &str) {
+        for c in text.chars() {
+            self.chars.insert(self.cursor, c);
+            self.cursor += 1;
+        }
+    }
+    /// Is the cursor on the first / last displayed row?
+    fn on_edge_row(&self, width: usize, last: bool) -> bool {
+        let rows = wrap_rows(&self.chars, width);
+        let r = self.visual_row(&rows);
+        if last { r + 1 >= rows.len() } else { r == 0 }
+    }
+}
+
+/// A new-issue title starting with `- ` (or `* `): a list, one issue per line.
+pub fn is_issue_list(title: &str) -> bool {
+    let t = title.trim_start();
+    t.starts_with("- ") || t.starts_with("* ") || t == "-" || t == "*"
+}
+
+/// Paste into the new-issue box: into the description when it has focus; into the
+/// title, several lines either stay a list (a title starting with `- `) or are split
+/// into the title (first line) and the description (the rest).
+fn paste_new_issue(ip: &mut InputPopup, text: &str) {
+    if ip.in_body {
+        return ip.body.insert(text);
+    }
+    let mut joined = ip.input.chars.clone();
+    joined.splice(ip.input.cursor..ip.input.cursor, text.chars());
+    let joined: String = joined.into_iter().collect();
+    if is_issue_list(&joined) || !text.contains('\n') {
+        return ip.input.insert(text);
+    }
+    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    ip.input.insert(first.trim_end());
+    let rest = rest.trim_start_matches('\n');
+    if !ip.body.chars.is_empty() && !rest.is_empty() {
+        ip.body.cursor = ip.body.chars.len();
+        ip.body.insert("\n");
+    }
+    ip.body.insert(rest);
+    ip.in_body = !rest.is_empty();
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -421,6 +463,9 @@ pub struct InputPopup {
     pub item_id: String,
     pub title: String,
     pub input: TextInput,
+    /// New issue: the description (below the title in `input`) and whether it has focus
+    pub body: TextInput,
+    pub in_body: bool,
 }
 
 /// A row of the issue list: an item (index into project.items) or a separator id.
@@ -499,8 +544,6 @@ pub struct App {
     pub anim: Option<MoveAnim>,
     /// Counter for placeholder ids of issues being created.
     temp_counter: u64,
-    /// New-issue box: Tab override (Some(true) = one issue per line); None = automatic.
-    pub new_issue_split: Option<bool>,
     /// Sidebar entries (panel, label) an edit just moved issues into, and when.
     pub flash: Vec<(Focus, String)>,
     pub flash_start: Option<Instant>,
@@ -632,7 +675,6 @@ impl App {
             drag: None,
             anim: None,
             temp_counter: 0,
-            new_issue_split: None,
             flash: Vec::new(),
             flash_start: None,
             editor_scroll: 0,
@@ -1634,8 +1676,7 @@ impl App {
             Some(_) => " (top of this group)".into(),
             None => String::new(),
         };
-        self.new_issue_split = None;
-        self.input = Some(InputPopup {
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false,
             kind: InputKind::NewIssue,
             item_id: String::new(),
             title: format!("New issue{where_}"),
@@ -1770,29 +1811,25 @@ impl App {
         self.info("Creating issue… (e to add a description)");
     }
 
-    /// What Enter in the new-issue box does: Ok(titles) = one issue per line,
-    /// Err((title, body)) = one issue with a description.
-    pub fn new_issue_plan(&self, text: &str) -> Result<Vec<String>, (String, String)> {
-        let lines: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    /// What the new-issue box creates: Ok(titles) = a title starting with `- ` is a
+    /// list, one issue per line (no description); Err((title, body)) = one issue.
+    pub fn new_issue_plan(title: &str, body: &str) -> Result<Vec<String>, (String, String)> {
         fn bullet(l: &str) -> Option<&str> {
-            l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).map(str::trim)
+            l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).or_else(|| (l == "-" || l == "*").then_some("")).map(str::trim)
         }
-        let all_bullets = lines.len() >= 2 && lines.iter().all(|l| bullet(l).is_some());
-        let split = lines.len() >= 2 && self.new_issue_split.unwrap_or(all_bullets);
-        if split {
-            Ok(lines.iter().map(|l| bullet(l).unwrap_or(l).to_string()).filter(|t| !t.is_empty()).collect())
+        if is_issue_list(title) {
+            let lines = title.lines().map(str::trim).filter(|l| !l.is_empty());
+            Ok(lines.map(|l| bullet(l).unwrap_or(l).to_string()).filter(|t| !t.is_empty()).collect())
         } else {
-            let mut it = text.trim().splitn(2, '\n');
-            let title = it.next().unwrap_or("").trim();
-            let title = if lines.len() == 1 { bullet(title).unwrap_or(title) } else { title };
-            Err((title.to_string(), it.next().unwrap_or("").trim().to_string()))
+            let title = title.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
+            Err((title, body.trim().to_string()))
         }
     }
 
     /// Limited writes (Jira): a few new issues at a time, within the rate limit.
-    fn create_refused(&mut self, text: &str) -> Option<String> {
+    fn create_refused(&mut self, title: &str, body: &str) -> Option<String> {
         self.read_only?;
-        let n = self.new_issue_plan(text).map_or(1, |t| t.len());
+        let n = Self::new_issue_plan(title, body).map_or(1, |t| t.len());
         if n > CONFIRM_OVER {
             return Some(format!("Create at most {CONFIRM_OVER} issues at once here ({n} given)"));
         }
@@ -1801,9 +1838,9 @@ impl App {
         (self.write_times.len() + n > max).then(|| format!("{} writes in the last minute; try again in a moment", self.write_times.len()))
     }
 
-    fn submit_new_issues(&mut self, text: &str) {
-        self.new_issue_split = None;
-        match self.new_issue_plan(text) {
+    fn submit_new_issues(&mut self, title: &str, body: &str) {
+        match Self::new_issue_plan(title, body) {
+            Ok(titles) if titles.is_empty() => {}
             Ok(titles) => {
                 for t in &titles {
                     // each new issue gets focused, so the next one goes right below it
@@ -1819,12 +1856,12 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         if let Some(ip) = self.input.as_mut() {
-            let multi = matches!(ip.kind, InputKind::Comment | InputKind::Body | InputKind::NewIssue);
-            let text = if multi { text } else { text.lines().map(str::trim).collect::<Vec<_>>().join(" ") };
-            for c in text.chars() {
-                ip.input.chars.insert(ip.input.cursor, c);
-                ip.input.cursor += 1;
+            if ip.kind == InputKind::NewIssue {
+                return paste_new_issue(ip, &text);
             }
+            let multi = matches!(ip.kind, InputKind::Comment | InputKind::Body);
+            let text = if multi { text } else { text.lines().map(str::trim).collect::<Vec<_>>().join(" ") };
+            ip.input.insert(&text);
         } else if self.search_active {
             self.search.push_str(text.lines().next().unwrap_or(""));
         } else if let Some(pp) = self.popup.as_mut() {
@@ -2830,7 +2867,7 @@ impl App {
         if let Some(sid) = self.focused_sep() {
             return self.delete_separator(sid);
         }
-        self.input = Some(InputPopup {
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false,
             kind: InputKind::Separator,
             item_id: String::new(),
             title: "New separator (name optional)".into(),
@@ -2848,7 +2885,7 @@ impl App {
 
     fn rename_separator(&mut self, sid: u64) {
         let name = self.sep(sid).map(|s| s.name.clone()).unwrap_or_default();
-        self.input = Some(InputPopup {
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false,
             kind: InputKind::Separator,
             item_id: sid.to_string(),
             title: "Rename separator".into(),
@@ -3497,7 +3534,7 @@ impl App {
             InputKind::Comment => (format!("Comment on {num}"), String::new()),
             InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body | InputKind::NewIssue => return,
         };
-        self.input = Some(InputPopup { kind, item_id: it.id.clone(), title, input: TextInput::new(&text) });
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false, kind, item_id: it.id.clone(), title, input: TextInput::new(&text) });
     }
 
     fn input_key(&mut self, k: KeyEvent) {
@@ -3507,28 +3544,63 @@ impl App {
         if ip.kind == InputKind::Body {
             return self.body_key(k);
         }
+        if ip.kind == InputKind::NewIssue {
+            return self.new_issue_key(k);
+        }
         match k.code {
             KeyCode::Esc => self.input = None,
             // Comment: Enter = newline; Ctrl+Enter (kitty protocol), Alt+Enter or Ctrl+S = send
             KeyCode::Enter if ip.kind == InputKind::Comment && (ctrl || alt) => self.submit_input(),
             KeyCode::Char('s') if ctrl && ip.kind == InputKind::Comment => self.submit_input(),
             KeyCode::Enter if ip.kind == InputKind::Comment => ip.input.newline(),
-            // new issue: Alt/Shift+Enter = line break, Tab = one issue per line ↔ one with description
-            KeyCode::Enter
-                if ip.kind == InputKind::NewIssue && (alt || k.modifiers.contains(KeyModifiers::SHIFT)) =>
-            {
-                ip.input.newline()
-            }
-            KeyCode::Tab if ip.kind == InputKind::NewIssue => {
-                let text = ip.input.text();
-                let now_split = self.new_issue_plan(&text).is_ok();
-                self.new_issue_split = Some(!now_split);
-            }
             // by displayed line in every box (a long title wraps too)
             KeyCode::Up => ip.input.up_visual(self.input_wrap),
             KeyCode::Down => ip.input.down_visual(self.input_wrap),
             KeyCode::Enter => self.submit_input(),
             KeyCode::Char('e') if ctrl && ip.kind == InputKind::Comment => self.compose_external = true,
+            _ => {
+                ip.input.key(k);
+            }
+        }
+    }
+
+    /// The new-issue box: a title, below it the description (hidden while the title is
+    /// a `- ` list). Enter in the title creates (in a list: the next item); in the
+    /// description it is a new line. Ctrl+Enter, Alt+Enter and Ctrl+S always create.
+    fn new_issue_key(&mut self, k: KeyEvent) {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = k.modifiers.contains(KeyModifiers::ALT);
+        let w = self.input_wrap;
+        let Some(ip) = self.input.as_mut() else { return };
+        let list = is_issue_list(&ip.input.text());
+        if list {
+            ip.in_body = false;
+        }
+        match k.code {
+            KeyCode::Esc => self.input = None,
+            KeyCode::Enter if ctrl || alt => self.submit_input(),
+            KeyCode::Char('s') if ctrl => self.submit_input(),
+            KeyCode::Enter if ip.in_body => ip.body.newline(),
+            KeyCode::Enter if list => {
+                // the next item, unless this one is still empty
+                let ls = ip.input.line_start(ip.input.cursor);
+                let line: String = ip.input.chars[ls..ip.input.line_end(ip.input.cursor)].iter().collect();
+                if !matches!(line.trim(), "-" | "*" | "") {
+                    ip.input.cursor = ip.input.line_end(ip.input.cursor);
+                    ip.input.insert("\n- ");
+                }
+            }
+            KeyCode::Enter => self.submit_input(),
+            KeyCode::Tab | KeyCode::BackTab if !list => ip.in_body = k.code == KeyCode::Tab,
+            KeyCode::Up if ip.in_body && ip.body.on_edge_row(w, false) => ip.in_body = false,
+            KeyCode::Down if !ip.in_body && !list && ip.input.on_edge_row(w, true) => ip.in_body = true,
+            KeyCode::Up if ip.in_body => ip.body.up_visual(w),
+            KeyCode::Down if ip.in_body => ip.body.down_visual(w),
+            KeyCode::Up => ip.input.up_visual(w),
+            KeyCode::Down => ip.input.down_visual(w),
+            _ if ip.in_body => {
+                ip.body.key(k);
+            }
             _ => {
                 ip.input.key(k);
             }
@@ -3548,7 +3620,7 @@ impl App {
         self.editor_original = body;
         self.editor_scroll = 0;
         self.editor_esc_armed = false;
-        self.input = Some(InputPopup { kind: InputKind::Body, item_id, title, input });
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false, kind: InputKind::Body, item_id, title, input });
     }
 
     fn body_key(&mut self, k: KeyEvent) {
@@ -3641,7 +3713,7 @@ impl App {
             return;
         }
         let text = self.suggest_milestone();
-        self.input = Some(InputPopup {
+        self.input = Some(InputPopup { body: TextInput::new(""), in_body: false,
             kind: InputKind::NewMilestone,
             item_id: String::new(),
             title: "New milestone".into(),
@@ -3661,7 +3733,7 @@ impl App {
                     self.input = Some(ip);
                     return self.error(format!("Milestone {text} already exists"));
                 }
-                self.input = Some(InputPopup {
+                self.input = Some(InputPopup { body: TextInput::new(""), in_body: false,
                     kind: InputKind::MilestoneDue,
                     title: format!("Due date for {text} (optional)"),
                     item_id: text,
@@ -3710,13 +3782,13 @@ impl App {
             return self.submit_separator(ip);
         }
         if ip.kind == InputKind::NewIssue {
-            let text = ip.input.text();
-            if let Some(why) = self.create_refused(&text) {
+            let (title, body) = (ip.input.text(), ip.body.text());
+            if let Some(why) = self.create_refused(&title, &body) {
                 // the text stays in the box
                 self.input = Some(ip);
                 return self.info(why);
             }
-            return self.submit_new_issues(&text);
+            return self.submit_new_issues(&title, &body);
         }
         let text = ip.input.text().trim().to_string();
         let Some(p) = self.project.as_mut() else { return };
@@ -5183,7 +5255,7 @@ mod tests {
 
         let (mut a, _rt) = app(&["A long title that wraps in the box"]);
         a.focus = Focus::List;
-        a.input = Some(InputPopup { kind: InputKind::Rename, item_id: "x".into(), title: String::new(), input: TextInput::new("one two three") });
+        a.input = Some(InputPopup { body: TextInput::new(""), in_body: false, kind: InputKind::Rename, item_id: "x".into(), title: String::new(), input: TextInput::new("one two three") });
         a.input_wrap = 8;
         a.input.as_mut().unwrap().input.cursor = 10;
         a.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -6931,8 +7003,8 @@ mod tests {
         sent_ops();
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
         a.on_paste("- First\r\n- Second\n\n* Third\n");
-        assert_eq!(a.new_issue_plan(&a.input_text().unwrap()), Ok(vec!["First".into(), "Second".into(), "Third".into()]));
-        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(App::new_issue_plan(&a.input_text().unwrap(), ""), Ok(vec!["First".into(), "Second".into(), "Third".into()]));
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let titles: Vec<String> = a.rows().iter().map(|&r| match r {
             RowRef::Item(i) => a.item(i).title.clone(),
             RowRef::Sep(_) => "|".into(),
@@ -6945,23 +7017,66 @@ mod tests {
         assert!(ops[1].contains("after_id: Some(\"tmp:item:1\")"), "{}", ops[1]);
     }
 
+    /// The new-issue box: Tab goes to the description; there Enter is a new line and
+    /// Ctrl+S creates. A pasted text of several lines: 1st line title, rest description.
     #[test]
-    fn tab_switches_to_one_issue_with_description() {
+    fn new_issue_title_and_description() {
         let (mut a, _rt) = app(&["A"]);
         a.focus = Focus::List;
+        sent_ops();
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
-        a.on_paste("- one\n- two");
+        for c in "Crash".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
         a.on_key(KeyEvent::from(KeyCode::Tab));
-        assert_eq!(a.new_issue_plan(&a.input_text().unwrap()), Err(("- one".into(), "- two".into())));
-        a.on_key(KeyEvent::from(KeyCode::Tab));
-        assert!(a.new_issue_plan(&a.input_text().unwrap()).is_ok());
+        for c in "one".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        a.on_paste("two");
+        let ip = a.input.as_ref().expect("Enter in the description doesn't create");
+        assert_eq!((ip.input.text(), ip.body.text()), ("Crash".into(), "one\ntwo".into()));
+        a.on_key(KeyEvent::from(KeyCode::BackTab));
+        a.on_key(KeyEvent::from(KeyCode::Char('!')));
+        assert_eq!(a.input.as_ref().unwrap().input.text(), "Crash!");
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert!(a.input.is_none());
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].contains("Crash!") && ops[0].contains("one\\ntwo"), "{}", ops[0]);
+
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("Crash on load\nSteps:\n1. open");
+        let ip = a.input.as_ref().unwrap();
+        assert_eq!((ip.input.text(), ip.body.text()), ("Crash on load".into(), "Steps:\n1. open".into()));
+        assert!(ip.in_body);
     }
 
+    /// A title starting with "- " is a list: Enter adds the next item (not on an empty
+    /// one), the description is set aside, Ctrl+S creates one issue per item.
     #[test]
-    fn plain_multiline_is_title_plus_description() {
-        let (a, _rt) = app(&["A"]);
-        assert_eq!(a.new_issue_plan("Crash on load\nSteps:\n1. open"), Err(("Crash on load".into(), "Steps:\n1. open".into())));
-        assert_eq!(a.new_issue_plan("- just one"), Err(("just one".into(), String::new())));
+    fn new_issue_list_by_dash() {
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        for c in "- one".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        a.on_key(KeyEvent::from(KeyCode::Enter)); // empty item: nothing
+        a.on_key(KeyEvent::from(KeyCode::Tab)); // no description in a list
+        for c in "two".chars() {
+            a.on_key(KeyEvent::from(KeyCode::Char(c)));
+        }
+        let ip = a.input.as_ref().unwrap();
+        assert_eq!(ip.input.text(), "- one\n- two");
+        assert!(!ip.in_body);
+        assert_eq!(App::new_issue_plan(&ip.input.text(), "ignored"), Ok(vec!["one".into(), "two".into()]));
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(sent_ops().len(), 2);
+        assert_eq!(App::new_issue_plan("Crash", " Steps "), Err(("Crash".into(), "Steps".into())));
+        assert_eq!(App::new_issue_plan("- just one", ""), Ok(vec!["just one".into()]));
     }
 
     #[test]
@@ -7010,7 +7125,7 @@ mod tests {
 
     #[test]
     fn new_issue_box_shades_description() {
-        use crate::theme::{SUBTEXT, TEXT};
+        use crate::theme::{OVERLAY0, SURFACE1, TEXT};
         let style_of = |a: &mut App, needle: &str| {
             let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
             term.draw(|f| crate::ui::draw(f, a)).unwrap();
@@ -7028,15 +7143,35 @@ mod tests {
         let (mut a, _rt) = app(&["A"]);
         a.focus = Focus::List;
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        assert_eq!(style_of(&mut a, "start with - for"), (OVERLAY0, false), "title placeholder");
+        assert_eq!(style_of(&mut a, "Description  (markdown"), (OVERLAY0, false), "description placeholder");
         a.on_paste("Crash on load\nSteps to reproduce");
         a.on_key(KeyEvent::from(KeyCode::Home)); // keep the cursor off the checked text
         assert_eq!(style_of(&mut a, "rash on load"), (TEXT, true), "title bold");
-        assert_eq!(style_of(&mut a, "teps to"), (SUBTEXT, false), "description shaded");
-        // bullet list: every line is a title
+        assert_eq!(style_of(&mut a, "teps to"), (TEXT, false), "description");
+        {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let rule = (0..30u16)
+                .find_map(|y| {
+                    let line: Vec<String> = (0..120u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                    let x = line.windows(3).position(|w| w[0] == "│" && w[1] == " " && w[2] == "─")?;
+                    Some(buf[(x as u16 + 2, y)].fg)
+                })
+                .expect("a rule between title and description");
+            assert_eq!(rule, SURFACE1);
+        }
+        // a list: every line is a title, no description
         a.input = None;
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
         a.on_paste("- one\n- two");
         assert_eq!(style_of(&mut a, "- two"), (TEXT, false));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(!screen.contains("Description  (markdown") && screen.contains("create 2 issues"), "list mode");
+        assert!(screen.contains(" New issues "), "plural title");
     }
 
     #[test]
