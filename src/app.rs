@@ -199,23 +199,43 @@ pub struct Hits {
 }
 
 /// Issues gliding from their old screen row to their new one after a move.
-/// Split text into displayed rows of at most `width` columns:
-/// (start, end, ends_logical_line). A wrapped row's `end` is the next row's start.
+/// Split text into displayed rows of at most `width` columns, at word boundaries:
+/// (start, end, ends_logical_line). A wrapped row's `end` is the next row's start; it
+/// ends after a space (a space at the very edge hangs into the cursor column). Only a
+/// word longer than a row is split.
 pub fn wrap_rows(chars: &[char], width: usize) -> Vec<(usize, usize, bool)> {
     let width = width.max(1);
+    let cw = |c: char| unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
     let mut out = Vec::new();
     let mut start = 0;
     while start <= chars.len() {
         let end = (start..chars.len()).find(|&i| chars[i] == '\n').unwrap_or(chars.len());
         let (mut s, mut w) = (start, 0);
         for i in start..end {
-            let cw = unicode_width::UnicodeWidthChar::width(chars[i]).unwrap_or(0);
-            if w + cw > width && i > s {
-                out.push((s, i, false));
-                s = i;
-                w = 0;
+            if w + cw(chars[i]) > width && i > s {
+                if chars[i] == ' ' {
+                    // the space ends this row
+                    out.push((s, i + 1, false));
+                    s = i + 1;
+                    w = 0;
+                    continue;
+                }
+                match (s..i).rev().find(|&b| chars[b] == ' ') {
+                    // break after the last space: the started word moves down
+                    Some(b) => {
+                        out.push((s, b + 1, false));
+                        s = b + 1;
+                        w = chars[s..i].iter().map(|&c| cw(c)).sum();
+                    }
+                    // one word longer than the row: split it
+                    None => {
+                        out.push((s, i, false));
+                        s = i;
+                        w = 0;
+                    }
+                }
             }
-            w += cw;
+            w += cw(chars[i]);
         }
         out.push((s, end, true));
         start = end + 1;
@@ -4720,6 +4740,22 @@ mod tests {
         assert!(l0 > l1 && l1 > l2, "highlight should fade: {bgs:?}");
         assert_eq!(bgs[2].1, Some(crate::theme::BASE), "fully faded after landing: {bgs:?}");
         assert!(!a.animating());
+    }
+
+    /// The editor wraps at spaces; only a word longer than a row is split.
+    #[test]
+    fn editor_wraps_at_words() {
+        let rows = |t: &str, w: usize| -> Vec<String> {
+            let c: Vec<char> = t.chars().collect();
+            wrap_rows(&c, w).iter().map(|&(s, e, _)| c[s..e].iter().collect()).collect()
+        };
+        assert_eq!(rows("the option tree is used", 12), ["the option ", "tree is used"]);
+        assert_eq!(rows("the option tree is used", 11), ["the option ", "tree is ", "used"]);
+        assert_eq!(rows("exactly ten and more", 10), ["exactly ", "ten and ", "more"]);
+        assert_eq!(rows("abcdefghij klm", 10), ["abcdefghij ", "klm"], "a space at the edge hangs");
+        assert_eq!(rows("abcdefghijklmnop qr", 10), ["abcdefghij", "klmnop qr"], "a long word is split");
+        assert_eq!(rows("ab\ncd ef", 4), ["ab", "cd ", "ef"]);
+        assert_eq!(rows("", 4), [""]);
     }
 
     #[test]
