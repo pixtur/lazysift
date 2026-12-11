@@ -5841,6 +5841,24 @@ mod tests {
             it.key = Some(key.into());
         }
         a.focus = Focus::List;
+        // the footer: whole hints only, left of the write mode (never under it)
+        let mut wide = String::new();
+        for width in [240u16, 80, 120] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 20)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let footer: String = (0..width).map(|x| buf[(x, 19)].symbol().to_string()).collect();
+            let footer = footer.trim_end();
+            assert!(footer.ends_with("writes · dry run"), "{footer}");
+            let hints = footer.trim_end_matches("writes · dry run").trim_end();
+            // narrower: the first hints of the wide footer, cut between two of them
+            if wide.is_empty() {
+                wide = hints.to_string();
+            } else {
+                assert!(wide == hints || (wide.starts_with(hints) && wide[hints.len()..].starts_with("  ")), "{width}: {hints:?} vs {wide:?}");
+            }
+            assert!(!footer.contains("title, rank"), "{footer}");
+        }
         sent_ops();
         focus(&mut a, "B");
         a.on_key(KeyEvent::from(KeyCode::Char('c')));

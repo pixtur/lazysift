@@ -1367,12 +1367,6 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
             ("?", "help"),
         ]
     };
-    let mut spans = vec![Span::raw(" ")];
-    for (k, d) in hints {
-        spans.push(Span::styled(*k, fg(LAVENDER).bold()));
-        spans.push(Span::styled(format!(" {d}  "), fg(OVERLAY0)));
-    }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
 
     let right = if let Some(t) = app.offline_since {
         // no connection: say so first, with how long already
@@ -1387,9 +1381,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))
     } else if let Some(w) = &writes {
         // writes allowed: say so loudly when they are real
+        // the hints show which writes are on; here only whether they are real
         let synced = sync_mark(app);
         let live = w.contains("LIVE");
-        Span::styled(format!("{w}{synced} "), if live { fg(RED).bold() } else { fg(PEACH) })
+        let mode = if live { "writes LIVE" } else { "writes · dry run" };
+        Span::styled(format!("{mode}{synced} "), if live { fg(RED).bold() } else { fg(PEACH) })
     } else if app.read_only.is_some() {
         let synced = sync_mark(app);
         Span::styled(format!("read-only{synced} "), fg(PEACH))
@@ -1402,6 +1398,21 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     } else {
         Span::styled("cached ", fg(OVERLAY0))
     };
+    // hints in the room left of it, whole ones only
+    let room = (area.width as usize).saturating_sub(right.width() + 1);
+    let mut spans = vec![Span::raw(" ")];
+    let mut used = 1;
+    for (k, d) in hints {
+        let (key, desc) = (Span::styled(*k, fg(LAVENDER).bold()), Span::styled(format!(" {d}  "), fg(OVERLAY0)));
+        let wid = key.width() + desc.width();
+        if used + wid - 2 > room {
+            break;
+        }
+        used += wid;
+        spans.push(key);
+        spans.push(desc);
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
     let w = right.width() as u16;
     if w < area.width {
         let r = Rect { x: area.x + area.width - w, width: w, ..area };
