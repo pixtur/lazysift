@@ -377,7 +377,7 @@ Press **`?`** in the app for the same list.
 | Click | Pick a filter, focus an issue, choose a popup entry |
 | `Ctrl`+click, or click the `●` column | Toggle selection |
 | Drag an issue | Reorder (drop position shown while dragging) |
-| Wheel | Move in lists, scroll the detail panel |
+| Wheel | Scroll the issue list (the focused issue stays), sidebar panels (the filter stays) and the detail panel; move in popups |
 
 ## Editing text
 

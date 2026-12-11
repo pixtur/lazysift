@@ -385,7 +385,13 @@ pub struct App {
     clipboard: Option<arboard::Clipboard>,
     pub hits: Hits,
     pub list_offset: usize,
+    /// Scrolled with the mouse wheel while the cursor was on this row: the view stays
+    /// where it was scrolled to. Any cursor move ends it (the view follows the cursor).
+    pub list_free: Option<usize>,
     pub sidebar_offsets: HashMap<Focus, usize>,
+    /// Panels scrolled with the mouse wheel: the view stays where it was scrolled to,
+    /// even if that hides the active entry. Moving the cursor ends it.
+    pub sidebar_free: HashSet<Focus>,
     pub popup_offset: usize,
     pub drag: Option<Drag>,
     pub anim: Option<MoveAnim>,
@@ -490,7 +496,9 @@ impl App {
             clipboard: None,
             hits: Hits::default(),
             list_offset: 0,
+            list_free: None,
             sidebar_offsets: HashMap::new(),
+            sidebar_free: HashSet::new(),
             popup_offset: 0,
             drag: None,
             anim: None,
@@ -813,6 +821,7 @@ impl App {
     /// Move a panel's cursor. Labels: the entry's filter is remembered; "show N more…"
     /// opens the full list and picks the entry that takes its place.
     pub fn set_cursor(&mut self, f: Focus, i: usize) {
+        self.sidebar_free.remove(&f);
         if f != Focus::Labels {
             self.cursors.insert(f, i);
             return;
@@ -1945,11 +1954,12 @@ impl App {
             }
             let n = self.entries(panel).len();
             if scroll != 0 {
-                let c = (self.cursor(panel) as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
-                if c != self.cursor(panel) {
-                    self.set_cursor(panel, c);
-                    self.list_cursor = 0;
-                }
+                // the wheel scrolls the panel; the filter stays (clamped when drawn)
+                let o = self.sidebar_offsets.get(&panel).copied().unwrap_or(0) as i32;
+                let height = list.height as usize;
+                let max = n.saturating_sub(height) as i32;
+                self.sidebar_offsets.insert(panel, (o + scroll * 3).clamp(0, max.max(0)) as usize);
+                self.sidebar_free.insert(panel);
             } else if down {
                 self.focus = panel;
                 self.last_sidebar = panel;
@@ -1967,7 +1977,11 @@ impl App {
         if self.hits.list.contains(pos) {
             let n = self.view_rows().len();
             if scroll != 0 {
-                self.list_cursor = (self.list_cursor as i32 + scroll).clamp(0, n.saturating_sub(1) as i32) as usize;
+                // the wheel scrolls the view; the focused issue stays
+                let height = self.hits.table.height as usize;
+                let max = n.saturating_sub(height) as i32;
+                self.list_offset = (self.list_offset as i32 + scroll * 3).clamp(0, max.max(0)) as usize;
+                self.list_free = Some(self.list_cursor);
             } else if down {
                 self.focus = Focus::List;
                 if self.hits.search.contains(pos) {
@@ -4285,6 +4299,79 @@ mod tests {
         };
         assert_eq!(bold_at("JD"), Some(true));
         assert_eq!(bold_at("RR"), Some(false));
+    }
+
+    /// The mouse wheel scrolls a sidebar panel without changing its filter; moving the
+    /// cursor brings the view back to it.
+    #[test]
+    fn wheel_scrolls_a_panel_without_changing_the_filter() {
+        let names: Vec<String> = (0..30).map(|i| format!("I{i}")).collect();
+        let ids: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut a, _rt) = app(&ids);
+        {
+            let p = a.project.as_mut().unwrap();
+            p.repos[0].labels = (0..30)
+                .map(|k| crate::model::LabelDef { id: format!("l{k}"), name: format!("L{k:02}"), color: "888888".into() })
+                .collect();
+            for (k, it) in p.items.iter_mut().enumerate() {
+                it.labels.push(Label { name: format!("L{k:02}"), color: "888888".into() });
+            }
+        }
+        a.focus = Focus::Labels;
+        a.labels_more = true; // all 30 labels: more than the panel shows
+        let draw = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+        };
+        draw(&mut a);
+        let (_, section, list, _) = *a.hits.sidebar.iter().find(|h| h.0 == Focus::Labels).unwrap();
+        assert!((list.height as usize) < a.entries(Focus::Labels).len());
+        let wheel = |a: &mut App, kind| {
+            a.on_mouse(MouseEvent { kind, column: section.x + 2, row: list.y + 1, modifiers: KeyModifiers::NONE })
+        };
+        for _ in 0..3 {
+            wheel(&mut a, MouseEventKind::ScrollDown);
+            draw(&mut a);
+        }
+        assert_eq!(a.filter_of(Focus::Labels), Filt::Any, "the filter stays");
+        assert_eq!(a.sidebar_offsets[&Focus::Labels], 9);
+        // a key moves the cursor and the view follows it again
+        a.on_key(KeyEvent::from(KeyCode::Char('j')));
+        draw(&mut a);
+        assert_eq!(a.filter_of(Focus::Labels), Filt::Missing);
+        assert!(a.sidebar_offsets[&Focus::Labels] <= a.cursor(Focus::Labels), "the cursor is in view");
+    }
+
+    /// The wheel over the issue list scrolls the view; the focused issue stays. A key
+    /// moves the cursor and the view follows it again.
+    #[test]
+    fn wheel_scrolls_the_list_without_moving_the_focus() {
+        let names: Vec<String> = (0..60).map(|i| format!("I{i}")).collect();
+        let ids: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (mut a, _rt) = app(&ids);
+        a.focus = Focus::List;
+        a.list_cursor = 0;
+        let draw = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 25)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+        };
+        draw(&mut a);
+        let t = a.hits.table;
+        for _ in 0..4 {
+            a.on_mouse(MouseEvent { kind: MouseEventKind::ScrollDown, column: t.x + 5, row: t.y + 2, modifiers: KeyModifiers::NONE });
+            a.tick();
+            draw(&mut a);
+        }
+        assert_eq!(a.focused_id().as_deref(), Some("I0"), "the focus stays");
+        assert_eq!(a.list_offset, 12);
+        a.on_mouse(MouseEvent { kind: MouseEventKind::ScrollUp, column: t.x + 5, row: t.y + 2, modifiers: KeyModifiers::NONE });
+        draw(&mut a);
+        assert_eq!(a.list_offset, 9);
+        // a key moves the cursor; the view follows it again
+        a.on_key(KeyEvent::from(KeyCode::Char('j')));
+        draw(&mut a);
+        assert_eq!(a.focused_id().as_deref(), Some("I1"));
+        assert!(a.list_offset <= 1);
     }
 
     /// Milestones are listed latest first; M still steps to the next (later) one.

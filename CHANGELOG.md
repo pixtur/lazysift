@@ -38,6 +38,8 @@ All notable changes to lazysift. The format follows
   eight plus the labels of the focused or selected issues; "show N more…" opens all of
   them, and the other panels shrink to make room.
 - Your own initials are bold in the assignee column.
+- The mouse wheel scrolls the issue list and the sidebar panels instead of moving the
+  focused issue or changing the filter.
 
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.

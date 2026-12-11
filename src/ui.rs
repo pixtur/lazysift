@@ -315,16 +315,25 @@ fn draw_section(
             ]))
         })
         .collect();
-    let mut st = ListState::default()
-        .with_offset(*app.sidebar_offsets.get(&panel).unwrap_or(&0))
-        .with_selected(Some(cur));
+    let r = Rect { y: area.y + 1, height: area.height - 1, ..area };
+    let lr = Rect { height: r.height.saturating_sub(1), ..r };
+    // scrolled with the wheel: keep the view, don't pull it back to the active entry
+    let free = app.sidebar_free.contains(&panel);
+    let n = items.len();
+    let mut items = items;
+    if free && focused {
+        if let Some(it) = items.get_mut(cur) {
+            *it = std::mem::replace(it, ListItem::new("")).style(Style::default().bg(SURFACE0));
+        }
+    }
+    let offset = *app.sidebar_offsets.get(&panel).unwrap_or(&0);
+    let offset = if free { offset.min(n.saturating_sub(lr.height as usize)) } else { offset };
+    let mut st = ListState::default().with_offset(offset).with_selected(if free { None } else { Some(cur) });
     let list = List::new(items).highlight_style(if focused {
         Style::default().bg(SURFACE0)
     } else {
         Style::default()
     });
-    let r = Rect { y: area.y + 1, height: area.height - 1, ..area };
-    let lr = Rect { height: r.height.saturating_sub(1), ..r };
     f.render_stateful_widget(list, lr, &mut st);
     Some((lr, st.offset()))
 }
@@ -660,11 +669,22 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let table = Table::new(rows, widths.clone())
         .column_spacing(1)
         .row_highlight_style(Style::default().bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) }));
+    // scrolled with the wheel: keep the view instead of pulling it back to the cursor
+    let free = app.list_free == Some(app.list_cursor);
+    if !free {
+        app.list_free = None;
+    }
+    let offset = if free { app.list_offset.min(vis.len().saturating_sub(table_area.height as usize)) } else { app.list_offset };
     let mut st = TableState::default()
-        .with_offset(app.list_offset)
-        .with_selected(Some(app.list_cursor));
+        .with_offset(offset)
+        .with_selected(if free { None } else { Some(app.list_cursor) });
     f.render_stateful_widget(table, table_area, &mut st);
     app.list_offset = st.offset();
+    if free && app.list_cursor >= app.list_offset && app.list_cursor < app.list_offset + table_area.height as usize {
+        let y = table_area.y + (app.list_cursor - app.list_offset) as u16;
+        let bg = if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) };
+        f.buffer_mut().set_style(Rect { y, height: 1, ..table_area }, Style::default().bg(bg));
+    }
     // Gliding items: ease-out from old to new screen row.
     if let Some(t) = anim_t {
         let e = 1.0 - (1.0 - t).powi(3);
