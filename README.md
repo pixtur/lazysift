@@ -440,7 +440,8 @@ Source layout:
 | `src/main.rs` | Terminal setup, event loop, external editor |
 | `src/app.rs` | State, key handling, filtering, ordering, groups, undo |
 | `src/ui.rs` | Rendering (ratatui): panels, list, detail, popups, editor, animations |
-| `src/github.rs` | GraphQL/REST client, loading, mutations |
+| `src/backend.rs` | `Backend` trait (the interface to a tracker) and the remote operations |
+| `src/github.rs` | GitHub GraphQL/REST client, loading, mutations; the `GitHub` backend |
 | `src/model.rs` | Data types |
 | `src/cache.rs` | Local files |
 | `src/config.rs` | Config file: lookup, merge, validation |

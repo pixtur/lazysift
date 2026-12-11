@@ -58,19 +58,19 @@ mod tests {
     }
 }
 
-fn path(org: &str, num: i64) -> Option<PathBuf> {
-    Some(dir()?.join(format!("{org}-{num}.json")))
+fn path(key: &str) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{key}.json")))
 }
 
-pub fn load(org: &str, num: i64) -> Option<Project> {
-    let data = std::fs::read(path(org, num)?).ok()?;
+pub fn load(key: &str) -> Option<Project> {
+    let data = std::fs::read(path(key)?).ok()?;
     let mut p: Project = serde_json::from_slice(&data).ok()?;
     crate::model::dedup_items(&mut p.items);
     Some(p)
 }
 
-pub fn save(org: &str, num: i64, p: &Project) {
-    let Some(path) = path(org, num) else { return };
+pub fn save(key: &str, p: &Project) {
+    let Some(path) = path(key) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -79,24 +79,24 @@ pub fn save(org: &str, num: i64, p: &Project) {
     }
 }
 
-fn sep_path(org: &str, num: i64) -> Option<PathBuf> {
-    Some(dir()?.join(format!("{org}-{num}-separators.json")))
+fn sep_path(key: &str) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{key}-separators.json")))
 }
 
 /// Modification time of the separators file (to pick up changes from other instances).
-pub fn separators_mtime(org: &str, num: i64) -> Option<std::time::SystemTime> {
-    std::fs::metadata(sep_path(org, num)?).ok()?.modified().ok()
+pub fn separators_mtime(key: &str) -> Option<std::time::SystemTime> {
+    std::fs::metadata(sep_path(key)?).ok()?.modified().ok()
 }
 
-pub fn load_separators(org: &str, num: i64) -> SeparatorFile {
-    sep_path(org, num)
+pub fn load_separators(key: &str) -> SeparatorFile {
+    sep_path(key)
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|d| serde_json::from_slice(&d).ok())
         .unwrap_or_default()
 }
 
-pub fn save_separators(org: &str, num: i64, f: &SeparatorFile) {
-    let Some(path) = sep_path(org, num) else { return };
+pub fn save_separators(key: &str, f: &SeparatorFile) {
+    let Some(path) = sep_path(key) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -105,17 +105,17 @@ pub fn save_separators(org: &str, num: i64, f: &SeparatorFile) {
     }
 }
 
-fn state_path(org: &str, num: i64) -> Option<PathBuf> {
-    Some(dir()?.join(format!("{org}-{num}-state.json")))
+fn state_path(key: &str) -> Option<PathBuf> {
+    Some(dir()?.join(format!("{key}-state.json")))
 }
 
-pub fn load_state(org: &str, num: i64) -> Option<UiState> {
-    let d = std::fs::read(state_path(org, num)?).ok()?;
+pub fn load_state(key: &str) -> Option<UiState> {
+    let d = std::fs::read(state_path(key)?).ok()?;
     serde_json::from_slice(&d).ok()
 }
 
-pub fn save_state(org: &str, num: i64, s: &UiState) {
-    let Some(path) = state_path(org, num) else { return };
+pub fn save_state(key: &str, s: &UiState) {
+    let Some(path) = state_path(key) else { return };
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

@@ -1,4 +1,5 @@
 mod app;
+mod backend;
 mod cache;
 mod config;
 mod github;
@@ -8,7 +9,8 @@ mod ui;
 
 use anyhow::Result;
 use app::{App, Msg};
-use github::{Client, RemoteOp};
+use backend::{Backend, RemoteOp};
+use github::{Client, GitHub};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, KeyEventKind};
 use ratatui::crossterm::event::{KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags};
@@ -65,13 +67,13 @@ fn main() -> Result<()> {
 
     let token = github::get_token()?;
     let rt = tokio::runtime::Runtime::new()?;
-    let client = Arc::new(Client::new(token));
+    let backend: Arc<dyn Backend> = Arc::new(GitHub::new(Client::new(token), org, num));
     let (msg_tx, mut msg_rx) = unbounded_channel::<Msg>();
     let (op_tx, mut op_rx) = unbounded_channel::<RemoteOp>();
 
     // Sync worker: executes mutations strictly in order.
     {
-        let client = client.clone();
+        let backend = backend.clone();
         let tx = msg_tx.clone();
         rt.spawn(async move {
             // placeholder id → real id, for issues created in this session
@@ -79,7 +81,7 @@ fn main() -> Result<()> {
             while let Some(op) = op_rx.recv().await {
                 let op = op.translate(&ids);
                 let r = if let RemoteOp::CreateIssue { temp_item, temp_content, .. } = &op {
-                    let r = client.create_issue(&op).await.map_err(|e| format!("{e:#}"));
+                    let r = backend.create_issue(&op).await.map_err(|e| format!("{e:#}"));
                     if let Ok(c) = &r {
                         ids.insert(temp_item.clone(), c.item_id.clone());
                         ids.insert(temp_content.clone(), c.content_id.clone());
@@ -87,14 +89,15 @@ fn main() -> Result<()> {
                     let _ = tx.send(Msg::Created(temp_item.clone(), r.clone()));
                     r.map(|_| ())
                 } else {
-                    client.execute(&op).await.map_err(|e| format!("{e:#}"))
+                    backend.execute(&op).await.map_err(|e| format!("{e:#}"))
                 };
                 let _ = tx.send(Msg::OpDone(r));
             }
         });
     }
 
-    let mut app = App::new(org.clone(), num, rt.handle().clone(), client, msg_tx, op_tx);
+    let cache_key = backend.cache_key();
+    let mut app = App::new(backend, rt.handle().clone(), msg_tx, op_tx);
     app.reload();
 
     let mut terminal = init_terminal();
@@ -110,7 +113,7 @@ fn main() -> Result<()> {
     restore_terminal();
     app.save_state();
     if let Some(p) = &app.project {
-        cache::save(&org, num, p);
+        cache::save(&cache_key, p);
     }
     res
 }

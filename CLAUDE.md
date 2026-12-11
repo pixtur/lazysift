@@ -52,7 +52,8 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/main.rs` | Argument parsing, terminal setup, event loop, sync worker, external editor |
 | `src/app.rs` | `App` state, key handling, filters, ordering, groups, undo. `apply_change` applies a `Change` to the local model |
 | `src/ui.rs` | Rendering: sidebar, list, detail, popups, editor, animations, markdown |
-| `src/github.rs` | GitHub GraphQL/REST client: `load_project`, `comments`, `create_issue`, `execute(RemoteOp)` |
+| `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
+| `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (org + project number) |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |
 | `src/cache.rs` | Files in `~/.cache/lazysift/` (project cache, separators, UI state) |
 | `src/config.rs` | `.lazysift.toml` / `.lazysift.local.toml`: upward lookup, merge, strict validation, `Target` |
@@ -62,7 +63,7 @@ Data flow for an edit:
 
 1. A key handler in `app.rs` builds `Change`s, applies them locally and pushes an undo entry.
 2. Matching `RemoteOp`s go into an unbounded channel.
-3. The sync worker in `main.rs` runs them **strictly in order**. Placeholder ids of
+3. The sync worker in `main.rs` runs them through the backend, **strictly in order**. Placeholder ids of
    issues created in this session are translated once the real ids exist.
 4. The result comes back as `Msg::OpDone`. Today a failure shows an error and triggers a
    reload, but the remaining queue keeps running.

@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 in progress** (config file done) · last updated 2026-12-11
+Status: **Stage 0 in progress** (config file and `Backend` trait done) · last updated 2026-12-11
 
 ## Goal
 
@@ -43,9 +43,14 @@ apply from the first write.
       GitHub reads `org` / `project` from it as an alternative to the arguments.
       `--show-config` prints the result. A `[jira]` config is validated and then refused.
       (`src/config.rs`; `deny_unknown_fields`, so typos are errors.)
-- [ ] `Backend` trait (`load`, `refresh`, `comments`, `execute`). Move GitHub behind it,
-      with no change in behavior. Turn GitHub-only model fields into neutral names
-      (milestone → version, `content_id` an opaque backend id).
+- [x] `Backend` trait (`src/backend.rs`: `load`, `comments`, `create_issue`,
+      `create_milestone`, `execute`, `name`, `cache_key`). GitHub moved behind it with no
+      change in behavior. Cache file names unchanged (`ORG-NUMBER`). Verified with the
+      live GitHub load test.
+      **Deferred on purpose:** model fields keep their GitHub names (a Jira Fix Version
+      is stored as `milestone`; `content_id` is an opaque backend id), and `RemoteOp`
+      still carries GitHub ids. Renaming touches 100+ places and helps nothing while
+      Jira is read-only. Revisit in Stage 1, when Jira needs its first `RemoteOp`.
 - [ ] Jira client, **GET only**: `serverInfo`, `myself`, search (paged, `fields=`),
       project metadata (versions, components, issue types, statuses), comments.
 - [ ] Wiki markup → the existing markdown renderer, for the detail panel.

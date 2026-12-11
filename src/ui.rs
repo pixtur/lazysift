@@ -129,14 +129,14 @@ fn draw_loading(f: &mut Frame, area: Rect, app: &App) {
     let ic = icons();
     let text = match &app.load_error {
         Some(e) => vec![
-            Line::styled(format!("{} Could not load {}/{}", ic.app, app.org, app.num), fg(RED).bold()),
+            Line::styled(format!("{} Could not load {}", ic.app, app.name), fg(RED).bold()),
             Line::raw(""),
             Line::styled(e.clone(), fg(SUBTEXT)),
             Line::raw(""),
             Line::styled("r retry · q quit", fg(OVERLAY0)),
         ],
         None => vec![Line::styled(
-            format!("{} Loading {}/projects/{} …", ic.app, app.org, app.num),
+            format!("{} Loading {} …", ic.app, app.name),
             fg(BLUE).bold(),
         )],
     };

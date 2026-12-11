@@ -1,0 +1,135 @@
+//! The interface between the app and an issue tracker (GitHub Projects, later Jira).
+//! The app only talks to a `dyn Backend`; it never calls a tracker's API directly.
+
+use crate::model::{Comment, Milestone, Project};
+use anyhow::Result;
+use serde_json::Value;
+use std::future::Future;
+use std::pin::Pin;
+
+/// A boxed future, so `Backend` can be used as a trait object.
+pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+pub trait Backend: Send + Sync {
+    /// Shown while loading and in errors, e.g. `example-org/projects/3`.
+    fn name(&self) -> String;
+    /// Base of the local cache file names, e.g. `example-org-3`. Must stay stable:
+    /// the cached project, the groups and the UI state are stored under it.
+    fn cache_key(&self) -> String;
+    /// Load the whole project: items in the tracker's order plus the metadata the
+    /// panels need.
+    fn load(&self) -> BoxFut<'_, Project>;
+    /// Comments of one issue (`content_id` as in `Item::content_id`).
+    fn comments<'a>(&'a self, content_id: &'a str) -> BoxFut<'a, Vec<Comment>>;
+    /// Run a `RemoteOp::CreateIssue`.
+    fn create_issue<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, Created>;
+    fn create_milestone<'a>(&'a self, repo: &'a str, title: &'a str, due: Option<&'a str>) -> BoxFut<'a, Milestone>;
+    /// Run any other `RemoteOp`.
+    fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()>;
+}
+
+/// Remote mutations. Executed sequentially by the sync worker.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub enum RemoteOp {
+    /// Create an issue, add it to the project, set its status and position.
+    /// `temp_item` / `temp_content` are local placeholder ids; later ops may use
+    /// them and are translated by the worker once the issue exists.
+    CreateIssue {
+        temp_item: String,
+        temp_content: String,
+        repo_id: String,
+        title: String,
+        body: String,
+        milestone_id: Option<String>,
+        issue_type_id: Option<String>,
+        label_ids: Vec<String>,
+        project_id: String,
+        /// (field id, option id)
+        status: Option<(String, String)>,
+        after_id: Option<String>,
+    },
+    SetSelect {
+        project_id: String,
+        item_id: String,
+        field_id: String,
+        option_id: Option<String>,
+    },
+    SetMilestone {
+        content_id: String,
+        is_pr: bool,
+        milestone_id: Option<String>,
+    },
+    /// Organization issue type (None clears it). Issues only.
+    SetIssueType {
+        content_id: String,
+        type_id: Option<String>,
+    },
+    AddLabels {
+        content_id: String,
+        label_ids: Vec<String>,
+    },
+    RemoveLabels {
+        content_id: String,
+        label_ids: Vec<String>,
+    },
+    SetClosed {
+        content_id: String,
+        is_pr: bool,
+        closed: bool,
+        not_planned: bool,
+    },
+    Move {
+        project_id: String,
+        item_id: String,
+        after_id: Option<String>,
+    },
+    UpdateText {
+        content_id: String,
+        is_pr: bool,
+        title: String,
+        body: String,
+    },
+    AddComment {
+        content_id: String,
+        body: String,
+    },
+    /// GraphQL can't close milestones; this goes through REST.
+    SetMilestoneOpen {
+        repo: String,
+        number: u64,
+        open: bool,
+    },
+}
+
+/// Result of creating an issue.
+#[derive(Clone, Debug)]
+pub struct Created {
+    pub item_id: String,
+    pub content_id: String,
+    pub number: u64,
+    pub url: String,
+}
+
+impl RemoteOp {
+    /// Replace placeholder ids (from issues created earlier in this session) by real ones.
+    pub fn translate(self, ids: &std::collections::HashMap<String, String>) -> RemoteOp {
+        if ids.is_empty() {
+            return self;
+        }
+        fn walk(v: &mut Value, ids: &std::collections::HashMap<String, String>) {
+            match v {
+                Value::String(s) => {
+                    if let Some(real) = ids.get(s.as_str()) {
+                        *s = real.clone();
+                    }
+                }
+                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, ids)),
+                Value::Object(o) => o.values_mut().for_each(|x| walk(x, ids)),
+                _ => {}
+            }
+        }
+        let Ok(mut v) = serde_json::to_value(&self) else { return self };
+        walk(&mut v, ids);
+        serde_json::from_value(v).unwrap_or(self)
+    }
+}

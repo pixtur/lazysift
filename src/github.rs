@@ -1,3 +1,4 @@
+use crate::backend::{Backend, BoxFut, Created, RemoteOp};
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
@@ -5,79 +6,6 @@ use serde_json::{Value, json};
 pub struct Client {
     http: reqwest::Client,
     token: String,
-}
-
-/// Remote mutations. Executed sequentially by the sync worker.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub enum RemoteOp {
-    /// Create an issue, add it to the project, set its status and position.
-    /// `temp_item` / `temp_content` are local placeholder ids; later ops may use
-    /// them and are translated by the worker once the issue exists.
-    CreateIssue {
-        temp_item: String,
-        temp_content: String,
-        repo_id: String,
-        title: String,
-        body: String,
-        milestone_id: Option<String>,
-        issue_type_id: Option<String>,
-        label_ids: Vec<String>,
-        project_id: String,
-        /// (field id, option id)
-        status: Option<(String, String)>,
-        after_id: Option<String>,
-    },
-    SetSelect {
-        project_id: String,
-        item_id: String,
-        field_id: String,
-        option_id: Option<String>,
-    },
-    SetMilestone {
-        content_id: String,
-        is_pr: bool,
-        milestone_id: Option<String>,
-    },
-    /// Organization issue type (None clears it). Issues only.
-    SetIssueType {
-        content_id: String,
-        type_id: Option<String>,
-    },
-    AddLabels {
-        content_id: String,
-        label_ids: Vec<String>,
-    },
-    RemoveLabels {
-        content_id: String,
-        label_ids: Vec<String>,
-    },
-    SetClosed {
-        content_id: String,
-        is_pr: bool,
-        closed: bool,
-        not_planned: bool,
-    },
-    Move {
-        project_id: String,
-        item_id: String,
-        after_id: Option<String>,
-    },
-    UpdateText {
-        content_id: String,
-        is_pr: bool,
-        title: String,
-        body: String,
-    },
-    AddComment {
-        content_id: String,
-        body: String,
-    },
-    /// GraphQL can't close milestones; this goes through REST.
-    SetMilestoneOpen {
-        repo: String,
-        number: u64,
-        open: bool,
-    },
 }
 
 pub fn get_token() -> Result<String> {
@@ -536,35 +464,40 @@ fn parse_item(n: &Value) -> Item {
     }
 }
 
-/// Result of creating an issue.
-#[derive(Clone, Debug)]
-pub struct Created {
-    pub item_id: String,
-    pub content_id: String,
-    pub number: u64,
-    pub url: String,
+/// One GitHub organization project (v2) as a `Backend`.
+pub struct GitHub {
+    client: Client,
+    org: String,
+    number: i64,
 }
 
-impl RemoteOp {
-    /// Replace placeholder ids (from issues created earlier in this session) by real ones.
-    pub fn translate(self, ids: &std::collections::HashMap<String, String>) -> RemoteOp {
-        if ids.is_empty() {
-            return self;
-        }
-        fn walk(v: &mut Value, ids: &std::collections::HashMap<String, String>) {
-            match v {
-                Value::String(s) => {
-                    if let Some(real) = ids.get(s.as_str()) {
-                        *s = real.clone();
-                    }
-                }
-                Value::Array(a) => a.iter_mut().for_each(|x| walk(x, ids)),
-                Value::Object(o) => o.values_mut().for_each(|x| walk(x, ids)),
-                _ => {}
-            }
-        }
-        let Ok(mut v) = serde_json::to_value(&self) else { return self };
-        walk(&mut v, ids);
-        serde_json::from_value(v).unwrap_or(self)
+impl GitHub {
+    pub fn new(client: Client, org: String, number: i64) -> Self {
+        Self { client, org, number }
+    }
+}
+
+impl Backend for GitHub {
+    fn name(&self) -> String {
+        format!("{}/projects/{}", self.org, self.number)
+    }
+    fn cache_key(&self) -> String {
+        // Same file names as before the Backend trait existed.
+        format!("{}-{}", self.org, self.number)
+    }
+    fn load(&self) -> BoxFut<'_, Project> {
+        Box::pin(self.client.load_project(&self.org, self.number))
+    }
+    fn comments<'a>(&'a self, content_id: &'a str) -> BoxFut<'a, Vec<Comment>> {
+        Box::pin(self.client.comments(content_id))
+    }
+    fn create_issue<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, Created> {
+        Box::pin(self.client.create_issue(op))
+    }
+    fn create_milestone<'a>(&'a self, repo: &'a str, title: &'a str, due: Option<&'a str>) -> BoxFut<'a, Milestone> {
+        Box::pin(self.client.create_milestone(repo, title, due))
+    }
+    fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()> {
+        Box::pin(self.client.execute(op))
     }
 }

@@ -1,4 +1,4 @@
-use crate::github::{Client, RemoteOp};
+use crate::backend::{Backend, RemoteOp};
 use crate::model::*;
 use crate::theme;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -15,7 +15,7 @@ pub enum Msg {
     OpDone(Result<(), String>),
     MilestoneCreated(String, Result<Milestone, String>),
     /// A new issue exists on GitHub: (placeholder item id, result)
-    Created(String, Result<crate::github::Created, String>),
+    Created(String, Result<crate::backend::Created, String>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -339,8 +339,10 @@ pub enum CommentState {
 }
 
 pub struct App {
-    pub org: String,
-    pub num: i64,
+    /// The tracker, e.g. `example-org/projects/3` (shown while loading).
+    pub name: String,
+    /// Base name of this project's cache files.
+    cache_key: String,
     pub project: Option<Project>,
     pub loading: bool,
     pub load_error: Option<String>,
@@ -406,7 +408,7 @@ pub struct App {
     restore: Option<UiState>,
 
     rt: tokio::runtime::Handle,
-    client: Arc<Client>,
+    backend: Arc<dyn Backend>,
     msg_tx: UnboundedSender<Msg>,
     op_tx: UnboundedSender<RemoteOp>,
 }
@@ -423,19 +425,16 @@ pub fn fuzzy(pattern: &str, text: &str) -> bool {
 
 impl App {
     pub fn new(
-        org: String,
-        num: i64,
+        backend: Arc<dyn Backend>,
         rt: tokio::runtime::Handle,
-        client: Arc<Client>,
         msg_tx: UnboundedSender<Msg>,
         op_tx: UnboundedSender<RemoteOp>,
     ) -> Self {
-        let project = crate::cache::load(&org, num);
-        let seps = crate::cache::load_separators(&org, num);
-        let org_for_state = org.clone();
+        let cache_key = backend.cache_key();
+        let project = crate::cache::load(&cache_key);
+        let seps = crate::cache::load_separators(&cache_key);
         let mut app = Self {
-            org,
-            num,
+            name: backend.name(),
             project,
             loading: false,
             load_error: None,
@@ -482,12 +481,13 @@ impl App {
             group_prefix: false,
             group_cursor: 0,
             seps,
-            restore: crate::cache::load_state(&org_for_state, num),
-            seps_mtime: crate::cache::separators_mtime(&org_for_state, num),
+            restore: crate::cache::load_state(&cache_key),
+            seps_mtime: crate::cache::separators_mtime(&cache_key),
+            cache_key,
             seps_checked: Instant::now(),
             known_sep_ids: HashSet::new(),
             rt,
-            client,
+            backend,
             msg_tx,
             op_tx,
         };
@@ -537,7 +537,7 @@ impl App {
                 Some((Self::panel_name(f).to_string(), label))
             })
             .collect();
-        crate::cache::save_state(&self.org, self.num, &UiState { filters, focused: self.focused_id() });
+        crate::cache::save_state(&self.cache_key, &UiState { filters, focused: self.focused_id() });
     }
 
     // ───────────────────────── messages / background ─────────────────────────
@@ -554,9 +554,9 @@ impl App {
             return;
         }
         self.loading = true;
-        let (client, tx, org, num) = (self.client.clone(), self.msg_tx.clone(), self.org.clone(), self.num);
+        let (backend, tx) = (self.backend.clone(), self.msg_tx.clone());
         self.rt.spawn(async move {
-            let r = client.load_project(&org, num).await.map_err(|e| format!("{e:#}"));
+            let r = backend.load().await.map_err(|e| format!("{e:#}"));
             let _ = tx.send(Msg::Loaded(r));
         });
     }
@@ -581,7 +581,7 @@ impl App {
                     .iter()
                     .map(|&f| (f, self.entries(f).get(self.cursor(f)).map(|e| e.label.clone())))
                     .collect();
-                crate::cache::save(&self.org, self.num, &p);
+                crate::cache::save(&self.cache_key, &p);
                 self.project = Some(p);
                 if let Some(st) = self.restore.take() {
                     self.apply_state(st);
@@ -699,9 +699,9 @@ impl App {
                     .and_then(|i| i.content_id.clone());
                 if let Some(cid) = cid {
                     self.comments.insert(id.clone(), CommentState::Loading);
-                    let (client, tx) = (self.client.clone(), self.msg_tx.clone());
+                    let (backend, tx) = (self.backend.clone(), self.msg_tx.clone());
                     self.rt.spawn(async move {
-                        let r = client.comments(&cid).await.map_err(|e| format!("{e:#}"));
+                        let r = backend.comments(&cid).await.map_err(|e| format!("{e:#}"));
                         let _ = tx.send(Msg::Comments(id, r));
                     });
                 }
@@ -1237,9 +1237,9 @@ impl App {
     fn save_seps(&mut self) {
         // Merge-safe-ish: if another instance changed the file since we read it,
         // keep its separators that we don't know about.
-        let disk_mtime = crate::cache::separators_mtime(&self.org, self.num);
+        let disk_mtime = crate::cache::separators_mtime(&self.cache_key);
         if disk_mtime.is_some() && disk_mtime != self.seps_mtime {
-            let disk = crate::cache::load_separators(&self.org, self.num);
+            let disk = crate::cache::load_separators(&self.cache_key);
             for s in disk.list {
                 if s.id > self.seps.next_id || !self.known_sep_ids.contains(&s.id) {
                     if !self.seps.list.iter().any(|x| x.id == s.id) {
@@ -1249,8 +1249,8 @@ impl App {
             }
             self.seps.next_id = self.seps.next_id.max(disk.next_id);
         }
-        crate::cache::save_separators(&self.org, self.num, &self.seps);
-        self.seps_mtime = crate::cache::separators_mtime(&self.org, self.num);
+        crate::cache::save_separators(&self.cache_key, &self.seps);
+        self.seps_mtime = crate::cache::separators_mtime(&self.cache_key);
         self.known_sep_ids = self.seps.list.iter().map(|s| s.id).collect();
     }
 
@@ -1260,9 +1260,9 @@ impl App {
             return;
         }
         self.seps_checked = Instant::now();
-        let m = crate::cache::separators_mtime(&self.org, self.num);
+        let m = crate::cache::separators_mtime(&self.cache_key);
         if m.is_some() && m != self.seps_mtime {
-            self.seps = crate::cache::load_separators(&self.org, self.num);
+            self.seps = crate::cache::load_separators(&self.cache_key);
             self.seps_mtime = m;
             self.known_sep_ids = self.seps.list.iter().map(|s| s.id).collect();
             self.clamp_cursor();
@@ -2763,10 +2763,10 @@ impl App {
                 };
                 let title = ip.item_id;
                 let due = (!text.is_empty()).then_some(text);
-                let (client, tx) = (self.client.clone(), self.msg_tx.clone());
+                let (backend, tx) = (self.backend.clone(), self.msg_tx.clone());
                 self.info(format!("Creating milestone {title}…"));
                 self.rt.spawn(async move {
-                    let r = client
+                    let r = backend
                         .create_milestone(&repo, &title, due.as_deref())
                         .await
                         .map_err(|e| format!("{e:#}"));
@@ -3435,7 +3435,8 @@ mod tests {
         static N: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(1);
         let num = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // own project number per test → own separator/state files (tests run in parallel)
-        let mut a = App::new("test-org".into(), num, rt.handle().clone(), Arc::new(Client::new("x".into())), msg_tx, op_tx);
+        let backend = crate::github::GitHub::new(crate::github::Client::new("x".into()), "test-org".into(), num);
+        let mut a = App::new(Arc::new(backend), rt.handle().clone(), msg_tx, op_tx);
         a.project = Some(Project {
             id: "P".into(),
             title: "t".into(),
@@ -3797,7 +3798,7 @@ mod tests {
         assert!(format!("{:?}", op.translate(&ids)).contains("I_real"));
         a.on_msg(Msg::Created(
             "tmp:item:1".into(),
-            Ok(crate::github::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into() }),
+            Ok(crate::backend::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into() }),
         ));
         let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "PVTI_new").expect("renamed");
         assert_eq!((it.number, it.content_id.as_deref(), it.closed), (Some(1200), Some("I_real"), true));
@@ -3873,8 +3874,9 @@ mod tests {
             return;
         }
         let (mut a, rt) = app(&["A"]);
-        let client = Client::new(crate::github::get_token().unwrap());
-        let p = rt.block_on(client.load_project("tixl3d", 3)).unwrap();
+        let client = crate::github::Client::new(crate::github::get_token().unwrap());
+        let backend = crate::github::GitHub::new(client, "tixl3d".into(), 3);
+        let p = rt.block_on(backend.load()).unwrap();
         println!("types: {:?}", p.issue_types.iter().map(|t| (&t.name, &t.color)).collect::<Vec<_>>());
         println!("typed items: {}", p.items.iter().filter(|i| i.issue_type.is_some()).count());
         a.project = Some(p);
