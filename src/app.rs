@@ -1249,7 +1249,12 @@ impl App {
                 let keep: HashSet<String> = if expanded {
                     HashSet::new()
                 } else {
-                    let mut k: HashSet<String> = self.described_items().iter().flat_map(|it| it.labels.iter().map(|l| l.name.clone())).collect();
+                    let mut k: HashSet<String> = self
+                        .described_items()
+                        .into_iter()
+                        .chain(self.focused())
+                        .flat_map(|it| it.labels.iter().map(|l| l.name.clone()))
+                        .collect();
                     if let Filt::Is(t) = &self.label_filter {
                         k.insert(t.clone());
                     }
@@ -5203,6 +5208,36 @@ mod tests {
         assert!(a.message.as_ref().unwrap().0.contains("Dry run"));
     }
 
+    /// A selected row under the cursor is brighter than a selected row and than the
+    /// cursor row alone.
+    #[test]
+    fn selected_cursor_row_is_brightest() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        a.selected.extend(["A".to_string(), "B".to_string()]);
+        a.focus = Focus::List;
+        let bg_of = |a: &mut App, title: &str| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            // the list row (the detail panel on the right shows the title, too)
+            let y = (0..30u16).find(|&y| (0..70u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains(title)).unwrap();
+            match buf[(60, y)].bg {
+                ratatui::style::Color::Rgb(r, g, b) => r as u32 + g as u32 + b as u32,
+                c => panic!("{c:?}"),
+            }
+        };
+        for (it, t) in a.project.as_mut().unwrap().items.iter_mut().zip(["Alpha row", "Beta row", "Gamma row"]) {
+            it.title = t.into();
+        }
+        let titles: Vec<String> = a.project.as_ref().unwrap().items.iter().map(|i| i.title.clone()).collect();
+        focus(&mut a, "A");
+        let sel_cursor = bg_of(&mut a, &titles[0]);
+        let sel = bg_of(&mut a, &titles[1]);
+        focus(&mut a, "C");
+        let cursor = bg_of(&mut a, &titles[2]);
+        assert!(sel_cursor > sel && sel_cursor > cursor, "{sel_cursor} {sel} {cursor}");
+    }
+
     /// A shortened label list with many labels on the issue: every row fits, the
     /// "show all" line included.
     #[test]
@@ -5278,6 +5313,42 @@ mod tests {
                 assert!(a.message.as_ref().unwrap().0.contains("−Y"), "{:?}", a.message);
             }
         }
+    }
+
+    /// The issue under the cursor fills its values' marks, selected or not; values only
+    /// other selected issues have are outlined.
+    #[test]
+    fn focused_issue_marked_besides_the_selection() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let p = a.project.as_mut().unwrap();
+        p.issue_types = ["Bug", "Task"].iter().map(|t| crate::model::IssueTypeDef { id: t.to_string(), name: t.to_string(), color: "GRAY".into() }).collect();
+        p.items[0].issue_type = Some("Task".into());
+        p.items[1].issue_type = Some("Bug".into());
+        a.selected.insert("A".into());
+        a.focus = Focus::List;
+        focus(&mut a, "B");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 60)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let line = |word: &str| {
+            (0..60u16)
+                .map(|y| (0..40u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .find(|l| l.trim_start().trim_start_matches(['•', '◦']).starts_with(word))
+                .unwrap_or_default()
+        };
+        assert!(line("Task").contains('◦'), "only the selected A: {}", line("Task"));
+        assert!(line("Bug").contains('•'), "the cursor issue: {}", line("Bug"));
+        // the cursor on a selected issue: its values filled, the others' outlined
+        a.selected.insert("B".into());
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let line = |word: &str| {
+            (0..60u16)
+                .map(|y| (0..40u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .find(|l| l.trim_start().trim_start_matches(['•', '◦']).starts_with(word))
+                .unwrap_or_default()
+        };
+        assert!(line("Bug").contains('•') && line("Task").contains('◦'));
     }
 
     /// Many labels: the popup shows the most used ones (sorted by name) and those of the
@@ -5846,9 +5917,10 @@ mod tests {
         let buf = term.backend().buffer().clone();
         let side: Vec<String> = (0..50u16).map(|y| (0..25u16).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
         let line = |name: &str| side.iter().find(|l| l.contains(name)).cloned().unwrap_or_default();
-        assert!(line("Open").contains('◦'), "{}", line("Open"));
+        // the cursor issue C (open, v1) fills; only selected B is closed: outlined
+        assert!(line("Open").contains('•'), "{}", line("Open"));
         assert!(line("Closed").contains('◦'), "{}", line("Closed"));
-        assert!(line("v1").contains('•'), "both selected are in v1: {}", line("v1"));
+        assert!(line("v1").contains('•'), "{}", line("v1"));
         a.selected.clear();
         term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
         let buf = term.backend().buffer().clone();

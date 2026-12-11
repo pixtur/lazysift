@@ -255,15 +255,27 @@ fn draw_section(
     let counts = app.counts(panel, entries);
     let sections = app.sections_active(&app.active_filters());
     let cur = app.cursor(panel);
-    // Which entries describe the selected issues (or the issue under the cursor)?
-    // Some(true) = all of them, Some(false) = some of them.
+    // Which entries describe the issue under the cursor (Some(true)) or only other
+    // selected issues (Some(false))?
     let described = app.described_items();
+    let cursor_issue = app.focused();
     let describes = |e: &Entry| -> Option<bool> {
         if e.filter == Filt::Any || described.is_empty() {
             return None;
         }
+        // the issue under the cursor (the one in the detail panel): filled
+        if let Some(f) = cursor_issue {
+            if App::panel_match(panel, &e.filter, f) {
+                return Some(true);
+            }
+        }
         let n = described.iter().filter(|it| App::panel_match(panel, &e.filter, it)).count();
-        (n > 0).then_some(n == described.len())
+        match cursor_issue {
+            // other selected issues: outlined
+            Some(_) => (n > 0).then_some(false),
+            // no issue under the cursor (a group line): filled = all of them, outlined = some
+            None => (n > 0).then_some(n == described.len()),
+        }
     };
     let items: Vec<ListItem> = entries
         .iter()
@@ -522,6 +534,19 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
 
 /// Background tint of selected rows (share of YELLOW over BASE).
 const SELECT_TINT: f32 = 0.13;
+/// The same, under the cursor: brighter than both a selected row and the cursor alone.
+const SELECT_CURSOR_TINT: f32 = 0.24;
+
+/// Background of the row under the cursor (a selected one keeps its tint, brighter).
+fn cursor_bg(app: &App, focused: bool) -> Color {
+    let selected = app.focused().is_some_and(|it| app.selected.contains(&it.id));
+    match (selected, focused) {
+        (true, true) => blend(YELLOW, BASE, SELECT_CURSOR_TINT),
+        (true, false) => blend(YELLOW, BASE, (SELECT_TINT + SELECT_CURSOR_TINT) / 2.0),
+        (false, true) => SURFACE0,
+        (false, false) => Color::Rgb(0x28, 0x28, 0x3a),
+    }
+}
 
 fn label_spans(labels: &[Label]) -> Vec<Span<'static>> {
     let mut v = Vec::new();
@@ -679,7 +704,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     let widths = ctx.widths(app, table_area.width);
     let table = Table::new(rows, widths.clone())
         .column_spacing(1)
-        .row_highlight_style(Style::default().bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) }));
+        .row_highlight_style(Style::default().bg(cursor_bg(app, focused)));
     // scrolled with the wheel: keep the view instead of pulling it back to the cursor
     let free = app.list_free == Some(app.list_cursor);
     if !free {

@@ -41,7 +41,12 @@ All notable changes to lazysift. The format follows
   left alone it stays as it is, Space cycles all → none → partly.
 - Label popup: with many labels, the 15 most used in the current list (sorted by name)
   and those of the issue, then "show all N…"; typing searches all of them.
+- Sidebar markers: `•` = the issue under the cursor (the one in the detail panel),
+  selected or not; `◦` = only other selected issues. Its labels stay in the shortened
+  label list.
 - Fixed: a crash when one label change both removed and added labels.
+- A selected row under the cursor is brighter than other selected rows (it used to lose
+  its tint).
 - A crash restores the terminal, prints the message and logs it with a backtrace to
   `~/.local/share/lazysift/crash.log`.
 - Jira footer: a small spinner while the live refresh runs, instead of "loaded 4m ago"

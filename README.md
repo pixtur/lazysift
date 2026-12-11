@@ -215,7 +215,8 @@ GitHub, too): later changes build on the one that failed.
 - The list frame changes color in special modes: peach while typing a search, yellow while
   issues are selected.
 - A peach **`•`** next to sidebar entries marks the values of the issue under the cursor
-  (its milestone, status, state and labels).
+  (its milestone, status, state, labels and type), selected or not. A **`◦`** marks values
+  only other selected issues have. On a group line: `•` all of its issues, `◦` some.
 - Your own initials are bold in the assignee column.
 - The detail panel hides on narrow terminals (< 110 columns).
 - The footer shows the keys relevant to the current context, plus sync status
