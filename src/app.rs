@@ -5424,6 +5424,24 @@ mod tests {
         assert!(a.message.as_ref().unwrap().0.ends_with("−Y +Z"), "{:?}", a.message);
     }
 
+    /// Removing the last label leaves the issue without labels.
+    #[test]
+    fn label_popup_remove_the_last_label() {
+        let (mut a, _rt) = app(&["A"]);
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].labels = ["X", "Y"].iter().map(|n| crate::model::LabelDef { id: n.to_string(), name: n.to_string(), color: String::new() }).collect();
+        p.items[0].labels = vec![Label { name: "Y".into(), color: String::new() }];
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('t')));
+        let pp = a.popup.as_mut().unwrap();
+        pp.cursor = pp.visible().iter().position(|&i| pp.options[i].name == "Y").unwrap();
+        a.on_key(KeyEvent::from(KeyCode::Char(' ')));
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert!(a.popup.is_none());
+        assert!(a.project.as_ref().unwrap().items[0].labels.is_empty(), "{:?}", a.message);
+    }
+
     /// Labels some selected issues have are partly checked; untouched they stay as they
     /// are; Space cycles all → none → partly.
     #[test]
