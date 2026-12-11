@@ -330,6 +330,9 @@ impl Client {
     }
 
     pub async fn execute(&self, op: &RemoteOp) -> Result<()> {
+        if let RemoteOp::SetVersions { .. } = op {
+            anyhow::bail!("GitHub has no version lists");
+        }
         if let RemoteOp::SetMilestoneOpen { repo, number, open } = op {
             let state = if *open { "open" } else { "closed" };
             return self
@@ -393,7 +396,7 @@ impl Client {
                 "mutation($id:ID!,$t:String!,$b:String!){updatePullRequest(input:{pullRequestId:$id,title:$t,body:$b}){clientMutationId}}",
                 json!({"id": content_id, "t": title, "b": body}),
             ),
-            RemoteOp::SetMilestoneOpen { .. } => unreachable!(),
+            RemoteOp::SetMilestoneOpen { .. } | RemoteOp::SetVersions { .. } => unreachable!(),
             RemoteOp::CreateIssue { .. } => anyhow::bail!("CreateIssue must go through create_issue"),
             RemoteOp::AddComment { content_id, body } => (
                 "mutation($id:ID!,$b:String!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}",

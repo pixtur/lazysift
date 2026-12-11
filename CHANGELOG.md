@@ -27,6 +27,14 @@ All notable changes to lazysift. The format follows
 - Jira: incremental refresh every 10 seconds (only issues changed in the last minutes,
   merged in place; a key check every 2 minutes notices issues that came or went). Cards
   others moved go to their new place, by the board's rank value.
+- Jira: setting the **milestone** (Fix Version) and **labels** of allowlisted issues
+  (`fields = ["milestone", "labels"]`). The milestone replaces only versions matching
+  `milestone_pattern`, together with their paired version (`companion`), and adds the new
+  one's; other versions stay. Only added and removed values are sent; versions are never
+  created. Undo restores the exact list.
+- Rename: the box grows with long titles; a rename that only trims spaces sends nothing.
+- Jira footer: a small spinner while the live refresh runs, instead of "loaded 4m ago"
+  (the list is current anyway).
 - Jira: `issues = ["*"]` in `[jira.writes]` allows every issue inside the scope (each
   write still checks the scope before sending).
 - Jira: **ranking** allowlisted issues with the move keys (`[jira.writes] fields = ["rank"]`),

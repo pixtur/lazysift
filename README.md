@@ -91,7 +91,7 @@ repositories involved.
 
 lazysift can show a Jira **Data Center / Server** project. For now it is **read-only**:
 it sends only read requests, and every key that would change something says so instead.
-The exceptions are [titles and order](#changing-titles-and-order), which you switch on per issue.
+The exceptions are [titles, order, milestones and labels](#changing-titles-order-milestones-and-labels), which you switch on per issue.
 You can browse, filter, search, select, copy, open issues in the browser and use local
 [groups](#groups-local-separators).
 
@@ -121,6 +121,8 @@ off_board = "closed"       # issues in statuses the board doesn't show
 
 [jira.fields]
 milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'   # optional: Fix Versions shown as milestones
+# optional: a second version that belongs to each milestone (2026.REL07.1 → R26.07)
+companion = { match = '^\d{2}(\d{2})\.REL(\d{2})\.\d+$', set = 'R$1.$2' }
 
 [list]
 columns = ["type", "priority", "key", "title", "assignee", "labels"]
@@ -139,7 +141,8 @@ Bug = "󰃤"
   unfolds it (muted and closed sections start folded; lazysift remembers your choice). While
   searching, every section is open. Separators show inside the section of their issue.
 - **Milestones** are Fix Versions (released ones are dimmed). With `milestone_pattern`, only
-  matching versions appear in the panel; the detail panel lists all of them.
+  matching versions appear in the panel; the detail panel lists all of them. With
+  `companion`, setting a milestone also sets its paired version (see below).
 - **Priority:** the most common priority shows no symbol, higher ones `↑` / `‼`, lower ones `↓`.
 - **Assignee:** initials, colored per person, like authors in lazygit. Names like
   `Doe, Jane (ACME)` work, and two people with the same initials get `MaZ` / `MiZ`. Override
@@ -155,10 +158,10 @@ Bug = "󰃤"
 List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 `statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
 
-### Changing titles and order
+### Changing titles, order, milestones and labels
 
-Opt-in. lazysift can change the **title** and the **rank** (the order) of issues
-you list by key, and nothing else. It is off by default and can only be switched on in
+Opt-in. lazysift can change the **title**, the **rank** (the order), the **milestone**
+(Fix Version) and the **labels** of issues you list by key, and nothing else. It is off by default and can only be switched on in
 your personal `.lazysift.local.toml` (in `.lazysift.toml` it is an error, so a committed
 file never turns it on for the team):
 
@@ -166,7 +169,7 @@ file never turns it on for the team):
 [jira.writes]
 enabled = true
 issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the scope)
-fields  = ["title", "rank"]   # allowlist: what may change (these two exist so far)
+fields  = ["title", "rank", "milestone", "labels"]   # allowlist: what may change
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session
 # per_minute = 3         # more than this per minute: lazysift asks (y/n)
@@ -178,6 +181,13 @@ neighbour in the list. In the status sections, an issue can only move inside its
 section; moving it into another one would change its status, which is refused. `u` undoes
 a move or rename (that is a write, too). Every other edit stays refused. An action on more
 than three issues asks first and names them.
+
+`m` / `M` / `<` / `>` set the milestone. Only Fix Versions that match `milestone_pattern`
+are replaced, together with their paired versions (`companion`); other versions stay. The
+new milestone's paired version is added, too: `2026.REL07.1` + `R26.07` becomes
+`2026.REL08.1` + `R26.08`. lazysift never creates versions: if one of the two doesn't exist
+in Jira, nothing changes. `t` adds and removes labels (existing ones). Both send only the
+values to add and remove, so values someone else set meanwhile stay.
 
 Before sending, lazysift checks again that the issue is still inside the `scope` and that
 nobody changed it in Jira since it was loaded. It writes the old and new value to a journal

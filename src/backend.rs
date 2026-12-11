@@ -68,6 +68,12 @@ pub trait Backend: Send + Sync {
     /// The app has shown these remote versions of issues (from `poll`): writes compare
     /// against them from now on.
     fn merged(&self, _items: &[Item]) {}
+    /// The versions an issue gets when its milestone becomes `to` (for trackers whose
+    /// milestone is one of several versions, e.g. Jira Fix Versions with a pattern and a
+    /// paired version). `Ok(None)`: the milestone is a single value (GitHub).
+    fn versions_after(&self, _content_id: &str, _current: &[String], _to: Option<&str>) -> Result<Option<Vec<String>>, String> {
+        Ok(None)
+    }
 }
 
 /// Remote mutations. Executed sequentially by the sync worker.
@@ -109,6 +115,13 @@ pub enum RemoteOp {
     AddLabels {
         content_id: String,
         label_ids: Vec<String>,
+    },
+    /// Versions (by name) to add to and remove from an issue (Jira Fix Versions: the
+    /// milestone and its paired version). Other versions stay.
+    SetVersions {
+        content_id: String,
+        add: Vec<String>,
+        remove: Vec<String>,
     },
     RemoveLabels {
         content_id: String,

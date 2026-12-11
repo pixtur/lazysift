@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 done** (rank, tested live) · next: Stage 3 after the user's go · last updated 2026-12-11
+Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 done** (rank, tested live) · **Stage 3 built** (milestone + paired version, labels) · next: the user tests it, then Stage 4 · last updated 2026-12-11
 
 ## Goal
 
@@ -116,7 +116,7 @@ Notes from Stage 0:
 - Comments are not counted while loading (too heavy); they load when an issue is focused.
 - Live check: `LS_LIVE_JIRA=<folder with .lazysift.toml> cargo test --release live_jira -- --nocapture`.
   First target: ~900 issues in ~1.3 s, rustls TLS works.
-- `companion` is parsed and validated, but not used before Stage 3.
+- `companion` is used by Stage 3 (milestone writes).
 
 ### Read-only follow-ups (from the user's first use)
 
@@ -137,6 +137,10 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 - [ ] **Searching comments:** while searching, offer an action "Download and search
       comments for N issues" (the issues currently matching the other filters). Not
       downloaded by default.
+- [ ] Detail panel: wrapped lines of list items (`1.`, `•`) continue indented under the
+      item's text, not at the left margin (hanging indent).
+- [ ] Wiki → markdown: Jira's `{*}` (a bold marker next to other characters, e.g.
+      `*Expected behaviour{*}:*`) shows up as `{**}`; should become plain bold.
 - [ ] Later, if wanted: image previews (kitty graphics / Sixel, block fallback), or first a
       key that opens an issue's attachments.
 
@@ -201,8 +205,20 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 
 ### Stage 3: labels and Fix Version
 
-- [ ] `m` replaces only versions matching `milestone_pattern`. The `companion` rewrite
-      sets the paired version, and the confirmation shows both.
+- [x] `m` / `M` / `<` / `>` replace only versions matching `milestone_pattern`, and their
+      paired versions (`companion`); the new milestone's pair is added; other versions stay
+      (`jira::versions_after`, pure, tested with two made-up schemes). A version missing in
+      Jira refuses the change (lazysift never creates versions). The detail panel shows
+      the paired version under *Versions*; the confirmation (over 3 issues) names them.
+- [x] The app turns a `Milestone` change into `Versions { milestone, to: full list }`
+      (`Backend::versions_after`), so undo restores the exact list. `RemoteOp::SetVersions`
+      carries names to add and remove.
+- [x] Labels: `AddLabels` / `RemoveLabels` (names), existing labels only, no spaces.
+- [x] `write_list`: same guards as titles; `PUT /issue/{key}` with `update` add/remove
+      verbs only (values others set meanwhile stay); read back and compared as a set.
+- [x] Live read-only check: 13 of 17 milestones settable; the 4 refused are old releases
+      whose paired version doesn't exist.
+- [ ] Tested by the user: dry run, then live, on the test ticket.
 
 ### Stage 4: comments
 

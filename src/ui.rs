@@ -1160,6 +1160,18 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         return;
     }
     let writes = app.backend.write_mode();
+    // only some fields may be written: their keys first
+    let limited: Vec<(&str, &str)> = {
+        let w = writes.as_deref().unwrap_or("");
+        let mut v = Vec::new();
+        for (field, key, what) in [("rank", "JK", "rank"), ("title", "r", "rename"), ("milestone", "m/M", "milestone"), ("labels", "t", "labels")] {
+            if w.contains(field) {
+                v.push((key, what));
+            }
+        }
+        v.extend([("u", "undo"), ("spc", "select"), ("-", "separator"), ("C", "copy"), ("o", "open"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]);
+        v
+    };
     let hints: &[(&str, &str)] = if let Some(ip) = &app.input {
         if ip.kind == InputKind::Body {
             &[("ctrl-enter/ctrl-s", "save"), ("enter", "newline"), ("ctrl-e", "$EDITOR"), ("pgup/pgdn", "scroll"), ("esc", "cancel")]
@@ -1184,33 +1196,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &[("jk", "filter"), ("enter", "list"), ("1-5", "panels"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]
     } else if matches!(app.view_rows().get(app.list_cursor), Some(RowRef::Section(..))) {
         &[("spc/enter", "fold/unfold"), ("jk", "move"), ("/", "search"), ("?", "help"), ("q", "quit")]
-    } else if app.read_only.is_some() && writes.as_deref().is_some_and(|w| w.contains("rank")) {
-        &[
-            ("JK", "rank"),
-            ("r", "rename"),
-            ("u", "undo"),
-            ("spc", "select"),
-            ("-", "separator"),
-            ("C", "copy"),
-            ("o", "open"),
-            ("/", "search"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q", "quit"),
-        ]
     } else if app.read_only.is_some() && writes.is_some() {
-        &[
-            ("r", "rename"),
-            ("spc", "select"),
-            ("-", "separator"),
-            ("C", "copy"),
-            ("y", "copy URL"),
-            ("o", "open"),
-            ("/", "search"),
-            ("R", "refresh"),
-            ("?", "help"),
-            ("q", "quit"),
-        ]
+        &limited
     } else if app.read_only.is_some() {
         &[
             ("spc", "select"),
@@ -1265,11 +1252,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))
     } else if let Some(w) = &writes {
         // writes allowed: say so loudly when they are real
-        let synced = app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default();
+        let synced = sync_mark(app);
         let live = w.contains("LIVE");
         Span::styled(format!("{w}{synced} "), if live { fg(RED).bold() } else { fg(PEACH) })
     } else if app.read_only.is_some() {
-        let synced = app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default();
+        let synced = sync_mark(app);
         Span::styled(format!("read-only{synced} "), fg(PEACH))
     } else if app.loading {
         Span::styled("⟳ loading… ", fg(YELLOW))
@@ -1510,6 +1497,20 @@ fn draw_toast(f: &mut Frame, area: Rect, app: &App) {
     );
 }
 
+/// After the mode in the footer: with the live refresh a spinner while it runs (the
+/// state is current otherwise); without it, the age of the last load.
+fn sync_mark(app: &App) -> String {
+    const SPIN: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+    if app.poll_supported() {
+        match app.refresh_spin() {
+            Some(i) => format!(" {}", SPIN[i % SPIN.len()]),
+            None => "  ".into(), // same width: the text doesn't jump
+        }
+    } else {
+        app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default()
+    }
+}
+
 fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
     let Some(ip) = app.input.as_ref() else { return };
     let comment = ip.kind == InputKind::Comment;
@@ -1520,7 +1521,9 @@ fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
     } else if ip.kind == InputKind::NewIssue {
         (ip.input.text().lines().count().max(1) as u16 + 2).clamp(4, 16)
     } else {
-        4
+        // as high as the wrapped text (a long title stays readable as a whole)
+        let rows = wrap_rows(&ip.input.chars, (w as usize).saturating_sub(4).max(1)).len();
+        (rows as u16 + 2).clamp(4, 12)
     };
     let r = centered(area, w, h);
     // inner text width: borders (2) + left pad (1) + room for the end-of-line cursor (1)

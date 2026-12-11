@@ -118,6 +118,12 @@ impl Client {
 
     /// Set the summary of one issue. Nothing else is sent.
     async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
+        self.put_issue(key, &summary_body(summary)).await
+    }
+
+    /// `PUT /issue/{key}` with a body built by `summary_body` or `list_body` (only the
+    /// changed field).
+    async fn put_issue(&self, key: &str, body: &Value) -> Result<()> {
         if !crate::config::is_issue_key(key) {
             bail!("not an issue key: {key}");
         }
@@ -127,7 +133,7 @@ impl Client {
             .put(format!("{}{path}", self.base))
             .bearer_auth(&self.token)
             .header("Accept", "application/json")
-            .json(&summary_body(summary))
+            .json(body)
             .send()
             .await
             .with_context(|| format!("PUT {path}"))?;
@@ -158,6 +164,117 @@ struct Loaded {
     summary: String,
     /// The description as shown (markdown), to detect description edits.
     body: String,
+    /// All Fix Versions and labels (names), as loaded.
+    versions: Vec<String>,
+    labels: Vec<String>,
+}
+
+impl Loaded {
+    fn of(it: &Item) -> Self {
+        Loaded {
+            updated: it.updated_at.clone(),
+            summary: it.title.clone(),
+            body: it.body.clone(),
+            versions: it.versions.clone(),
+            labels: it.labels.iter().map(|l| l.name.clone()).collect(),
+        }
+    }
+}
+
+/// The Fix Versions after setting the milestone to `to`: versions matching
+/// `milestone_pattern` (all, without a pattern) are replaced, and so are their paired
+/// versions (`companion`); `to` and its paired version are added; other versions stay.
+/// `known`: the project's version names. A version that doesn't exist is an error:
+/// lazysift never creates versions.
+pub fn versions_after(cfg: &JiraConfig, known: &[String], current: &[String], to: Option<&str>) -> Result<Vec<String>, String> {
+    let pattern = cfg.fields.milestone_pattern.as_deref().and_then(|p| regex::Regex::new(p).ok());
+    let is_milestone = |v: &str| pattern.as_ref().is_none_or(|r| r.is_match(v));
+    let companion = |v: &str| -> Option<String> {
+        let c = cfg.fields.companion.as_ref()?;
+        let re = regex::Regex::new(&c.pattern).ok()?;
+        re.is_match(v).then(|| re.replace(v, c.set.as_str()).into_owned())
+    };
+    if let Some(t) = to {
+        if !is_milestone(t) {
+            return Err(format!("{t} is not a milestone version (jira.fields.milestone_pattern)"));
+        }
+    }
+    let removed: Vec<&String> = current.iter().filter(|v| is_milestone(v) && Some(v.as_str()) != to).collect();
+    let gone: Vec<String> = removed.iter().filter_map(|v| companion(v)).collect();
+    let mut out: Vec<String> = current.iter().filter(|v| !removed.contains(v) && !gone.contains(v)).cloned().collect();
+    for v in to.map(String::from).into_iter().chain(to.and_then(companion)) {
+        if !known.contains(&v) {
+            return Err(format!("version {v} doesn't exist in Jira (lazysift doesn't create versions)"));
+        }
+        if !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    Ok(out)
+}
+
+/// The list fields lazysift can write: Fix Versions (by name) and labels.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum ListField {
+    Versions,
+    Labels,
+}
+
+impl ListField {
+    fn jira(self) -> &'static str {
+        match self {
+            ListField::Versions => "fixVersions",
+            ListField::Labels => "labels",
+        }
+    }
+    /// The name on the `[jira.writes] fields` allowlist.
+    fn allowlist(self) -> &'static str {
+        match self {
+            ListField::Versions => "milestone",
+            ListField::Labels => "labels",
+        }
+    }
+    fn wrap(self, v: &str) -> Value {
+        match self {
+            ListField::Versions => serde_json::json!({ "name": v }),
+            ListField::Labels => serde_json::json!(v),
+        }
+    }
+    /// The names in an issue's `fields`.
+    fn names(self, f: &Value) -> Vec<String> {
+        let list = f[self.jira()].as_array().cloned().unwrap_or_default();
+        match self {
+            ListField::Versions => list.iter().filter_map(|v| str_of(&v["name"])).collect(),
+            ListField::Labels => list.iter().filter_map(str_of).collect(),
+        }
+    }
+}
+
+/// `old` with `remove` taken out and `add` appended (each once, order kept).
+fn list_after(old: &[String], add: &[String], remove: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = old.iter().filter(|v| !remove.contains(v)).cloned().collect();
+    for a in add {
+        if !out.contains(a) {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+/// The JSON of a list write: Jira's `update` verbs add and remove single values, so
+/// values others set meanwhile stay; never the whole field.
+fn list_body(field: ListField, old: &[String], new: &[String]) -> Value {
+    let mut ops: Vec<Value> =
+        old.iter().filter(|v| !new.contains(v)).map(|v| serde_json::json!({ "remove": field.wrap(v) })).collect();
+    ops.extend(new.iter().filter(|v| !old.contains(v)).map(|v| serde_json::json!({ "add": field.wrap(v) })));
+    serde_json::json!({ "update": { field.jira(): ops } })
+}
+
+/// Sorted copy, to compare lists regardless of order.
+fn sorted(v: &[String]) -> Vec<String> {
+    let mut v = v.to_vec();
+    v.sort();
+    v
 }
 
 /// The scope search for one issue (`key = X AND (scope)`) must find exactly that issue,
@@ -398,8 +515,101 @@ impl Jira {
         let _ = journal(&self.journal, entry("verified"));
         self.loaded.lock().unwrap().insert(
             key.to_string(),
-            Loaded { updated: str_of(&v["fields"]["updated"]).unwrap_or_default(), summary: got, body: before.body },
+            Loaded { updated: str_of(&v["fields"]["updated"]).unwrap_or_default(), summary: got, ..before },
         );
+        Ok(())
+    }
+
+    /// Tests: pretend a load found these versions (and no board).
+    #[cfg(test)]
+    pub fn with_versions(self, names: &[&str]) -> Self {
+        let list: Vec<Value> = names.iter().enumerate().map(|(i, n)| serde_json::json!({ "id": i.to_string(), "name": n })).collect();
+        *self.meta.lock().unwrap() =
+            Some(Meta { viewer: String::new(), board: None, priorities: Value::Null, versions: vec![("PROJ".into(), Value::Array(list))] });
+        self
+    }
+
+    /// The project's version names (from the last full load).
+    fn known_versions(&self) -> Vec<String> {
+        let meta = self.meta.lock().unwrap();
+        let Some(m) = meta.as_ref() else { return vec![] };
+        m.versions.iter().flat_map(|(_, a)| a.as_array().cloned().unwrap_or_default()).filter_map(|v| str_of(&v["name"])).collect()
+    }
+
+    /// Fix Versions or labels of one issue: same guards as the title; sends only the
+    /// values to add and remove; reads the field back to verify.
+    async fn write_list(&self, key: &str, field: ListField, add: &[String], remove: &[String]) -> Result<()> {
+        self.allowed(key, field.allowlist()).map_err(|e| anyhow!(e))?;
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        match field {
+            ListField::Versions => {
+                let known = self.known_versions();
+                if let Some(v) = add.iter().find(|v| !known.contains(v)) {
+                    bail!("version {v} doesn't exist in Jira (lazysift doesn't create versions); nothing sent");
+                }
+            }
+            ListField::Labels => {
+                if let Some(l) = add.iter().find(|l| l.is_empty() || l.chars().any(char::is_whitespace)) {
+                    bail!("\"{l}\" is not a Jira label (no spaces); nothing sent");
+                }
+            }
+        }
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        let old = match field {
+            ListField::Versions => before.versions.clone(),
+            ListField::Labels => before.labels.clone(),
+        };
+        let new = list_after(&old, add, remove);
+        if sorted(&new) == sorted(&old) {
+            return Ok(()); // nothing changed
+        }
+        let now = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[
+                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
+                    ("maxResults", "2".into()),
+                    ("fields", "summary,updated".into()),
+                ],
+            )
+            .await?;
+        still_as_loaded(key, &before, &now)?;
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let body = list_body(field, &old, &new);
+        let request = serde_json::json!({ "method": "PUT", "path": format!("/rest/api/2/issue/{key}"), "body": body });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": field.jira(),
+                "old": old, "new": new, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would set {} of {key} to {} (not sent; see {})", field.jira(), new.join(", "), self.journal.display());
+        }
+        if let Err(e) = self.client.put_issue(key, &body).await {
+            let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+            return Err(e);
+        }
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", format!("{},updated", field.jira()))]).await?;
+        let got = field.names(&v["fields"]);
+        if sorted(&got) != sorted(&new) {
+            let _ = journal(&self.journal, entry(&format!("sent, but Jira shows {got:?}")));
+            bail!("{key}: Jira shows different {} after the change; reloading", field.jira());
+        }
+        let _ = journal(&self.journal, entry("verified"));
+        let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
+        let after = match field {
+            ListField::Versions => Loaded { updated, versions: got, ..before },
+            ListField::Labels => Loaded { updated, labels: got, ..before },
+        };
+        self.loaded.lock().unwrap().insert(key.to_string(), after);
         Ok(())
     }
 
@@ -506,7 +716,7 @@ impl Jira {
         let mut l = self.loaded.lock().unwrap();
         l.clear();
         for it in &p.items {
-            l.insert(it.id.clone(), Loaded { updated: it.updated_at.clone(), summary: it.title.clone(), body: it.body.clone() });
+            l.insert(it.id.clone(), Loaded::of(it));
         }
     }
 
@@ -552,8 +762,11 @@ impl Backend for Jira {
     fn merged(&self, items: &[Item]) {
         let mut l = self.loaded.lock().unwrap();
         for it in items {
-            l.insert(it.id.clone(), Loaded { updated: it.updated_at.clone(), summary: it.title.clone(), body: it.body.clone() });
+            l.insert(it.id.clone(), Loaded::of(it));
         }
+    }
+    fn versions_after(&self, _content_id: &str, current: &[String], to: Option<&str>) -> Result<Option<Vec<String>>, String> {
+        versions_after(&self.cfg, &self.known_versions(), current, to).map(Some)
     }
     fn write_mode(&self) -> Option<String> {
         let w = &self.cfg.writes;
@@ -576,6 +789,9 @@ impl Backend for Jira {
             match op {
                 RemoteOp::UpdateText { content_id, title, body, .. } => self.write_title(content_id, title, body).await,
                 RemoteOp::Move { item_id, after_id, before_id, .. } => self.write_rank(item_id, after_id.as_deref(), before_id.as_deref()).await,
+                RemoteOp::SetVersions { content_id, add, remove } => self.write_list(content_id, ListField::Versions, add, remove).await,
+                RemoteOp::AddLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, label_ids, &[]).await,
+                RemoteOp::RemoveLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, &[], label_ids).await,
                 _ => Err(anyhow!(LIMITED)),
             }
         })
@@ -1085,6 +1301,59 @@ mod tests {
         assert_eq!(j.writes.load(Ordering::SeqCst), 0, "refusals don't count");
     }
 
+    /// Setting the milestone replaces only versions matching the pattern, and their
+    /// paired versions; other versions stay. Two made-up schemes per project.
+    #[test]
+    fn versions_after_with_pattern_and_companion() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // project 1: releases "2026.REL07.1", paired "R26.07"
+        let mut c = cfg(None, Some(r"^\d{4}\.REL\d{2}\.\d+$"));
+        c.fields.companion = Some(Companion { pattern: r"^\d{2}(\d{2})\.REL(\d{2})\.\d+$".into(), set: "R$1.$2".into() });
+        let known = s(&["2026.REL07.1", "2026.REL08.1", "R26.07", "R26.08", "Legacy"]);
+        let after = |cur: &[&str], to: Option<&str>| versions_after(&c, &known, &s(cur), to);
+        assert_eq!(after(&["2026.REL07.1", "R26.07", "Legacy"], Some("2026.REL08.1")).unwrap(), s(&["Legacy", "2026.REL08.1", "R26.08"]));
+        assert_eq!(after(&[], Some("2026.REL07.1")).unwrap(), s(&["2026.REL07.1", "R26.07"]));
+        assert_eq!(after(&["2026.REL07.1", "R26.07", "Legacy"], None).unwrap(), s(&["Legacy"]));
+        // a paired version set by hand without its release stays
+        assert_eq!(after(&["R26.08"], Some("2026.REL07.1")).unwrap(), s(&["R26.08", "2026.REL07.1", "R26.07"]));
+        // same milestone: unchanged
+        assert_eq!(after(&["2026.REL07.1", "R26.07"], Some("2026.REL07.1")).unwrap(), s(&["2026.REL07.1", "R26.07"]));
+        assert!(after(&[], Some("2026.REL09.1")).unwrap_err().contains("doesn't exist"));
+        assert!(after(&[], Some("Legacy")).unwrap_err().contains("not a milestone version"));
+        // paired version missing in Jira: refused, nothing half-done
+        let few = s(&["2026.REL07.1"]);
+        assert!(versions_after(&c, &few, &[], Some("2026.REL07.1")).unwrap_err().contains("R26.07"));
+        // project 2: no pattern, no companion: every version is a milestone
+        let mut c2 = cfg(None, None);
+        c2.fields.companion = None;
+        let known2 = s(&["v1", "v2"]);
+        assert_eq!(versions_after(&c2, &known2, &s(&["v1", "v2"]), Some("v2")).unwrap(), s(&["v2"]));
+    }
+
+    /// List writes send only add/remove verbs; refusals happen before anything is sent.
+    #[test]
+    fn list_body_and_refusals() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            list_body(ListField::Versions, &s(&["A", "B"]), &s(&["B", "C"])).to_string(),
+            r#"{"update":{"fixVersions":[{"remove":{"name":"A"}},{"add":{"name":"C"}}]}}"#
+        );
+        assert_eq!(list_body(ListField::Labels, &s(&["x"]), &s(&["x", "y"])).to_string(), r#"{"update":{"labels":[{"add":"y"}]}}"#);
+        assert_eq!(list_after(&s(&["a", "b"]), &s(&["c", "a"]), &s(&["b"])), s(&["a", "c"]));
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["milestone".into(), "labels".into()];
+        let j = Jira::new(c, "t".into()).with_versions(&["v1"]);
+        let err = |op: RemoteOp| rt().block_on(j.execute(&op)).unwrap_err().to_string();
+        let ver = |key: &str, add: &[&str]| RemoteOp::SetVersions { content_id: key.into(), add: s(add), remove: vec![] };
+        let lab = |key: &str, add: &[&str]| RemoteOp::AddLabels { content_id: key.into(), label_ids: s(add) };
+        assert!(err(ver("PROJ-3", &["v1"])).contains("allowlist"));
+        assert!(err(ver("PROJ-2", &["v9"])).contains("doesn't exist"));
+        assert!(err(lab("PROJ-2", &["two words"])).contains("not a Jira label"));
+        assert!(err(lab("PROJ-2", &["ok"])).contains("not loaded"));
+        assert!(err(ver("PROJ-2", &["v1"])).contains("not loaded"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
+    }
+
     /// Rank writes: the JSON names one issue and one neighbour; refusals happen before
     /// anything is sent.
     #[test]
@@ -1128,7 +1397,7 @@ mod tests {
     /// Changed in Jira since loading, or outside the scope: refused.
     #[test]
     fn changed_or_out_of_scope_is_refused() {
-        let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new() };
+        let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new(), versions: vec![], labels: vec![] };
         let hit = |key: &str, updated: &str, summary: &str| {
             serde_json::json!({ "issues": [ { "key": key, "fields": { "updated": updated, "summary": summary } } ] })
         };

@@ -71,6 +71,9 @@ pub enum Change {
     Status { item: String, to: Option<String> },
     Size { item: String, to: Option<String> },
     Milestone { item: String, to: Option<String> },
+    /// The milestone as one of several versions (Jira Fix Versions): the milestone shown
+    /// and the complete version list. Built from `Milestone` by `expand_versions`.
+    Versions { item: String, milestone: Option<String>, to: Vec<String> },
     IssueType { item: String, to: Option<String> },
     Labels { item: String, to: Vec<String> },
     /// Close (with reason) or reopen an issue / PR.
@@ -187,6 +190,8 @@ pub const CONFIRM_OVER: usize = 3;
 /// Rows changed from outside light up this long.
 pub const REMOTE_FLASH: Duration = Duration::from_millis(2000);
 /// Incremental refresh: changed issues every POLL_EVERY, all keys every KEYS_EVERY.
+/// The refresh spinner shows at least this long.
+const SPIN_MIN: Duration = Duration::from_millis(800);
 pub const POLL_EVERY: Duration = Duration::from_secs(10);
 pub const KEYS_EVERY: Duration = Duration::from_secs(120);
 
@@ -668,6 +673,10 @@ impl App {
             // Only the allowed writes pass (checked before the local change; a safety net).
             let allowed = match &op {
                 RemoteOp::UpdateText { content_id, .. } => self.backend.check_write(content_id, "title").is_ok(),
+                RemoteOp::SetVersions { content_id, .. } => self.backend.check_write(content_id, "milestone").is_ok(),
+                RemoteOp::AddLabels { content_id, .. } | RemoteOp::RemoveLabels { content_id, .. } => {
+                    self.backend.check_write(content_id, "labels").is_ok()
+                }
                 RemoteOp::Move { item_id, .. } => {
                     // the allowlist holds content ids (Jira: the issue key)
                     let cid = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == item_id)).and_then(|i| i.content_id.clone());
@@ -835,8 +844,20 @@ impl App {
         }
     }
 
+    /// Does the tracker have the live refresh (Jira)?
+    pub fn poll_supported(&self) -> bool {
+        self.poll_supported
+    }
+
+    /// Frame of the refresh spinner while a refresh runs (shown at least `SPIN_MIN`, so
+    /// a quick one is visible), else None.
+    pub fn refresh_spin(&self) -> Option<usize> {
+        let t = self.last_poll_try?.elapsed();
+        (self.poll_running || t < SPIN_MIN).then(|| (t.as_millis() / 80) as usize)
+    }
+
     pub fn animating(&self) -> bool {
-        self.anim.as_ref().is_some_and(|a| a.start.elapsed() < ANIM_DURATION + LAND_FADE)
+        self.refresh_spin().is_some() || self.anim.as_ref().is_some_and(|a| a.start.elapsed() < ANIM_DURATION + LAND_FADE)
             || self.flash_t().is_some()
             || self.remote_flash.values().any(|t| t.elapsed() < REMOTE_FLASH)
     }
@@ -1683,6 +1704,7 @@ impl App {
                     Change::Status { item, .. }
                     | Change::Size { item, .. }
                     | Change::Milestone { item, .. }
+                    | Change::Versions { item, .. }
                     | Change::IssueType { item, .. }
                     | Change::Labels { item, .. }
                     | Change::Closed { item, .. }
@@ -1919,7 +1941,34 @@ impl App {
 
     // ───────────────────────── changes ─────────────────────────
 
+    /// Milestone changes on trackers where the milestone is one of several versions
+    /// become `Versions` changes with the complete new list (e.g. with a paired version).
+    fn expand_versions(&self, changes: Vec<Change>) -> Result<Vec<Change>, String> {
+        let Some(p) = self.project.as_ref() else { return Ok(changes) };
+        let mut out = Vec::with_capacity(changes.len());
+        for c in changes {
+            if let Change::Milestone { item, to } = &c {
+                if let Some(it) = p.items.iter().find(|i| &i.id == item) {
+                    let cid = it.content_id.clone().unwrap_or_default();
+                    if let Some(list) = self.backend.versions_after(&cid, &it.versions, to.as_deref())? {
+                        out.push(Change::Versions { item: item.clone(), milestone: to.clone(), to: list });
+                        continue;
+                    }
+                }
+            }
+            out.push(c);
+        }
+        Ok(out)
+    }
+
     fn apply_group(&mut self, changes: Vec<Change>, record_undo: bool) -> usize {
+        let changes = match self.expand_versions(changes) {
+            Ok(c) => c,
+            Err(e) => {
+                self.info(e);
+                return 0;
+            }
+        };
         if self.read_only.is_some() {
             if let Err(e) = self.limited_writes_ok(&changes) {
                 self.info(e);
@@ -1951,6 +2000,7 @@ impl App {
             .filter_map(|c| match c {
                 Change::Status { item, .. }
                 | Change::Milestone { item, .. }
+                | Change::Versions { item, .. }
                 | Change::IssueType { item, .. }
                 | Change::Labels { item, .. }
                 | Change::Closed { item, .. } => Some(item.clone()),
@@ -3359,7 +3409,7 @@ impl App {
         let num = it.number.map(|n| format!("#{n}")).unwrap_or_default();
         match ip.kind {
             InputKind::Rename => {
-                if text.is_empty() || text == it.title {
+                if text.is_empty() || text == it.title.trim() {
                     return;
                 }
                 let body = it.body.clone();
@@ -3645,7 +3695,17 @@ impl App {
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         if let Some(why) = self.read_only {
             let rename = k.code == KeyCode::Char('r') && k.modifiers.is_empty() && self.focused_sep().is_none();
-            if rename {
+            let plain = !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            let field = match k.code {
+                KeyCode::Char('m' | 'M' | '<' | '>') if plain => Some("milestone"),
+                KeyCode::Char('t') if plain => Some("labels"),
+                _ => None,
+            };
+            if let Some(field) = field {
+                if let Err(e) = self.may_write(field) {
+                    return self.info(e);
+                }
+            } else if rename {
                 if let Err(e) = self.may_write_title() {
                     return self.info(e);
                 }
@@ -3722,9 +3782,14 @@ impl App {
                     }
                     self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
                 }
-                Change::Move { item, .. } => {
+                Change::Move { item, .. } | Change::Versions { item, .. } | Change::Labels { item, .. } => {
                     let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
-                    self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "rank")?;
+                    let field = match c {
+                        Change::Move { .. } => "rank",
+                        Change::Versions { .. } => "milestone",
+                        _ => "labels",
+                    };
+                    self.backend.check_write(it.content_id.as_deref().unwrap_or(""), field)?;
                 }
                 _ => return Err(self.read_only.unwrap_or(crate::jira::READ_ONLY).into()),
             }
@@ -3735,6 +3800,11 @@ impl App {
     /// Read-only backend with allowed writes: may the issues a move would take (the
     /// selection, else the focused issue) be ranked?
     fn may_rank(&self) -> Result<(), String> {
+        self.may_write("rank")
+    }
+
+    /// May `field` of the target issues (the selection, else the focused issue) change?
+    fn may_write(&self, field: &str) -> Result<(), String> {
         let p = self.project.as_ref().ok_or("not loaded")?;
         let ids: Vec<String> = if self.selected.is_empty() { self.focused_id().into_iter().collect() } else { self.selected.iter().cloned().collect() };
         if ids.is_empty() {
@@ -3742,7 +3812,7 @@ impl App {
         }
         for id in ids {
             let it = p.items.iter().find(|i| i.id == id).ok_or("issue vanished")?;
-            self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "rank")?;
+            self.backend.check_write(it.content_id.as_deref().unwrap_or(""), field)?;
         }
         Ok(())
     }
@@ -3753,7 +3823,12 @@ impl App {
         for c in changes {
             let id = match c {
                 Change::Text { item, .. } | Change::Move { item, .. } => item,
-                Change::Status { item, .. } | Change::Milestone { item, .. } | Change::IssueType { item, .. } | Change::Labels { item, .. } | Change::Closed { item, .. } => item,
+                Change::Status { item, .. }
+                | Change::Milestone { item, .. }
+                | Change::Versions { item, .. }
+                | Change::IssueType { item, .. }
+                | Change::Labels { item, .. }
+                | Change::Closed { item, .. } => item,
                 _ => continue,
             };
             let shown = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == id)).map(|i| i.display_id()).unwrap_or_else(|| id.clone());
@@ -4055,6 +4130,24 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
                 Change::Milestone { item, to: old },
                 vec![RemoteOp::SetMilestone { content_id: cid, is_pr, milestone_id }],
             )))
+        }
+        Change::Versions { item, milestone, to } => {
+            let i = idx_of(p, &item)?;
+            let it = &p.items[i];
+            if it.milestone == milestone && it.versions == to {
+                return Ok(None);
+            }
+            let cid = it.content_id.clone().ok_or("drafts have no versions")?;
+            let add: Vec<String> = to.iter().filter(|v| !it.versions.contains(v)).cloned().collect();
+            let remove: Vec<String> = it.versions.iter().filter(|v| !to.contains(v)).cloned().collect();
+            let old_milestone = std::mem::replace(&mut p.items[i].milestone, milestone);
+            let old = std::mem::replace(&mut p.items[i].versions, to);
+            let ops = if add.is_empty() && remove.is_empty() {
+                vec![]
+            } else {
+                vec![RemoteOp::SetVersions { content_id: cid, add, remove }]
+            };
+            Ok(Some((Change::Versions { item, milestone: old_milestone, to: old }, ops)))
         }
         Change::IssueType { item, to } => {
             let i = idx_of(p, &item)?;
@@ -4480,6 +4573,14 @@ mod tests {
         let t = std::time::Instant::now();
         let p = _rt_block(backend.load()).unwrap();
         println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        // milestones: each one with its paired version (or refused)
+        let ms = p.milestones();
+        let refused: Vec<String> = ms.iter().filter_map(|(m, _)| backend.versions_after("", &[], Some(m)).err()).collect();
+        println!("milestones: {}, settable: {}, refused: {refused:?}", ms.len(), ms.len() - refused.len());
+        if let Some(it) = p.items.iter().find(|i| i.versions.len() > 1) {
+            let next = ms.iter().rev().find(|(m, _)| Some(m) != it.milestone.as_ref()).map(|(m, _)| m.as_str());
+            println!("example: {:?} → {next:?} gives {:?}", it.versions, backend.versions_after("", &it.versions, next));
+        }
         // rank values: loaded for every issue, and their string order is Jira's order
         let ranks: Vec<&str> = p.items.iter().filter_map(|i| i.rank.as_deref()).collect();
         println!("rank values: {} of {}, sorted: {}", ranks.len(), p.items.len(), ranks.windows(2).all(|w| w[0] <= w[1]));
@@ -4868,6 +4969,99 @@ mod tests {
         a.on_key(k('r'));
         assert!(a.input.is_none(), "title is not on the field allowlist");
         assert!(sent_ops().is_empty());
+    }
+
+    /// Jira with milestone and label writes: the milestone replaces the release version
+    /// and its paired version (other versions stay), undo restores the exact list, and
+    /// issues off the allowlist are refused before anything changes.
+    #[test]
+    fn milestone_and_label_writes() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D"]);
+        let keys = ["PROJ-1", "PROJ-2", "PROJ-3", "PROJ-4"];
+        let mut fields = crate::config::JiraFields::default();
+        fields.milestone_pattern = Some(r"^\d{4}\.REL\d{2}\.\d+$".into());
+        fields.companion = Some(crate::config::Companion { pattern: r"^\d{2}(\d{2})\.REL(\d{2})\.\d+$".into(), set: "R$1.$2".into() });
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields,
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: keys[..3].iter().map(|k| k.to_string()).collect(), // not PROJ-4
+                fields: vec!["milestone".into(), "labels".into()],
+                per_minute: 100,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into()).with_versions(&["2026.REL07.1", "2026.REL08.1", "R26.07", "R26.08", "Legacy"]);
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        let p = a.project.as_mut().unwrap();
+        p.repos[0].milestones = ["2026.REL07.1", "2026.REL08.1"]
+            .iter()
+            .map(|t| crate::model::Milestone { id: t.to_string(), title: t.to_string(), open: true, number: 0 })
+            .collect();
+        p.repos[0].labels = vec![crate::model::LabelDef { id: "Design".into(), name: "Design".into(), color: String::new() }];
+        for (it, key) in p.items.iter_mut().zip(keys) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+            it.milestone = Some("2026.REL07.1".into());
+            it.versions = vec!["2026.REL07.1".into(), "R26.07".into(), "Legacy".into()];
+        }
+        a.focus = Focus::List;
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let versions = |a: &App, id: &str| {
+            let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap();
+            (it.milestone.clone().unwrap_or_default(), it.versions.join(" "))
+        };
+        // next milestone: release and paired version replaced, "Legacy" stays
+        focus(&mut a, "A");
+        a.on_key(k('M'));
+        assert_eq!(versions(&a, "A"), ("2026.REL08.1".into(), "Legacy 2026.REL08.1 R26.08".into()));
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].contains("SetVersions") && ops[0].contains(r#"add: ["2026.REL08.1", "R26.08"]"#), "{ops:?}");
+        assert!(ops[0].contains(r#"remove: ["2026.REL07.1", "R26.07"]"#), "{ops:?}");
+        // undo: the exact list again
+        a.on_key(k('u'));
+        assert_eq!(versions(&a, "A"), ("2026.REL07.1".into(), "2026.REL07.1 R26.07 Legacy".into()));
+        assert_eq!(sent_ops().len(), 1);
+        // labels
+        assert!(a.apply_group(vec![Change::Labels { item: "B".into(), to: vec!["Design".into()] }], true) > 0);
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains("AddLabels"), "{ops:?}");
+        // not allowlisted: refused before anything changes
+        focus(&mut a, "D");
+        for c in ['M', 'm', 't'] {
+            a.on_key(k(c));
+            assert!(a.popup.is_none());
+            assert!(a.message.as_ref().unwrap().0.contains("PROJ-4"));
+        }
+        assert_eq!(versions(&a, "D"), ("2026.REL07.1".into(), "2026.REL07.1 R26.07 Legacy".into()));
+        // title is not on the field allowlist
+        focus(&mut a, "A");
+        a.on_key(k('r'));
+        assert!(a.input.is_none());
+        assert!(sent_ops().is_empty());
+    }
+
+    /// A long title in the rename box is shown whole (the box grows), not just its end.
+    #[test]
+    fn rename_box_shows_a_long_title_whole() {
+        let (mut a, _rt) = app(&["A"]);
+        let long = "Browser back or leaving a configuration while it loads lets it keep loading in the background, duplicates configurations, and leaves sessions open";
+        a.project.as_mut().unwrap().items[0].title = long.into();
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('r')));
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let screen: String = (0..30u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains(" Browser back or"), "the start is visible");
+        assert!(screen.contains("sessions open"), "the end is visible");
     }
 
     /// Jira with title writes enabled: `r` works on allowlisted issues only, every other
