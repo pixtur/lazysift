@@ -696,6 +696,17 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         let bg = if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) };
         f.buffer_mut().set_style(Rect { y, height: 1, ..table_area }, Style::default().bg(bg));
     }
+    // Rows changed from outside (another person, another tool): a fading glow.
+    if let Some(p) = app.project.as_ref() {
+        for k in app.list_offset..(app.list_offset + table_area.height as usize).min(vis.len()) {
+            let (RowRef::Item(i) | RowRef::Extra(i)) = vis[k] else { continue };
+            if let Some(t) = app.remote_flash_t(&p.items[i].id) {
+                let glow = (1.0 - t).powi(2) * 0.45;
+                let y = table_area.y + (k - app.list_offset) as u16;
+                f.buffer_mut().set_style(Rect { y, height: 1, ..table_area }, Style::default().bg(blend(SAPPHIRE, BASE, glow)));
+            }
+        }
+    }
     // Gliding items: ease-out from old to new screen row.
     if let Some(t) = anim_t {
         let e = 1.0 - (1.0 - t).powi(3);
@@ -1227,7 +1238,14 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 
-    let right = if app.loading {
+    let right = if let Some(t) = app.offline_since {
+        // no connection: say so first, with how long already
+        let s = t.elapsed().as_secs();
+        let since = if s < 60 { format!("{s}s") } else { format!("{}m", s / 60) };
+        Span::styled(format!("⚠ offline · {since} "), fg(RED).bold())
+    } else if app.sync_error {
+        Span::styled("⚠ sync error ", fg(PEACH).bold())
+    } else if app.loading {
         Span::styled("⟳ loading… ", fg(YELLOW))
     } else if app.read_only.is_some() && app.pending > 0 {
         Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))

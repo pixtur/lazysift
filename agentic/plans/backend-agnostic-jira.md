@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 done**, accepted · **Stage 1 built** (title writes, off and dry-run by default) · next: the user tests it on one test ticket · last updated 2026-12-11
+Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live on one test ticket) · next: Stage 2 (Rank) after the user's go · last updated 2026-12-11
 
 ## Goal
 
@@ -140,6 +140,24 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 - [ ] Later, if wanted: image previews (kitty graphics / Sixel, block fallback), or first a
       key that opens an issue's attachments.
 
+### Incremental refresh (read-only, done 2026-12-11)
+
+- [x] `Backend::poll(minutes, keys)` (Jira only): `(scope) AND updated >= -Nm` every 10 s
+      (window = since the last success + margin), the keys of the whole scope every 2 min.
+      Measured on the first target: ~2 KB / 0.1 s per poll when nothing changed, the key
+      list ~230 KB / 0.2 s; a full load ~2.8 MB / 1.3 s.
+- [x] Merged in place (order and cursor stay); new or vanished issues, more than 100
+      changes, or a pause of over 10 min → full reload. Nothing merges while own changes
+      are in flight. The write guard learns a remote version only once it is merged
+      (`Backend::merged`).
+- [x] Rows that differ from what was shown flash (sapphire, 2 s), after a poll, a full
+      reload, and at startup. Own changes don't flash (compared by visible fields, not `updated`).
+- [x] Footer: `⚠ offline · 2m` for connection errors (reqwest "error sending request", DNS,
+      timeouts), `⚠ sync error` for error answers; cleared by the next success. While
+      offline the 10 s poll keeps trying.
+- [ ] Open: does a rank change on the board update `updated`? If not, reorders by
+      others show up only with the full reload (every 5 min).
+
 ### Stage 1: the first write, the title of one allowlisted issue
 
 - [x] Write guards: `[jira.writes]` (only in `.lazysift.local.toml`, an error in the shared
@@ -156,8 +174,9 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       the client's only write), then the issue is read back and verified.
 - [x] Confirmation for actions on many issues: not reachable (a rename touches one issue);
       required from Stage 2 (rank moves of a selection).
-- [ ] Tested by the user on one test ticket created by hand: first with `dry_run = true`,
-      then live.
+- [x] Tested by the user on one test ticket (2026-12-11): dry run (journal entry, nothing
+      sent, `updated` unchanged), then live (title changed, journal `sending` + `verified`,
+      only `summary` in the request, description untouched).
 
 ### Stage 2: Rank
 

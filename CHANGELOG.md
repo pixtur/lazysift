@@ -20,6 +20,12 @@ All notable changes to lazysift. The format follows
   people (`[people]`).
 - Search also covers descriptions, highlights matches in the titles and shows the
   number of matches.
+- The footer shows `⚠ offline` (with how long) when the tracker can't be reached, and
+  `⚠ sync error` when it answers with an error.
+- Changes from outside light up briefly in the list (after a refresh, and at startup for
+  changes since the last session).
+- Jira: incremental refresh every 10 seconds (only issues changed in the last minutes,
+  merged in place; a key check every 2 minutes notices issues that came or went).
 - Jira: changing the **title** of allowlisted issues (`r`), off by default and only
   possible from `.lazysift.local.toml` (`[jira.writes]`). Dry run by default; checks scope
   and remote changes before sending, keeps a journal, sends only the title and verifies it;

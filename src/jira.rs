@@ -13,7 +13,7 @@
 //! comes from the config file (rule 6 in CLAUDE.md). Defaults come from Jira's own
 //! metadata: the board's column order, status categories, priority order.
 
-use crate::backend::{Backend, BoxFut, Created, RemoteOp};
+use crate::backend::{Backend, BoxFut, Created, Delta, RemoteOp};
 use crate::config::JiraConfig;
 use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
@@ -171,6 +171,31 @@ pub struct Jira {
     /// Writes in this session (dry runs included).
     writes: AtomicUsize,
     journal: std::path::PathBuf,
+    /// Metadata of the last full load, to map issues of an incremental refresh.
+    meta: Mutex<Option<Meta>>,
+}
+
+/// The non-issue answers of a full load.
+#[derive(Clone)]
+struct Meta {
+    viewer: String,
+    board: Option<Value>,
+    priorities: Value,
+    versions: Vec<(String, Value)>,
+}
+
+/// Issue fields lazysift loads.
+fn issue_fields(cfg: &JiraConfig) -> String {
+    let mut fields = ["summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority", "updated", "created", "description"].join(",");
+    if let Some(size) = &cfg.fields.size {
+        fields = format!("{fields},{size}");
+    }
+    fields
+}
+
+/// JQL of an incremental refresh: the scope, changed in the last `minutes` minutes.
+fn changed_jql(scope: &str, minutes: u32) -> String {
+    format!("({scope}) AND updated >= -{minutes}m")
 }
 
 impl Jira {
@@ -181,6 +206,7 @@ impl Jira {
             loaded: Mutex::new(HashMap::new()),
             writes: AtomicUsize::new(0),
             journal: journal_path(),
+            meta: Mutex::new(None),
         }
     }
 
@@ -281,14 +307,7 @@ impl Jira {
             None => "Rank".into(),
         };
         let jql = format!("({}) ORDER BY {order} ASC", self.cfg.scope);
-        let mut fields = vec![
-            "summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority",
-            "updated", "created", "description",
-        ]
-        .join(",");
-        if let Some(size) = &self.cfg.fields.size {
-            fields = format!("{fields},{size}");
-        }
+        let fields = issue_fields(&self.cfg);
         let mut issues: Vec<Value> = Vec::new();
         loop {
             let page = c
@@ -320,18 +339,51 @@ impl Jira {
         for k in keys {
             versions.push((k.clone(), c.get(&format!("/rest/api/2/project/{k}/versions"), &[]).await?));
         }
-        let p = build_project(
-            &self.cfg,
-            &Inputs {
-                viewer: myself["displayName"].as_str().unwrap_or("me").to_string(),
-                board: board.as_ref(),
-                priorities: &priorities,
-                issues: &issues,
-                versions: &versions,
-            },
-        );
+        let meta = Meta { viewer: myself["displayName"].as_str().unwrap_or("me").to_string(), board, priorities, versions };
+        let p = build_project(&self.cfg, &meta.inputs(&issues));
         self.remember(&p);
+        *self.meta.lock().unwrap() = Some(meta);
         Ok(p)
+    }
+
+    /// Incremental refresh (read-only): changed issues, and optionally all keys in scope.
+    async fn poll_changes(&self, minutes: u32, keys: bool) -> Result<Option<Delta>> {
+        let Some(meta) = self.meta.lock().unwrap().clone() else { return Ok(None) };
+        let c = &self.client;
+        let page = c
+            .get(
+                "/rest/api/2/search",
+                &[
+                    ("jql", changed_jql(&self.cfg.scope, minutes)),
+                    ("maxResults", "100".into()),
+                    ("fields", issue_fields(&self.cfg)),
+                ],
+            )
+            .await?;
+        let issues = page["issues"].as_array().cloned().unwrap_or_default();
+        let mut delta = Delta { too_many: page["total"].as_u64().unwrap_or(0) as usize > issues.len(), ..Default::default() };
+        delta.changed = build_project(&self.cfg, &meta.inputs(&issues)).items;
+        if keys {
+            let jql = format!("({})", self.cfg.scope);
+            let mut all = Vec::new();
+            loop {
+                let page = c
+                    .get(
+                        "/rest/api/2/search",
+                        &[("jql", jql.clone()), ("startAt", all.len().to_string()), ("maxResults", "1000".into()), ("fields", "updated".into())],
+                    )
+                    .await?;
+                let got: Vec<String> = page["issues"].as_array().into_iter().flatten().filter_map(|i| str_of(&i["key"])).collect();
+                let total = page["total"].as_u64().unwrap_or(0) as usize;
+                let n = got.len();
+                all.extend(got);
+                if n == 0 || all.len() >= total {
+                    break;
+                }
+            }
+            delta.keys = Some(all);
+        }
+        Ok(Some(delta))
     }
 
     /// Remember what was loaded: writes compare against it.
@@ -379,6 +431,15 @@ impl Backend for Jira {
     fn writes_per_minute(&self) -> Option<usize> {
         self.cfg.writes.enabled.then_some(self.cfg.writes.per_minute)
     }
+    fn poll(&self, minutes: u32, keys: bool) -> BoxFut<'_, Option<Delta>> {
+        Box::pin(self.poll_changes(minutes, keys))
+    }
+    fn merged(&self, items: &[Item]) {
+        let mut l = self.loaded.lock().unwrap();
+        for it in items {
+            l.insert(it.id.clone(), Loaded { updated: it.updated_at.clone(), summary: it.title.clone(), body: it.body.clone() });
+        }
+    }
     fn write_mode(&self) -> Option<String> {
         let w = &self.cfg.writes;
         w.enabled.then(|| format!("titles · {}", if w.dry_run { "dry run" } else { "LIVE" }))
@@ -408,6 +469,12 @@ impl Backend for Jira {
 /// Stable 64-bit FNV-1a hash (std's hasher may change between Rust versions).
 fn fnv1a(s: &str) -> u64 {
     s.bytes().fold(0xcbf29ce484222325, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3))
+}
+
+impl Meta {
+    fn inputs<'a>(&'a self, issues: &'a [Value]) -> Inputs<'a> {
+        Inputs { viewer: self.viewer.clone(), board: self.board.as_ref(), priorities: &self.priorities, issues, versions: &self.versions }
+    }
 }
 
 /// The raw answers `build_project` needs.
@@ -890,6 +957,12 @@ mod tests {
         // same title: nothing to do
         assert!(err(text("PROJ-2", "Old", "The *description*")).is_ok());
         assert_eq!(j.writes.load(Ordering::SeqCst), 0, "refusals don't count");
+    }
+
+    /// The incremental refresh asks for the scope, changed in the last minutes.
+    #[test]
+    fn incremental_query() {
+        assert_eq!(changed_jql("project = PROJ AND type = Bug", 3), "(project = PROJ AND type = Bug) AND updated >= -3m");
     }
 
     /// Changed in Jira since loading, or outside the scope: refused.

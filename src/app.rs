@@ -16,6 +16,8 @@ pub enum Msg {
     MilestoneCreated(String, Result<Milestone, String>),
     /// A new issue exists on GitHub: (placeholder item id, result)
     Created(String, Result<crate::backend::Created, String>),
+    /// Result of an incremental refresh, and when it was started.
+    Polled(Result<Option<crate::backend::Delta>, String>, Instant),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
@@ -180,6 +182,11 @@ pub const ANIM_DURATION: Duration = Duration::from_millis(250);
 /// After landing, moved issues stay highlighted and fade out over this time.
 pub const LAND_FADE: Duration = Duration::from_millis(1500);
 pub const FLASH_DURATION: Duration = Duration::from_millis(1500);
+/// Rows changed from outside light up this long.
+pub const REMOTE_FLASH: Duration = Duration::from_millis(2000);
+/// Incremental refresh: changed issues every POLL_EVERY, all keys every KEYS_EVERY.
+pub const POLL_EVERY: Duration = Duration::from_secs(10);
+pub const KEYS_EVERY: Duration = Duration::from_secs(120);
 
 pub struct Drag {
     pub from_row: usize,
@@ -436,6 +443,20 @@ pub struct App {
     pub sync_stopped: Arc<std::sync::atomic::AtomicBool>,
     /// Changes the stopped worker didn't send.
     not_sent: usize,
+    /// Incremental refresh: still supported by the backend, running, last try, last
+    /// success (start time of that request), last key check.
+    poll_supported: bool,
+    poll_running: bool,
+    last_poll_try: Option<Instant>,
+    last_poll_ok: Option<Instant>,
+    last_keys: Option<Instant>,
+    poll_failed: bool,
+    /// Issues changed from outside, and when they arrived (rows flash).
+    pub remote_flash: HashMap<String, Instant>,
+    /// No connection to the tracker since then (cleared by the next success).
+    pub offline_since: Option<Instant>,
+    /// The tracker answered the last request with an error (e.g. an expired token).
+    pub sync_error: bool,
     /// The milestone panel shows all milestones (the user moved onto "show N more…").
     ms_more: bool,
     /// The label panel shows all labels (the user moved onto "show N more…").
@@ -534,6 +555,15 @@ impl App {
             confirm: None,
             sync_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             not_sent: 0,
+            poll_supported: true,
+            poll_running: false,
+            last_poll_try: None,
+            last_poll_ok: None,
+            last_keys: None,
+            poll_failed: false,
+            remote_flash: HashMap::new(),
+            offline_since: None,
+            sync_error: false,
             ms_more: false,
             labels_more: false,
             label_filter: Filt::Any,
@@ -648,6 +678,7 @@ impl App {
             Msg::Loaded(Ok(mut p)) => {
                 self.loading = false;
                 self.load_error = None;
+                self.note_success();
                 if self.pending == 0 {
                     // fresh state from the tracker: the stopped queue may run again
                     self.sync_stopped.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -668,6 +699,18 @@ impl App {
                     self.error(warnings.join(" · "));
                 }
                 crate::cache::save(&self.cache_key, &p);
+                // rows that differ from what was shown (changed from outside, or new)
+                if let Some(old) = &self.project {
+                    let before: HashMap<&str, &Item> = old.items.iter().map(|i| (i.id.as_str(), i)).collect();
+                    let now = Instant::now();
+                    for it in &p.items {
+                        if before.get(it.id.as_str()).is_none_or(|b| visibly_different(b, it)) && !old.items.is_empty() {
+                            self.remote_flash.insert(it.id.clone(), now);
+                        }
+                    }
+                }
+                self.last_poll_ok = None; // a full load is the newest state
+                self.last_keys = None;
                 self.project = Some(p);
                 if let Some(st) = self.restore.take() {
                     self.apply_state(st);
@@ -704,6 +747,7 @@ impl App {
                 self.loading = false;
                 self.last_loaded = Some(Instant::now());
                 self.load_error = Some(e.clone());
+                self.note_failure(&e);
                 self.error(format!("Load failed: {e}"));
             }
             Msg::Comments(id, r) => {
@@ -736,6 +780,30 @@ impl App {
                 self.info(format!("Created #{}", c.number));
             }
             Msg::Created(_, Err(_)) => {} // reported by OpDone (→ reload removes the placeholder)
+            Msg::Polled(r, started) => {
+                self.poll_running = false;
+                match r {
+                    Ok(None) => self.poll_supported = false,
+                    Ok(Some(d)) => {
+                        let keys = d.keys.is_some();
+                        if self.merge_delta(d) {
+                            self.last_poll_ok = Some(started);
+                            if keys {
+                                self.last_keys = Some(started);
+                            }
+                        }
+                        self.poll_failed = false;
+                        self.note_success();
+                    }
+                    Err(e) => {
+                        if !self.poll_failed {
+                            self.error(format!("Refresh failed: {e}"));
+                        }
+                        self.poll_failed = true;
+                        self.note_failure(&e);
+                    }
+                }
+            }
             Msg::OpDone(r) => {
                 self.pending = self.pending.saturating_sub(1);
                 match r {
@@ -746,6 +814,7 @@ impl App {
                     Err(e) => {
                         self.error(format!("Sync failed: {e} — reloading"));
                         self.need_reload = true;
+                        self.note_failure(&e);
                     }
                     Ok(()) => {}
                 }
@@ -754,7 +823,107 @@ impl App {
     }
 
     pub fn animating(&self) -> bool {
-        self.anim.as_ref().is_some_and(|a| a.start.elapsed() < ANIM_DURATION + LAND_FADE) || self.flash_t().is_some()
+        self.anim.as_ref().is_some_and(|a| a.start.elapsed() < ANIM_DURATION + LAND_FADE)
+            || self.flash_t().is_some()
+            || self.remote_flash.values().any(|t| t.elapsed() < REMOTE_FLASH)
+    }
+
+    /// Progress 0..1 of a row's "changed from outside" flash, if it is running.
+    pub fn remote_flash_t(&self, id: &str) -> Option<f32> {
+        let t = self.remote_flash.get(id)?.elapsed().as_secs_f32() / REMOTE_FLASH.as_secs_f32();
+        (t < 1.0).then_some(t)
+    }
+
+    /// A request to the tracker failed: offline (no connection) or an error answer.
+    fn note_failure(&mut self, e: &str) {
+        if is_offline_error(e) {
+            self.offline_since.get_or_insert_with(Instant::now);
+            self.sync_error = false;
+        } else {
+            self.sync_error = true;
+        }
+    }
+
+    /// A request to the tracker worked: online, no error.
+    fn note_success(&mut self) {
+        if self.offline_since.take().is_some() {
+            self.info("Back online");
+        }
+        self.sync_error = false;
+    }
+
+    /// Start the incremental refresh when it is due (not while loading or sending).
+    fn maybe_poll(&mut self) {
+        if !self.poll_supported || self.poll_running || self.loading || self.pending > 0 || self.project.is_none() {
+            return;
+        }
+        if self.last_poll_try.is_some_and(|t| t.elapsed() < POLL_EVERY) {
+            return;
+        }
+        let Some(since) = self.last_poll_ok.or(self.last_loaded) else { return };
+        if since.elapsed() < POLL_EVERY {
+            return;
+        }
+        // Paused for long (sleep, no network): a full reload is simpler and safe.
+        if since.elapsed() > Duration::from_secs(600) {
+            self.need_reload = true;
+            return;
+        }
+        // the window: since the last success, rounded up, plus a minute of margin
+        let minutes = (since.elapsed().as_secs() / 60) as u32 + 2;
+        let keys = self.last_keys.or(self.last_loaded).is_none_or(|t| t.elapsed() >= KEYS_EVERY);
+        self.poll_running = true;
+        let started = Instant::now();
+        self.last_poll_try = Some(started);
+        let (backend, tx) = (self.backend.clone(), self.msg_tx.clone());
+        self.rt.spawn(async move {
+            let r = backend.poll(minutes, keys).await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(Msg::Polled(r, started));
+        });
+    }
+
+    /// Merge an incremental refresh: changed issues are replaced in place (their position
+    /// stays), the cursor stays on its issue, changed rows flash. New or vanished issues,
+    /// or too many changes, lead to a full reload (the rank position is unknown).
+    fn merge_delta(&mut self, d: crate::backend::Delta) -> bool {
+        if self.pending > 0 || self.loading {
+            return false; // own changes in flight: try again with the next refresh
+        }
+        let focused = self.focused_id();
+        let Some(p) = self.project.as_mut() else { return false };
+        if d.too_many {
+            self.need_reload = true;
+        }
+        let mut merged = Vec::new();
+        for it in d.changed {
+            match p.items.iter().position(|x| x.id == it.id) {
+                None => self.need_reload = true, // new in scope
+                Some(i) if p.items[i].updated_at == it.updated_at => {}
+                Some(i) => {
+                    if visibly_different(&p.items[i], &it) {
+                        self.remote_flash.insert(it.id.clone(), Instant::now());
+                    }
+                    self.comments.remove(&it.id); // reloaded when looked at
+                    p.items[i] = it.clone();
+                    merged.push(it);
+                }
+            }
+        }
+        if let Some(keys) = d.keys {
+            let remote: HashSet<&str> = keys.iter().map(String::as_str).collect();
+            let local: HashSet<&str> = p.items.iter().map(|i| i.id.as_str()).collect();
+            if remote != local {
+                self.need_reload = true;
+            }
+        }
+        self.backend.merged(&merged);
+        if !merged.is_empty() {
+            if let Some(i) = focused.and_then(|id| self.row_index(&RowKey::Item(id))) {
+                self.list_cursor = i;
+            }
+            self.clamp_cursor();
+        }
+        true
     }
 
     /// Progress 0..1 of the sidebar flash, if one is running.
@@ -794,6 +963,8 @@ impl App {
 
     pub fn tick(&mut self) {
         self.update_more();
+        self.maybe_poll();
+        self.remote_flash.retain(|_, t| t.elapsed() < REMOTE_FLASH);
         if self.anim.is_some() && !self.animating() {
             self.anim = None;
         }
@@ -3671,6 +3842,30 @@ pub async fn sync_worker(
     }
 }
 
+/// Is this error a missing connection (network, DNS, timeout) rather than an answer
+/// from the tracker? reqwest describes all of those as "error sending request".
+pub fn is_offline_error(e: &str) -> bool {
+    let e = e.to_lowercase();
+    ["error sending request", "dns error", "connection refused", "network is unreachable", "timed out"].iter().any(|m| e.contains(m))
+}
+
+/// Does the remote version of an issue differ from the shown one in something visible?
+/// (Not just `updated`: after an own change both match, and nothing should flash.)
+fn visibly_different(a: &Item, b: &Item) -> bool {
+    let names = |l: &[Label]| l.iter().map(|x| x.name.clone()).collect::<Vec<_>>();
+    a.title != b.title
+        || a.body != b.body
+        || a.status != b.status
+        || a.closed != b.closed
+        || a.issue_type != b.issue_type
+        || a.priority != b.priority
+        || a.assignees != b.assignees
+        || a.milestone != b.milestone
+        || a.versions != b.versions
+        || a.size != b.size
+        || names(&a.labels) != names(&b.labels)
+}
+
 fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
     let project_id = p.id.clone();
     let idx_of = |p: &Project, id: &str| p.index_of(id).ok_or_else(|| "item vanished".to_string());
@@ -4126,6 +4321,16 @@ mod tests {
         let t = std::time::Instant::now();
         let p = _rt_block(backend.load()).unwrap();
         println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        let t = std::time::Instant::now();
+        let d = _rt_block(backend.poll(60, true)).unwrap().expect("Jira supports polling");
+        println!(
+            "poll: {} changed in the last hour, {} keys in scope, too many: {}, {:.2}s",
+            d.changed.len(),
+            d.keys.as_ref().map_or(0, Vec::len),
+            d.too_many,
+            t.elapsed().as_secs_f32()
+        );
+        assert_eq!(d.keys.as_ref().map(Vec::len), Some(p.items.len()), "keys match the full load");
         let (mut a, _rt) = app(&["A"]);
         a.display = l.display;
         a.read_only = backend.read_only();
@@ -4213,6 +4418,101 @@ mod tests {
         assert_eq!(a.apply_group(vec![Change::Move { item: "A".into(), after: Some("C".into()) }], true), 0);
         a.send_op(RemoteOp::AddComment { content_id: "C_A".into(), body: "x".into() });
         assert!(sent_ops().is_empty());
+    }
+
+    /// Incremental refresh: changed issues are replaced in place and flash; the cursor
+    /// stays on its issue; an own change (same content) doesn't flash; new or vanished
+    /// issues and too many changes lead to a full reload; nothing merges while own
+    /// changes are in flight.
+    #[test]
+    fn remote_changes_merge_in_place_and_flash() {
+        use crate::backend::Delta;
+        let (mut a, _rt) = app(&["A", "B", "C", "D"]);
+        a.focus = Focus::List;
+        focus(&mut a, "C");
+        let remote = |a: &App, id: &str, f: &dyn Fn(&mut Item)| {
+            let mut it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap().clone();
+            it.updated_at = "later".into();
+            f(&mut it);
+            it
+        };
+        let polled = |a: &mut App, d: Delta| a.on_msg(Msg::Polled(Ok(Some(d)), Instant::now()));
+        // someone renamed B, and closed A (it leaves the Open list)
+        let b = remote(&a, "B", &|i| i.title = "B renamed".into());
+        let closed = remote(&a, "A", &|i| i.closed = true);
+        a.comments.insert("B".into(), CommentState::Loading);
+        polled(&mut a, Delta { changed: vec![b, closed], ..Default::default() });
+        assert_eq!(a.item(1).title, "B renamed", "replaced in place");
+        assert_eq!(a.focused_id().as_deref(), Some("C"), "the cursor stays on its issue");
+        assert!(a.remote_flash.contains_key("B") && a.remote_flash.contains_key("A"));
+        assert!(!a.comments.contains_key("B"), "comments reload when looked at");
+        assert!(!a.need_reload);
+        // an own change came back (only `updated` differs): no flash
+        a.remote_flash.clear();
+        let d = remote(&a, "D", &|_| {});
+        polled(&mut a, Delta { changed: vec![d], ..Default::default() });
+        assert!(a.remote_flash.is_empty());
+        // a new issue, a vanished one, or too many changes: full reload
+        let mut new = remote(&a, "D", &|_| {});
+        new.id = "E".into();
+        polled(&mut a, Delta { changed: vec![new], ..Default::default() });
+        assert!(std::mem::take(&mut a.need_reload));
+        let keys = vec!["A".to_string(), "B".into(), "C".into()];
+        polled(&mut a, Delta { keys: Some(keys), ..Default::default() });
+        assert!(std::mem::take(&mut a.need_reload));
+        let all = vec!["A".to_string(), "B".into(), "C".into(), "D".into()];
+        polled(&mut a, Delta { keys: Some(all), ..Default::default() });
+        assert!(!a.need_reload, "same issues: no reload");
+        polled(&mut a, Delta { too_many: true, ..Default::default() });
+        assert!(std::mem::take(&mut a.need_reload));
+        // own changes in flight: nothing merges
+        a.pending = 1;
+        let c = remote(&a, "C", &|i| i.title = "C renamed".into());
+        polled(&mut a, Delta { changed: vec![c], ..Default::default() });
+        assert_eq!(a.item(2).title, "C");
+        a.pending = 0;
+        // a backend without incremental refresh: polling stops
+        a.on_msg(Msg::Polled(Ok(None), Instant::now()));
+        assert!(!a.poll_supported);
+    }
+
+    /// Offline (no connection) vs. an error answer, shown in the footer until the next
+    /// success.
+    #[test]
+    fn offline_and_sync_error_states() {
+        let (mut a, _rt) = app(&["A"]);
+        let footer = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..140u16).map(|x| buf[(x, 19)].symbol().to_string()).collect::<String>()
+        };
+        let net = "GET /rest/api/2/search: error sending request for url (https://jira.example.com/…): client error (Connect)";
+        a.on_msg(Msg::Polled(Err(net.into()), Instant::now()));
+        assert!(a.offline_since.is_some() && !a.sync_error);
+        assert!(footer(&mut a).contains("⚠ offline · 0s"));
+        // back: the next success clears it
+        a.on_msg(Msg::Polled(Ok(Some(Default::default())), Instant::now()));
+        assert!(a.offline_since.is_none());
+        assert!(!footer(&mut a).contains("offline"));
+        // an error answer is not "offline"
+        a.on_msg(Msg::Loaded(Err("Jira HTTP 401 Unauthorized for /rest/api/2/myself: ".into())));
+        assert!(a.offline_since.is_none() && a.sync_error);
+        assert!(footer(&mut a).contains("⚠ sync error"));
+        assert!(crate::app::is_offline_error("operation timed out"));
+        assert!(!crate::app::is_offline_error("Jira HTTP 500 for /x"));
+    }
+
+    /// A full reload flashes the rows that differ from what was shown.
+    #[test]
+    fn full_reload_flashes_outside_changes() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let mut p = a.project.clone().unwrap();
+        p.items[1].title = "B from outside".into();
+        p.items[0].updated_at = "later".into(); // only `updated`: e.g. an own change
+        a.on_msg(Msg::Loaded(Ok(p)));
+        assert!(a.remote_flash.contains_key("B"));
+        assert!(!a.remote_flash.contains_key("A"));
     }
 
     /// The worker stops at the first error: later ops are not sent until the flag is

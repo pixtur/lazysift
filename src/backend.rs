@@ -1,7 +1,7 @@
 //! The interface between the app and an issue tracker (GitHub Projects, later Jira).
 //! The app only talks to a `dyn Backend`; it never calls a tracker's API directly.
 
-use crate::model::{Comment, Milestone, Project};
+use crate::model::{Comment, Item, Milestone, Project};
 use anyhow::Result;
 use serde_json::Value;
 use std::future::Future;
@@ -9,6 +9,17 @@ use std::pin::Pin;
 
 /// A boxed future, so `Backend` can be used as a trait object.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
+
+/// What changed remotely since the last refresh (see `Backend::poll`).
+#[derive(Debug, Default)]
+pub struct Delta {
+    /// Issues changed in the polled window, mapped like a full load (no order).
+    pub changed: Vec<Item>,
+    /// Ids of all issues in scope, if asked for: to notice issues that came or went.
+    pub keys: Option<Vec<String>>,
+    /// More changes than one request returns: a full reload is cheaper.
+    pub too_many: bool,
+}
 
 /// Result of an op the sync worker didn't send because an earlier one failed.
 pub const NOT_SENT: &str = "not sent: an earlier change failed";
@@ -48,6 +59,15 @@ pub trait Backend: Send + Sync {
     fn write_mode(&self) -> Option<String> {
         None
     }
+    /// Incremental refresh: issues changed in about the last `minutes` minutes, and with
+    /// `keys` the ids of all issues in scope. `None`: not supported (the app relies on
+    /// the full reload). Read-only.
+    fn poll(&self, _minutes: u32, _keys: bool) -> BoxFut<'_, Option<Delta>> {
+        Box::pin(async { Ok(None) })
+    }
+    /// The app has shown these remote versions of issues (from `poll`): writes compare
+    /// against them from now on.
+    fn merged(&self, _items: &[Item]) {}
 }
 
 /// Remote mutations. Executed sequentially by the sync worker.
