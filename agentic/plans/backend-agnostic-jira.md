@@ -196,8 +196,8 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       naming them. Undo (`u`) allowed; its changes pass the same checks.
 - [x] Tested by the user (2026-12-11): dry run, then three live moves of the test ticket,
       each verified.
-- [ ] Later, the user's decision: widen the allowlist beyond test tickets (e.g. a
-      wildcard for the whole scope, per field).
+- [x] The user widened the allowlist (2026-12-11): `issues = ["*"]` = every issue inside
+      the scope (the scope query before each write keeps it there). Fields stay explicit.
 
 ### Stage 3: labels and Fix Version
 

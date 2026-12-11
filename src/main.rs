@@ -134,7 +134,8 @@ fn show_config(loaded: Option<&config::Loaded>) {
             let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
             let w = &j.writes;
             if w.enabled {
-                println!("backend:   jira (writes: {} of {} · {})", w.fields.join(", "), w.issues.join(", "), if w.dry_run { "dry run" } else { "LIVE" });
+                let which = if w.issues.iter().any(|k| k == "*") { "all issues in the scope".to_string() } else { w.issues.join(", ") };
+                println!("backend:   jira (writes: {} of {which} · {})", w.fields.join(", "), if w.dry_run { "dry run" } else { "LIVE" });
                 println!("limits:    {} writes per session, ask after {} per minute", w.session_limit, w.per_minute);
                 println!("journal:   {}", jira::journal_path().display());
             } else {

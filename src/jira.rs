@@ -257,7 +257,7 @@ impl Jira {
         if !w.fields.iter().any(|f| f == field) {
             return Err(format!("Jira: {field} is not on the write allowlist (jira.writes.fields)"));
         }
-        if !w.issues.iter().any(|k| k == key) {
+        if !w.issues.iter().any(|k| k == key || k == "*") {
             return Err(format!("Jira: {key} is not on the write allowlist (jira.writes.issues)"));
         }
         if self.writes.load(Ordering::SeqCst) >= w.session_limit {
@@ -1041,6 +1041,12 @@ mod tests {
         assert!(j.check_write("PROJ-2", "labels").unwrap_err().contains("allowlist"));
         j.writes.store(2, Ordering::SeqCst);
         assert!(j.check_write("PROJ-2", "title").unwrap_err().contains("limit"));
+        // "*": every issue (of the scope: checked before each write), still per field
+        let mut c = writes_cfg(true);
+        c.writes.issues = vec!["*".into()];
+        let all = Jira::new(c, "t".into());
+        assert!(all.check_write("PROJ-3", "title").is_ok());
+        assert!(all.check_write("PROJ-3", "rank").unwrap_err().contains("allowlist"));
     }
 
     /// Refusals that happen before anything is sent (no network in these cases).

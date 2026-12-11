@@ -165,7 +165,7 @@ file never turns it on for the team):
 ```toml
 [jira.writes]
 enabled = true
-issues  = ["PROJ-123"]   # allowlist: only these issues
+issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the scope)
 fields  = ["title", "rank"]   # allowlist: what may change (these two exist so far)
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session

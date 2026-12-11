@@ -105,7 +105,8 @@ pub struct JiraWrites {
     pub enabled: bool,
     /// On by default: a write is checked and written to the journal, but not sent.
     pub dry_run: bool,
-    /// Issue keys that may be changed (allowlist; required when enabled).
+    /// Issue keys that may be changed (allowlist; required when enabled). `"*"`: every
+    /// issue inside the scope (each write still checks the scope right before sending).
     pub issues: Vec<String>,
     /// Fields that may be changed (allowlist; see `WRITABLE_FIELDS`).
     pub fields: Vec<String>,
@@ -281,8 +282,8 @@ fn resolve(raw: RawConfig) -> Result<Target> {
                 regex::Regex::new(&c.pattern).with_context(|| "jira.fields.companion.match is not a valid regex")?;
             }
             let w = &j.writes;
-            if let Some(k) = w.issues.iter().find(|k| !is_issue_key(k)) {
-                bail!("jira.writes.issues: \"{k}\" is not an issue key like PROJ-123");
+            if let Some(k) = w.issues.iter().find(|k| !is_issue_key(k) && k.as_str() != "*") {
+                bail!("jira.writes.issues: \"{k}\" is not an issue key like PROJ-123 (or \"*\" for the whole scope)");
             }
             if let Some(f) = w.fields.iter().find(|f| !WRITABLE_FIELDS.contains(&f.as_str())) {
                 bail!("jira.writes.fields: \"{f}\" can't be written (possible: {})", WRITABLE_FIELDS.join(", "));
@@ -412,6 +413,7 @@ mod tests {
             ("enabled = true\nfields = [\"title\"]\n", "allowlists"),
             ("issues = [\"PROJ-7\"]\nfields = [\"description\"]\n", "can't be written"),
             ("issues = [\"proj 7\"]\n", "not an issue key"),
+            ("issues = [\"PROJ-*\"]\n", "not an issue key"),
             ("session_limit = 0\n", "at least 1"),
         ] {
             std::fs::write(&local, format!("[jira.writes]\n{bad}")).unwrap();
