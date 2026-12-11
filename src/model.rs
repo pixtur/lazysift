@@ -297,6 +297,9 @@ pub struct UiState {
     /// Folded status sections (column names). None: the default (muted and closed).
     #[serde(default)]
     pub folded: Option<Vec<String>>,
+    /// Collapsed sidebar panels (panel names).
+    #[serde(default)]
+    pub collapsed: Vec<String>,
 }
 
 /// Remove repeated items (same id), keeping the first. Returns how many were removed.

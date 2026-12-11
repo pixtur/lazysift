@@ -229,10 +229,16 @@ GitHub, too): later changes build on the one that failed.
 | **Milestones** | `1` | All / No milestone / each milestone, latest first (four, then "show N more…"). Closed milestones are dimmed. (Jira: *Versions*, *No version*.) |
 | **Status** | `2` | The project's *Status* field (Todo, In progress, Done, …) |
 | **State** | `3` | Open / Closed / All / **Mismatch** |
-| **Labels** | `4` | All / No labels / labels, most frequent in the current list first: the top eight, plus those of the focused or selected issues, then "show N more…" (opens all and gives the panel the room of the others) |
-| **Type** | `5` | All / each organization issue type (Bug, Feature, …) / No type |
+| **Type** | `4` | All / each organization issue type (Bug, Feature, …) / No type |
+| **Labels** | `5` | All / No labels / labels, most frequent in the current list first: the top eight, plus those of the focused or selected issues, then "show N more…" (opens all and gives the panel the room of the others). Last, it takes the room the others leave |
 | **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
 | **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments. Unfocused it keeps the last three comments in view and shortens a long description; `6` shows everything |
+
+**Folding panels.** `-` in a sidebar panel folds it to its title line, which then shows
+the values of the focused (or selected) issues, e.g. `▸ State: Closed ── 3`. A folded
+panel opens while it has focus, so you can still filter; `-` there unfolds it for good.
+A folded panel with an active filter shows its name in yellow. lazysift remembers folded
+panels per project.
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.
 - The numbers next to sidebar entries count matching issues under the other active filters.
@@ -366,7 +372,8 @@ Press **`?`** in the app for the same list.
 
 | Key | Action |
 |---|---|
-| `1` `2` `3` `4` `5` | Focus Milestones / Status / State / Labels / Type (press again: back to the list) |
+| `1` `2` `3` `4` `5` | Focus Milestones / Status / State / Type / Labels (press again: back to the list) |
+| `-` *in a sidebar panel* | Fold / unfold the panel |
 | `0` / `6` | Focus issue list / detail panel |
 | `Tab`, `h` `l` | Cycle / move between panels |
 | `j` `k`, `↓` `↑` | Move down / up |

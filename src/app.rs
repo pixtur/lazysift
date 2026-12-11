@@ -31,13 +31,15 @@ pub enum Focus {
     Detail,
 }
 
-pub const SIDEBAR: [Focus; 5] = [Focus::Milestones, Focus::Status, Focus::State, Focus::Labels, Focus::Type];
+/// Sidebar panels, top to bottom (their number keys 1–5). Labels last: it takes the room
+/// the others leave.
+pub const SIDEBAR: [Focus; 5] = [Focus::Milestones, Focus::Status, Focus::State, Focus::Type, Focus::Labels];
 const CYCLE: [Focus; 7] = [
     Focus::Milestones,
     Focus::Status,
     Focus::State,
-    Focus::Labels,
     Focus::Type,
+    Focus::Labels,
     Focus::List,
     Focus::Detail,
 ];
@@ -544,6 +546,8 @@ pub struct App {
     /// Folded status sections (column names); None until the user folds one: then the
     /// default applies (muted and closed sections folded).
     folded: Option<HashSet<String>>,
+    /// Collapsed sidebar panels: one title line, open only while focused.
+    pub collapsed: HashSet<Focus>,
     /// List columns, people aliases, type icons (from the config file).
     pub display: crate::config::Display,
     msg_tx: UnboundedSender<Msg>,
@@ -646,6 +650,7 @@ impl App {
             labels_more: false,
             label_filter: Filt::Any,
             folded: None,
+            collapsed: HashSet::new(),
             display,
             backend,
             msg_tx,
@@ -674,6 +679,7 @@ impl App {
         if let Some(f) = st.folded {
             self.folded = Some(f.into_iter().collect());
         }
+        self.collapsed = SIDEBAR.iter().copied().filter(|&f| st.collapsed.iter().any(|n| n == Self::panel_name(f))).collect();
         for &f in &SIDEBAR {
             if let Some(label) = st.filters.get(Self::panel_name(f)) {
                 if let Some(e) = self.entries_with(f, false).into_iter().find(|e| &e.label == label) {
@@ -712,7 +718,8 @@ impl App {
             v.sort();
             v
         });
-        crate::cache::save_state(&self.cache_key, &UiState { filters, focused: self.focused_id(), folded });
+        let collapsed = SIDEBAR.iter().filter(|f| self.collapsed.contains(f)).map(|&f| Self::panel_name(f).to_string()).collect();
+        crate::cache::save_state(&self.cache_key, &UiState { filters, focused: self.focused_id(), folded, collapsed });
     }
 
     // ───────────────────────── messages / background ─────────────────────────
@@ -3859,6 +3866,15 @@ impl App {
                 return self.info(why);
             }
         }
+        if k.code == KeyCode::Char('-') && k.modifiers.is_empty() {
+            // fold the panel (back to the list) or unfold it for good
+            if self.collapsed.remove(&f) {
+                return self.info("Panel unfolded");
+            }
+            self.collapsed.insert(f);
+            self.focus = Focus::List;
+            return self.info("Panel folded (it opens while focused; - there unfolds it)");
+        }
         if f == Focus::Milestones && k.code == KeyCode::Char('d') {
             return self.milestone_done();
         }
@@ -4796,6 +4812,39 @@ mod tests {
         assert_eq!(a.focused().unwrap().title, "Issue03x");
         let s = visible(&mut a);
         assert!(s.contains("Issue03x") && s.contains("Issue00x"), "{s}");
+    }
+
+    /// Sidebar: `-` folds a panel to one title line with the focused issue's values;
+    /// focused it opens; `-` there unfolds it. Labels is the last panel (5).
+    #[test]
+    fn sidebar_panels_fold() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        a.project.as_mut().unwrap().items[0].closed = true;
+        a.focus = Focus::List;
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let side = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30u16).map(|y| (0..34u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().trim_end().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(SIDEBAR[4], Focus::Labels);
+        let all = a.entries(Focus::State).iter().position(|e| e.label == "All").unwrap();
+        a.cursors.insert(Focus::State, all);
+        focus(&mut a, "A");
+        a.on_key(k('3'));
+        assert_eq!(a.focus, Focus::State);
+        a.on_key(k('-'));
+        assert_eq!(a.focus, Focus::List, "folding goes back to the list");
+        let s = side(&mut a);
+        println!("{}", s.join("\n"));
+        let line = s.iter().find(|l| l.contains("State")).unwrap();
+        assert!(line.contains("▸ State: Closed") && line.trim_end_matches(['│', ' ']).ends_with(" 3"), "{line}");
+        assert!(!s.iter().any(|l| l.contains("Open ")), "no State entries while folded");
+        a.on_key(k('3'));
+        assert!(side(&mut a).iter().any(|l| l.contains("Open")), "focused: open");
+        a.on_key(k('-'));
+        assert!(!a.collapsed.contains(&Focus::State));
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.

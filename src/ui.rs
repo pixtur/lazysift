@@ -196,7 +196,10 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
     // the full label list takes the room of the other panels (they show their filter only)
     let labels_open = app.labels_more && app.focus == Focus::Labels;
     for (f, e) in &entries {
-        cons.push(if labels_open && *f != Focus::Labels {
+        let folded = app.collapsed.contains(f) && app.focus != *f;
+        cons.push(if folded {
+            Constraint::Length(1)
+        } else if labels_open && *f != Focus::Labels {
             Constraint::Length(3.min(e.len() as u16 + 2))
         } else if *f == Focus::Labels {
             Constraint::Min(3)
@@ -235,22 +238,47 @@ fn draw_section(
     icon: &str,
     entries: &[Entry],
 ) -> Option<(Rect, usize)> {
-    if area.height < 2 {
+    let focused = app.focus == panel;
+    if area.height < if app.collapsed.contains(&panel) && !focused { 1 } else { 2 } {
         return None;
     }
-    let focused = app.focus == panel;
     let hc = if focused { LAVENDER } else { BLUE };
     let w = area.width as usize;
     let _ = icon;
-    let head = format!("{name} ");
-    let tail = format!(" {num}");
-    let fill = w.saturating_sub(head.width() + tail.width());
-    let header = Line::from(vec![
-        Span::styled(head, fg(hc).add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() })),
-        Span::styled("─".repeat(fill), fg(if focused { LAVENDER } else { SURFACE1 })),
-        Span::styled(tail, fg(if focused { LAVENDER } else { OVERLAY0 })),
-    ]);
-    f.render_widget(Paragraph::new(header), Rect { height: 1, ..area });
+    let collapsed = app.collapsed.contains(&panel);
+    let folded = collapsed && !focused;
+    // the number key as a keycap
+    let key = Span::styled(format!(" {num} "), Style::default().fg(BASE).bg(if focused { LAVENDER } else { OVERLAY0 }));
+    let filtered = app.filter_of(panel) != Filt::Any;
+    let name_style = fg(if filtered && folded { YELLOW } else { hc }).add_modifier(if focused { Modifier::BOLD } else { Modifier::empty() });
+    let mut header = vec![Span::styled(if collapsed { "▸ " } else { "" }, fg(OVERLAY0)), Span::styled(name.to_string(), name_style)];
+    if folded {
+        // one line: the values of the issue under the cursor (or the selection)
+        let described = app.described_items();
+        let values: Vec<&str> = if described.is_empty() {
+            vec![]
+        } else {
+            entries
+                .iter()
+                .filter(|e| e.filter != Filt::Any && described.iter().any(|it| App::panel_match(panel, &e.filter, it)))
+                .map(|e| e.label.as_str())
+                .collect()
+        };
+        if !values.is_empty() {
+            header.push(Span::styled(": ", fg(OVERLAY0)));
+            let room = w.saturating_sub(header.iter().map(|s| s.width()).sum::<usize>() + 6); // " ─ " + keycap
+            header.push(Span::styled(trunc(&values.join(", "), room), fg(TEXT)));
+        }
+    }
+    let used: usize = header.iter().map(|s| s.width()).sum::<usize>() + key.width();
+    header.push(Span::raw(" "));
+    header.push(Span::styled("─".repeat(w.saturating_sub(used + 2)), fg(if focused { LAVENDER } else { SURFACE1 })));
+    header.push(Span::raw(" "));
+    header.push(key);
+    f.render_widget(Paragraph::new(Line::from(header)), Rect { height: 1, ..area });
+    if folded {
+        return Some((Rect { y: area.y, height: 0, ..area }, 0));
+    }
 
     let counts = app.counts(panel, entries);
     let sections = app.sections_active(&app.active_filters());
@@ -1537,7 +1565,8 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
 fn draw_help(f: &mut Frame, area: Rect) {
     let keys: &[(&str, &str)] = &[
         ("", "Navigation"),
-        ("1 2 3 4 5", "Milestones / Status / State / Labels / Type (again: list)"),
+        ("1 2 3 4 5", "Milestones / Status / State / Type / Labels (again: list)"),
+        ("-", "Sidebar: fold / unfold the panel"),
         ("0  6", "Issue list / detail panel"),
         ("tab  h l", "Cycle / move between panels"),
         ("j k  g G", "Move, top, bottom"),
