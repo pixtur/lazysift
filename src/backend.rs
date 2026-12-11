@@ -155,6 +155,11 @@ pub enum RemoteOp {
         content_id: String,
         body: String,
     },
+    /// Assign an issue to a person (display name, as shown) or to nobody.
+    SetAssignee {
+        content_id: String,
+        to: Option<String>,
+    },
     /// GraphQL can't close milestones; this goes through REST.
     SetMilestoneOpen {
         repo: String,

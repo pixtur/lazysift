@@ -1189,7 +1189,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let limited: Vec<(&str, &str)> = {
         let w = writes.as_deref().unwrap_or("");
         let mut v = Vec::new();
-        for (field, key, what) in [("rank", "JK", "rank"), ("title", "r", "rename"), ("milestone", "m/M", "milestone"), ("labels", "t", "labels")] {
+        for (field, key, what) in [("rank", "JK", "rank"), ("title", "r", "rename"), ("milestone", "m/M", "milestone"), ("labels", "t", "labels"), ("comments", "c", "comment"), ("assignee", "a/A", "assign")] {
             if w.contains(field) {
                 v.push((key, what));
             }
@@ -1458,8 +1458,10 @@ fn draw_help(f: &mut Frame, area: Rect) {
         ("M  >  <", "Next / next / previous open milestone"),
         ("t", "Labels"),
         ("T", "Type (Bug, Feature, …)"),
+        ("a", "Assign (Jira)"),
+        ("A", "Assign to me; again: unassign (Jira)"),
         ("s  z", "Status / Size"),
-        ("n  a", "New issue below (on a separator: top of group)"),
+        ("n", "New issue below (on a separator: top of group)"),
         ("r", "Rename (edit title inline)"),
         ("c", "Comment (ctrl/alt-enter or ctrl-s sends)"),
         ("e", "Edit description inline (ctrl-s save, ctrl-e $EDITOR)"),

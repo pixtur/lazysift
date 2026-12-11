@@ -116,6 +116,29 @@ impl Client {
         Ok(())
     }
 
+    /// Add a comment (wiki markup) to one issue; returns the new comment's id.
+    async fn post_comment(&self, key: &str, body: &str) -> Result<String> {
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        let path = format!("/rest/api/2/issue/{key}/comment");
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .json(&comment_body(body))
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or_default();
+        if status.as_u16() != 201 {
+            bail!("Jira HTTP {status} for POST {path}: {} {}", v["errorMessages"], v["errors"]);
+        }
+        str_of(&v["id"]).ok_or_else(|| anyhow!("Jira created the comment but sent no id"))
+    }
+
     /// Set the summary of one issue. Nothing else is sent.
     async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
         self.put_issue(key, &summary_body(summary)).await
@@ -144,6 +167,33 @@ impl Client {
         }
         Ok(())
     }
+}
+
+/// Add people (Jira user objects with `name` and `displayName`) to the display name →
+/// login name table. A display name used by two logins maps to None (ambiguous).
+fn learn_people<'a>(people: &mut HashMap<String, Option<String>>, users: impl Iterator<Item = &'a Value>) {
+    for u in users {
+        let (Some(display), Some(name)) = (str_of(&u["displayName"]), str_of(&u["name"])) else { continue };
+        match people.get(&display) {
+            Some(Some(n)) if *n != name => {
+                people.insert(display, None);
+            }
+            Some(_) => {}
+            None => {
+                people.insert(display, Some(name));
+            }
+        }
+    }
+}
+
+/// The JSON of an assignment: the assignee field only (null: nobody).
+fn assignee_body(name: Option<&str>) -> Value {
+    serde_json::json!({ "fields": { "assignee": name.map(|n| serde_json::json!({ "name": n })) } })
+}
+
+/// The JSON of a new comment: its text and nothing else (no visibility restriction).
+fn comment_body(wiki: &str) -> Value {
+    serde_json::json!({ "body": wiki })
 }
 
 /// The JSON of a rank write: one issue, placed directly after (or before) another.
@@ -332,6 +382,9 @@ pub struct Jira {
     cfg: JiraConfig,
     /// Issues as last loaded (key → updated, summary, description).
     loaded: Mutex<HashMap<String, Loaded>>,
+    /// People seen in the scope (assignees, reporters, the viewer): display name →
+    /// login name; None when two people share a display name.
+    people: Mutex<HashMap<String, Option<String>>>,
     /// Writes in this session (dry runs included).
     writes: AtomicUsize,
     journal: std::path::PathBuf,
@@ -376,6 +429,7 @@ impl Jira {
             client: Client::new(&cfg.url, token),
             cfg,
             loaded: Mutex::new(HashMap::new()),
+            people: Mutex::new(HashMap::new()),
             writes: AtomicUsize::new(0),
             // tests never write the user's journal
             journal: if cfg!(test) {
@@ -493,6 +547,123 @@ impl Jira {
         Ok(v["fields"].clone())
     }
 
+    /// A comment (typed as markdown, sent as wiki markup): allowlisted issue, inside the
+    /// scope; a comment doesn't need the issue unchanged (others may have edited it).
+    /// Read back by its id to verify.
+    async fn write_comment(&self, key: &str, markdown: &str) -> Result<()> {
+        self.allowed(key, "comments").map_err(|e| anyhow!(e))?;
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        let wiki = crate::wiki::to_wiki(markdown.trim());
+        if wiki.trim().is_empty() {
+            bail!("empty comment; nothing sent");
+        }
+        if wiki.chars().count() > 30_000 {
+            bail!("comment too long for Jira ({} characters); nothing sent", wiki.chars().count());
+        }
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        let search = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[("jql", format!("key = {key} AND ({})", self.cfg.scope)), ("maxResults", "2".into()), ("fields", "updated".into())],
+            )
+            .await?;
+        in_scope(key, &search)?;
+        // as loaded? then the snapshot may follow the comment's own `updated` (otherwise
+        // the next field write must notice the other change)
+        let now = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "summary,updated".into())]).await?;
+        let was_unchanged = unchanged(key, &before, &now["fields"]).is_ok();
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let request = serde_json::json!({ "method": "POST", "path": format!("/rest/api/2/issue/{key}/comment"), "body": comment_body(&wiki) });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "comment",
+                "old": Value::Null, "new": wiki, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would comment on {key} (not sent; see {})", self.journal.display());
+        }
+        let id = match self.client.post_comment(key, &wiki).await {
+            Ok(id) => id,
+            Err(e) => {
+                let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+                return Err(e);
+            }
+        };
+        let back = self.client.get(&format!("/rest/api/2/issue/{key}/comment/{id}"), &[]).await?;
+        if str_of(&back["body"]).unwrap_or_default() != wiki {
+            let _ = journal(&self.journal, entry(&format!("sent as comment {id}, but Jira shows other text")));
+            bail!("{key}: Jira shows the comment differently; reloading");
+        }
+        let _ = journal(&self.journal, entry(&format!("verified (comment {id})")));
+        if was_unchanged {
+            let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "updated".into())]).await?;
+            let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
+            self.loaded.lock().unwrap().insert(key.to_string(), Loaded { updated, ..before });
+        }
+        Ok(())
+    }
+
+    /// Assign one issue (to a person seen in the scope, by display name) or unassign it.
+    /// Same guards as the title; reads the assignee back to verify.
+    async fn write_assignee(&self, key: &str, to: Option<&str>) -> Result<()> {
+        self.allowed(key, "assignee").map_err(|e| anyhow!(e))?;
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        let name = match to {
+            None => None,
+            Some(display) => match self.people.lock().unwrap().get(display) {
+                Some(Some(n)) => Some(n.clone()),
+                Some(None) => bail!("two people are called \"{display}\" in Jira; assign in Jira instead. Nothing sent"),
+                None => bail!("\"{display}\" isn't known from this scope; nothing sent"),
+            },
+        };
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        let now = self.check_current(key, &before, Some("assignee")).await?;
+        let old = str_of(&now["assignee"]["displayName"]);
+        if old.as_deref() == to {
+            return Ok(()); // nothing to change
+        }
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let body = assignee_body(name.as_deref());
+        let request = serde_json::json!({ "method": "PUT", "path": format!("/rest/api/2/issue/{key}"), "body": body });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "assignee",
+                "old": old, "new": to, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would assign {key} to {} (not sent; see {})", to.unwrap_or("nobody"), self.journal.display());
+        }
+        if let Err(e) = self.client.put_issue(key, &body).await {
+            let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+            return Err(e);
+        }
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "assignee,updated".into())]).await?;
+        let got = str_of(&v["fields"]["assignee"]["name"]);
+        if got != name {
+            let _ = journal(&self.journal, entry(&format!("sent, but Jira shows {got:?}")));
+            bail!("{key}: Jira shows another assignee after the change; reloading");
+        }
+        let _ = journal(&self.journal, entry("verified"));
+        let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
+        self.loaded.lock().unwrap().insert(key.to_string(), Loaded { updated, ..before });
+        Ok(())
+    }
+
     async fn write_title(&self, key: &str, title: &str, body: &str) -> Result<()> {
         self.allowed(key, "title").map_err(|e| anyhow!(e))?;
         if !crate::config::is_issue_key(key) {
@@ -540,6 +711,13 @@ impl Jira {
             Loaded { updated: str_of(&v["fields"]["updated"]).unwrap_or_default(), summary: got, ..before },
         );
         Ok(())
+    }
+
+    /// Tests: (people known, ambiguous display names, the viewer is known).
+    #[cfg(test)]
+    pub fn people_summary(&self, viewer: &str) -> (usize, usize, bool) {
+        let p = self.people.lock().unwrap();
+        (p.len(), p.values().filter(|v| v.is_none()).count(), matches!(p.get(viewer), Some(Some(_))))
     }
 
     /// Tests: pretend a load found these versions (and no board).
@@ -676,6 +854,11 @@ impl Jira {
             versions.push((k.clone(), c.get(&format!("/rest/api/2/project/{k}/versions"), &[]).await?));
         }
         let meta = Meta { viewer: myself["displayName"].as_str().unwrap_or("me").to_string(), board, priorities, versions };
+        {
+            let mut people = self.people.lock().unwrap();
+            people.clear();
+            learn_people(&mut people, issues.iter().flat_map(|i| [&i["fields"]["assignee"], &i["fields"]["reporter"]]).chain([&myself]));
+        }
         let p = build_project(&self.cfg, &meta.inputs(&issues));
         self.remember(&p);
         *self.meta.lock().unwrap() = Some(meta);
@@ -698,6 +881,7 @@ impl Jira {
             .await?;
         let issues = page["issues"].as_array().cloned().unwrap_or_default();
         let mut delta = Delta { too_many: page["total"].as_u64().unwrap_or(0) as usize > issues.len(), ..Default::default() };
+        learn_people(&mut self.people.lock().unwrap(), issues.iter().flat_map(|i| [&i["fields"]["assignee"], &i["fields"]["reporter"]]));
         delta.changed = build_project(&self.cfg, &meta.inputs(&issues)).items;
         // A move (own or by others) can change other issues' rank values, too: then fetch
         // all of them, so the list can be sorted exactly.
@@ -826,7 +1010,9 @@ impl Backend for Jira {
                         RemoteOp::UpdateText { content_id, .. }
                         | RemoteOp::SetVersions { content_id, .. }
                         | RemoteOp::AddLabels { content_id, .. }
-                        | RemoteOp::RemoveLabels { content_id, .. } => content_id.clone(),
+                        | RemoteOp::RemoveLabels { content_id, .. }
+                        | RemoteOp::AddComment { content_id, .. }
+                        | RemoteOp::SetAssignee { content_id, .. } => content_id.clone(),
                         RemoteOp::Move { item_id, .. } => item_id.clone(),
                         _ => String::new(),
                     };
@@ -848,6 +1034,8 @@ impl Jira {
                 RemoteOp::SetVersions { content_id, add, remove } => self.write_list(content_id, ListField::Versions, add, remove).await,
                 RemoteOp::AddLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, label_ids, &[]).await,
                 RemoteOp::RemoveLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, &[], label_ids).await,
+                RemoteOp::AddComment { content_id, body } => self.write_comment(content_id, body).await,
+                RemoteOp::SetAssignee { content_id, to } => self.write_assignee(content_id, to.as_deref()).await,
                 _ => Err(anyhow!(LIMITED)),
             }
         }
@@ -1332,9 +1520,12 @@ mod tests {
             body: body.into(),
         };
         let err = |op: RemoteOp| rt().block_on(j.execute(&op)).map_err(|e| e.to_string());
-        // other ops
+        // other ops: never (closing is a status transition)
+        let close = RemoteOp::SetClosed { content_id: "PROJ-2".into(), is_pr: false, closed: true, not_planned: false };
+        assert_eq!(err(close).unwrap_err(), LIMITED);
+        // comments: not on this field allowlist
         let comment = RemoteOp::AddComment { content_id: "PROJ-2".into(), body: "x".into() };
-        assert_eq!(err(comment).unwrap_err(), LIMITED);
+        assert!(err(comment).unwrap_err().contains("comments is not on the write allowlist"));
         // rank: not on the field allowlist (this config allows the title only)
         let mv = RemoteOp::Move { project_id: "p".into(), item_id: "PROJ-2".into(), after_id: Some("PROJ-1".into()), before_id: None };
         assert!(err(mv).unwrap_err().contains("rank is not on the write allowlist"));
@@ -1407,6 +1598,50 @@ mod tests {
         assert!(err(lab("PROJ-2", &["two words"])).contains("not a Jira label"));
         assert!(err(lab("PROJ-2", &["ok"])).contains("not loaded"));
         assert!(err(ver("PROJ-2", &["v1"])).contains("not loaded"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
+    }
+
+    /// Assigning: the body names the login only; people come from the scope, a display
+    /// name two people share is refused; refusals before sending.
+    #[test]
+    fn assignee_body_people_and_refusals() {
+        assert_eq!(assignee_body(Some("jdoe")).to_string(), r#"{"fields":{"assignee":{"name":"jdoe"}}}"#);
+        assert_eq!(assignee_body(None).to_string(), r#"{"fields":{"assignee":null}}"#);
+        let mut people = HashMap::new();
+        let u = |name: &str, display: &str| json!({ "name": name, "displayName": display });
+        let users = [u("jdoe", "Doe, Jane"), u("jdoe", "Doe, Jane"), u("mz1", "Martin Z"), u("mz2", "Martin Z"), json!(null)];
+        learn_people(&mut people, users.iter());
+        assert_eq!(people.get("Doe, Jane"), Some(&Some("jdoe".to_string())));
+        assert_eq!(people.get("Martin Z"), Some(&None));
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["assignee".into()];
+        let j = Jira::new(c, "t".into());
+        *j.people.lock().unwrap() = people;
+        let err = |key: &str, to: Option<&str>| {
+            rt().block_on(j.execute(&RemoteOp::SetAssignee { content_id: key.into(), to: to.map(String::from) })).unwrap_err().to_string()
+        };
+        assert!(err("PROJ-3", Some("Doe, Jane")).contains("allowlist"));
+        assert!(err("PROJ-2", Some("Martin Z")).contains("two people"));
+        assert!(err("PROJ-2", Some("Nobody Known")).contains("isn't known"));
+        assert!(err("PROJ-2", Some("Doe, Jane")).contains("not loaded"));
+        assert!(err("PROJ-2", None).contains("not loaded"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
+    }
+
+    /// Comments: only the text is sent (as wiki markup); refusals before sending.
+    #[test]
+    fn comment_body_and_refusals() {
+        assert_eq!(comment_body("*hi*").to_string(), r#"{"body":"*hi*"}"#);
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["comments".into()];
+        let j = Jira::new(c, "t".into());
+        let err = |key: &str, body: &str| {
+            rt().block_on(j.execute(&RemoteOp::AddComment { content_id: key.into(), body: body.into() })).unwrap_err().to_string()
+        };
+        assert!(err("PROJ-3", "hello").contains("allowlist"));
+        assert!(err("PROJ-2", "  \n ").contains("empty comment"));
+        assert!(err("PROJ-2", &"x".repeat(30_001)).contains("too long"));
+        assert!(err("PROJ-2", "hello").contains("not loaded"));
         assert_eq!(j.writes.load(Ordering::SeqCst), 0);
     }
 

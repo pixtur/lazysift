@@ -65,8 +65,8 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/ui.rs` | Rendering: sidebar, list, detail, popups, editor, animations, markdown |
 | `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`, `read_only`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
 | `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (org + project number) |
-| `src/jira.rs` | Jira Data Center backend: `Client` (GETs plus two writes, `put_issue` for one field and `put_rank`), `build_project` (pure mapping, tested with made-up projects), `versions_after` (milestone + paired version), the guarded writes (`write_title`, `write_rank`, `write_list` for Fix Versions and labels) and their journal. Every other write returns an error |
-| `src/wiki.rs` | Jira wiki markup → markdown for the detail panel |
+| `src/jira.rs` | Jira Data Center backend: `Client` (GETs plus three writes: `put_issue` for one field, `put_rank`, `post_comment`), `build_project` (pure mapping, tested with made-up projects), `versions_after` (milestone + paired version), the guarded writes (`write_title`, `write_rank`, `write_list` for Fix Versions and labels, `write_comment`) and their journal. Every other write returns an error |
+| `src/wiki.rs` | Jira wiki markup → markdown for the detail panel (`to_markdown`), markdown → wiki for comments (`to_wiki`) |
 | `src/people.rs` | Initials for the assignee column (`Last, First (…)`, clashes, aliases) |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |
 | `src/cache.rs` | Files in `~/.cache/lazysift/` (project cache, separators, UI state) |

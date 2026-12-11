@@ -1,5 +1,157 @@
-//! Jira wiki markup (Data Center / Server) → the markdown subset lazysift renders.
-//! Read-only: lazysift never sends converted text back.
+//! Jira wiki markup (Data Center / Server) ↔ the markdown subset lazysift renders.
+//! `to_markdown` for showing issues; `to_wiki` for comments lazysift sends.
+
+/// Convert markdown (as typed in lazysift's comment box) to Jira wiki markup: headings,
+/// lists, quotes, code, tables, bold / italic / strikethrough, inline code, links,
+/// mentions. Anything else stays as typed.
+pub fn to_wiki(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut fence = false;
+    let lines: Vec<&str> = md.lines().collect();
+    let mut k = 0;
+    while k < lines.len() {
+        let line = lines[k];
+        k += 1;
+        let t = line.trim();
+        if let Some(lang) = t.strip_prefix("```") {
+            if fence {
+                out.push("{code}".into());
+            } else if lang.trim().is_empty() {
+                out.push("{code}".into());
+            } else {
+                out.push(format!("{{code:{}}}", lang.trim()));
+            }
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            out.push(line.to_string());
+            continue;
+        }
+        // table: a header row followed by | --- | rows
+        if t.starts_with('|') && t.ends_with('|') && t.len() > 1 {
+            let cells = |r: &str| -> Vec<String> { r.trim().trim_matches('|').split('|').map(|c| inline_wiki(c.trim())).collect() };
+            let next_is_rule = lines.get(k).is_some_and(|n| {
+                let n = n.trim();
+                n.starts_with('|') && n.trim_matches('|').split('|').all(|c| {
+                    let c = c.trim();
+                    !c.is_empty() && c.chars().all(|ch| ch == '-' || ch == ':')
+                })
+            });
+            if next_is_rule {
+                out.push(format!("||{}||", cells(t).join("||")));
+                k += 1; // the | --- | row
+            } else {
+                out.push(format!("|{}|", cells(t).join("|")));
+            }
+            continue;
+        }
+        if t == "---" || t == "***" || t == "___" {
+            out.push("----".into());
+            continue;
+        }
+        if let Some(n) = (1..=6).find(|&n| t.starts_with(&format!("{} ", "#".repeat(n)))) {
+            out.push(format!("h{n}. {}", inline_wiki(t[n + 1..].trim())));
+            continue;
+        }
+        if let Some(q) = t.strip_prefix("> ").or_else(|| (t == ">").then_some("")) {
+            out.push(format!("bq. {}", inline_wiki(q)));
+            continue;
+        }
+        // lists: two spaces of indentation per level
+        let indent = line.len() - line.trim_start().len();
+        let level = indent / 2 + 1;
+        if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
+            out.push(format!("{} {}", "*".repeat(level), inline_wiki(rest)));
+            continue;
+        }
+        if let Some(dot) = t.find(". ").filter(|&d| d > 0 && d <= 3 && t[..d].chars().all(|c| c.is_ascii_digit())) {
+            out.push(format!("{} {}", "#".repeat(level), inline_wiki(&t[dot + 2..])));
+            continue;
+        }
+        out.push(inline_wiki(line.trim_end()));
+    }
+    if fence {
+        out.push("{code}".into()); // unclosed fence
+    }
+    out.join("\n")
+}
+
+/// Inline markdown → wiki: `code`, **bold**, *italic* / _italic_, ~~strike~~,
+/// [text](url), <url>, @name.
+fn inline_wiki(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    let find = |from: usize, pat: &str| -> Option<usize> {
+        let p: Vec<char> = pat.chars().collect();
+        (from..c.len().saturating_sub(p.len() - 1)).find(|&j| c[j..j + p.len()] == p[..])
+    };
+    while i < c.len() {
+        let rest = |n: usize| c[i + n..].iter().collect::<String>();
+        // `code`: copied as is
+        if c[i] == '`' {
+            if let Some(e) = find(i + 1, "`") {
+                out.push_str(&format!("{{{{{}}}}}", c[i + 1..e].iter().collect::<String>()));
+                i = e + 1;
+                continue;
+            }
+        }
+        if c[i] == '*' && c.get(i + 1) == Some(&'*') {
+            if let Some(e) = find(i + 2, "**").filter(|&e| e > i + 2) {
+                out.push_str(&format!("*{}*", inline_wiki(&c[i + 2..e].iter().collect::<String>())));
+                i = e + 2;
+                continue;
+            }
+        }
+        if c[i] == '~' && c.get(i + 1) == Some(&'~') {
+            if let Some(e) = find(i + 2, "~~").filter(|&e| e > i + 2) {
+                out.push_str(&format!("-{}-", inline_wiki(&c[i + 2..e].iter().collect::<String>())));
+                i = e + 2;
+                continue;
+            }
+        }
+        if (c[i] == '*' || c[i] == '_') && c.get(i + 1).is_some_and(|n| !n.is_whitespace()) && (i == 0 || !c[i - 1].is_alphanumeric()) {
+            let m = c[i];
+            if let Some(e) = (i + 2..c.len()).find(|&j| c[j] == m && !c[j - 1].is_whitespace() && c.get(j + 1).is_none_or(|n| !n.is_alphanumeric())) {
+                out.push_str(&format!("_{}_", inline_wiki(&c[i + 1..e].iter().collect::<String>())));
+                i = e + 1;
+                continue;
+            }
+        }
+        if c[i] == '[' {
+            if let Some(close) = find(i + 1, "](") {
+                if let Some(end) = find(close + 2, ")") {
+                    let text: String = c[i + 1..close].iter().collect();
+                    let url: String = c[close + 2..end].iter().collect();
+                    out.push_str(&format!("[{}|{}]", inline_wiki(&text), url));
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if c[i] == '<' && (rest(1).starts_with("http://") || rest(1).starts_with("https://")) {
+            if let Some(e) = find(i + 1, ">") {
+                out.push_str(&format!("[{}]", c[i + 1..e].iter().collect::<String>()));
+                i = e + 1;
+                continue;
+            }
+        }
+        if c[i] == '@' && (i == 0 || c[i - 1].is_whitespace()) {
+            let n = c[i + 1..].iter().take_while(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-')).count();
+            // a trailing dot ends the sentence, not the name
+            let n = if n > 0 && c[i + n] == '.' { n - 1 } else { n };
+            if n > 0 {
+                out.push_str(&format!("[~{}]", c[i + 1..i + 1 + n].iter().collect::<String>()));
+                i += 1 + n;
+                continue;
+            }
+        }
+        out.push(c[i]);
+        i += 1;
+    }
+    out
+}
 
 /// Convert a Jira wiki markup text to markdown.
 pub fn to_markdown(wiki: &str) -> String {
@@ -254,7 +406,7 @@ fn closing(chars: &[char], i: usize, m: char) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::to_markdown as md;
+    use super::{to_markdown as md, to_wiki};
 
     #[test]
     fn headings_lists_and_rules() {
@@ -295,6 +447,42 @@ mod tests {
         assert_eq!(md("{quote}\nsaid *this*\n{quote}"), "> said **this**");
         assert_eq!(md("||A||B||\n|1|2|"), "| A | B |\n| --- | --- |\n| 1 | 2 |");
         assert_eq!(md("line\\\\next"), "line  \nnext");
+    }
+
+    fn wiki(s: &str) -> String {
+        to_wiki(s)
+    }
+
+    #[test]
+    fn markdown_to_wiki() {
+        assert_eq!(wiki("**bold** and *it* and _it_ and ~~gone~~"), "*bold* and _it_ and _it_ and -gone-");
+        assert_eq!(wiki("use `a*b*c` here"), "use {{a*b*c}} here");
+        assert_eq!(wiki("see [the docs](https://example.com/a) or <https://example.com>"), "see [the docs|https://example.com/a] or [https://example.com]");
+        assert_eq!(wiki("ask @jdoe. Mail a@b.c"), "ask [~jdoe]. Mail a@b.c");
+        assert_eq!(wiki("# Title\n## Sub"), "h1. Title\nh2. Sub");
+        assert_eq!(wiki("- one\n  - nested\n1. first\n2. second"), "* one\n** nested\n# first\n# second");
+        assert_eq!(wiki("> quoted"), "bq. quoted");
+        assert_eq!(wiki("```rust\nlet *x* = 1;\n```"), "{code:rust}\nlet *x* = 1;\n{code}");
+        assert_eq!(wiki("| A | B |\n| --- | --- |\n| 1 | **2** |"), "||A||B||\n|1|*2*|");
+        assert_eq!(wiki("a * b * c, 2*3, snake_case_name"), "a * b * c, 2*3, snake_case_name");
+        assert_eq!(wiki("Größe **fett** — ok"), "Größe *fett* — ok");
+    }
+
+    /// What lazysift sends comes back the same when the comment is shown again.
+    #[test]
+    fn comment_round_trip() {
+        for m in [
+            "Plain text, with a comma.",
+            "**bold** and *italic*",
+            "- one\n- two",
+            "1. first\n1. second", // markdown numbers the items itself
+            "see [the docs](https://example.com/a)",
+            "`code` here",
+            "```\nraw *text*\n```",
+            "| A | B |\n| --- | --- |\n| 1 | 2 |",
+        ] {
+            assert_eq!(md(&wiki(m)), m, "{}", wiki(m));
+        }
     }
 
     #[test]

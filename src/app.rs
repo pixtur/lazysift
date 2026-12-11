@@ -78,6 +78,8 @@ pub enum Change {
     Versions { item: String, milestone: Option<String>, to: Vec<String> },
     IssueType { item: String, to: Option<String> },
     Labels { item: String, to: Vec<String> },
+    /// The (single) assignee, by display name; None: nobody.
+    Assignee { item: String, to: Option<String> },
     /// Close (with reason) or reopen an issue / PR.
     Closed { item: String, closed: bool, not_planned: bool },
     Move { item: String, after: Option<String> },
@@ -96,6 +98,8 @@ pub enum PopupKind {
     Milestone,
     Labels,
     CloseMilestone,
+    /// Assign to a person (A)
+    Assignee,
 }
 
 pub struct PopOpt {
@@ -721,6 +725,8 @@ impl App {
                 RemoteOp::AddLabels { content_id, .. } | RemoteOp::RemoveLabels { content_id, .. } => {
                     self.backend.check_write(content_id, "labels").is_ok()
                 }
+                RemoteOp::AddComment { content_id, .. } => self.backend.check_write(content_id, "comments").is_ok(),
+                RemoteOp::SetAssignee { content_id, .. } => self.backend.check_write(content_id, "assignee").is_ok(),
                 RemoteOp::Move { item_id, .. } => {
                     // the allowlist holds content ids (Jira: the issue key)
                     let cid = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == item_id)).and_then(|i| i.content_id.clone());
@@ -1768,6 +1774,7 @@ impl App {
                     | Change::Versions { item, .. }
                     | Change::IssueType { item, .. }
                     | Change::Labels { item, .. }
+                    | Change::Assignee { item, .. }
                     | Change::Closed { item, .. }
                     | Change::Text { item, .. } => ren(item),
                     Change::Move { item, after } => {
@@ -2064,6 +2071,7 @@ impl App {
                 | Change::Versions { item, .. }
                 | Change::IssueType { item, .. }
                 | Change::Labels { item, .. }
+                | Change::Assignee { item, .. }
                 | Change::Closed { item, .. } => Some(item.clone()),
                 _ => None,
             })
@@ -2178,6 +2186,23 @@ impl App {
                 .map(|n| format!("#{n}"))
                 .unwrap_or_else(|| "1 item".into()),
             _ => format!("{} issues", ids.len()),
+        }
+    }
+
+    /// `A`: assign the targets to me; if they all are mine already, unassign them.
+    fn assign_to_me(&mut self) {
+        let Some(p) = &self.project else { return };
+        if p.viewer.is_empty() {
+            return self.info("Unknown who you are in this tracker");
+        }
+        let me = p.viewer.clone();
+        let targets = self.targets();
+        let mine = targets.iter().all(|id| p.items.iter().find(|i| &i.id == id).is_some_and(|i| i.assignees == [me.clone()]));
+        let to = if mine { None } else { Some(me.clone()) };
+        let changes: Vec<Change> = targets.iter().map(|id| Change::Assignee { item: id.clone(), to: to.clone() }).collect();
+        let subj = self.subject(&targets);
+        if self.apply_group(changes, true) > 0 {
+            self.info(if mine { format!("Unassigned {subj}") } else { format!("Assigned {subj} to you") });
         }
     }
 
@@ -2785,6 +2810,20 @@ impl App {
                 }
                 ("Type", o, first.issue_type.clone())
             }
+            PopupKind::Assignee => {
+                // you first, then everyone assigned in this project (by name)
+                let me = (!p.viewer.is_empty()).then(|| p.viewer.clone());
+                let mut people: Vec<String> = p.items.iter().flat_map(|i| i.assignees.iter().cloned()).collect();
+                people.sort_by_key(|n| n.to_lowercase());
+                people.dedup();
+                people.retain(|n| Some(n) != me.as_ref());
+                let mut o = vec![none("(nobody)")];
+                for n in me.iter().chain(&people) {
+                    let label = if Some(n) == me.as_ref() { format!("{n} (me)") } else { n.clone() };
+                    o.push(PopOpt { name: label, value: Some(n.clone()), color: theme::TEXT, checked: false });
+                }
+                ("Assign to", o, first.assignees.first().cloned())
+            }
             PopupKind::Labels => {
                 let items: Vec<&Item> = p.items.iter().filter(|i| targets.contains(&i.id)).collect();
                 let mut o: Vec<PopOpt> = p
@@ -3044,6 +3083,7 @@ impl App {
                     PopupKind::Status => Change::Status { item, to },
                     PopupKind::Size => Change::Size { item, to },
                     PopupKind::Type => Change::IssueType { item, to },
+                    PopupKind::Assignee => Change::Assignee { item, to },
                     _ => Change::Milestone { item, to },
                 });
             }
@@ -3055,6 +3095,8 @@ impl App {
                 (PopupKind::Type, None) => format!("Cleared type of {subj}"),
                 (PopupKind::Status, Some(v)) => format!("Set {subj} to {v}"),
                 (PopupKind::Status, None) => format!("Cleared status of {subj}"),
+                (PopupKind::Assignee, Some(v)) => format!("Assigned {subj} to {v}"),
+                (PopupKind::Assignee, None) => format!("Unassigned {subj}"),
                 (_, Some(v)) => format!("Sized {subj} as {v}"),
                 (_, None) => format!("Cleared size of {subj}"),
             };
@@ -3810,10 +3852,18 @@ impl App {
             let field = match k.code {
                 KeyCode::Char('m' | 'M' | '<' | '>') if plain => Some("milestone"),
                 KeyCode::Char('t') if plain => Some("labels"),
+                KeyCode::Char('a' | 'A') if plain => Some("assignee"),
                 _ => None,
             };
             if let Some(field) = field {
                 if let Err(e) = self.may_write(field) {
+                    return self.info(e);
+                }
+            } else if k.code == KeyCode::Char('c') && plain && self.focused_sep().is_none() {
+                // a comment goes to the issue under the cursor
+                let cid = self.focused().and_then(|it| it.content_id.clone());
+                let ok = cid.ok_or_else(|| "No issue under the cursor".to_string()).and_then(|c| self.backend.check_write(&c, "comments"));
+                if let Err(e) = ok {
                     return self.info(e);
                 }
             } else if rename {
@@ -3845,7 +3895,7 @@ impl App {
         // Below the divider: issues outside the filters can be edited, not ordered.
         if self.cursor_in_extras() {
             let structural = match k.code {
-                KeyCode::Char('J' | 'K' | '-' | ',' | 'n' | 'a') => true,
+                KeyCode::Char('J' | 'K' | '-' | ',' | 'n') => true,
                 KeyCode::Char(c) if ")!@#$%^&*(".contains(c) => true,
                 KeyCode::Char('j' | 'k') => ctrl,
                 KeyCode::Up | KeyCode::Down => ctrl || shift,
@@ -3893,11 +3943,12 @@ impl App {
                     }
                     self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
                 }
-                Change::Move { item, .. } | Change::Versions { item, .. } | Change::Labels { item, .. } => {
+                Change::Move { item, .. } | Change::Versions { item, .. } | Change::Labels { item, .. } | Change::Assignee { item, .. } => {
                     let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
                     let field = match c {
                         Change::Move { .. } => "rank",
                         Change::Versions { .. } => "milestone",
+                        Change::Assignee { .. } => "assignee",
                         _ => "labels",
                     };
                     self.backend.check_write(it.content_id.as_deref().unwrap_or(""), field)?;
@@ -3939,6 +3990,7 @@ impl App {
                 | Change::Versions { item, .. }
                 | Change::IssueType { item, .. }
                 | Change::Labels { item, .. }
+                | Change::Assignee { item, .. }
                 | Change::Closed { item, .. } => item,
                 _ => continue,
             };
@@ -3995,8 +4047,11 @@ impl App {
             KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(false),
             KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.move_focused(true),
             KeyCode::Char('-') => self.separator_key(),
-            KeyCode::Char('n') | KeyCode::Char('a') => self.open_new_issue(),
+            KeyCode::Char('n') => self.open_new_issue(),
             KeyCode::Char('T') => self.open_popup(PopupKind::Type),
+            KeyCode::Char('a' | 'A') if self.read_only.is_none() => self.info("Assigning works with Jira only (so far)"),
+            KeyCode::Char('a') => self.open_popup(PopupKind::Assignee),
+            KeyCode::Char('A') => self.assign_to_me(),
             KeyCode::Char(',') => {
                 if self.focused_id().is_some() || !self.selected.is_empty() {
                     self.group_prefix = true;
@@ -4259,6 +4314,17 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
                 vec![RemoteOp::SetVersions { content_id: cid, add, remove }]
             };
             Ok(Some((Change::Versions { item, milestone: old_milestone, to: old }, ops)))
+        }
+        Change::Assignee { item, to } => {
+            let i = idx_of(p, &item)?;
+            let it = &p.items[i];
+            if it.assignees.first() == to.as_ref() && it.assignees.len() <= 1 {
+                return Ok(None);
+            }
+            let cid = it.content_id.clone().ok_or("drafts have no assignee")?;
+            let old = it.assignees.first().cloned();
+            p.items[i].assignees = to.iter().cloned().collect();
+            Ok(Some((Change::Assignee { item, to: old }, vec![RemoteOp::SetAssignee { content_id: cid, to }])))
         }
         Change::IssueType { item, to } => {
             let i = idx_of(p, &item)?;
@@ -4684,6 +4750,9 @@ mod tests {
         let t = std::time::Instant::now();
         let p = _rt_block(backend.load()).unwrap();
         println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        let (known, ambiguous, me) = backend.people_summary(&p.viewer);
+        let assignees: std::collections::HashSet<&String> = p.items.iter().flat_map(|i| &i.assignees).collect();
+        println!("people: {known} known, {ambiguous} ambiguous, viewer known: {me}, {} distinct assignees", assignees.len());
         // milestones: each one with its paired version (or refused)
         let ms = p.milestones();
         let refused: Vec<String> = ms.iter().filter_map(|(m, _)| backend.versions_after("", &[], Some(m)).err()).collect();
@@ -5349,6 +5418,109 @@ mod tests {
                 .unwrap_or_default()
         };
         assert!(line("Bug").contains('•') && line("Task").contains('◦'));
+    }
+
+    /// Jira with assignee writes: A assigns to me (again: unassigns), a offers me first
+    /// and the people of the project, undo restores; others are refused.
+    #[test]
+    fn assign_on_jira() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: vec!["PROJ-1".into()],
+                fields: vec!["assignee".into()],
+                per_minute: 100,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        let p = a.project.as_mut().unwrap();
+        p.viewer = "Doe, Jane".into();
+        for (it, key) in p.items.iter_mut().zip(["PROJ-1", "PROJ-2"]) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+        }
+        p.items[1].assignees = vec!["Roe, Rick".into()];
+        a.focus = Focus::List;
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let who = |a: &App| a.project.as_ref().unwrap().items[0].assignees.join(",");
+        focus(&mut a, "A");
+        a.on_key(k('A'));
+        assert_eq!(who(&a), "Doe, Jane");
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains(r#"SetAssignee { content_id: "PROJ-1", to: Some("Doe, Jane") }"#), "{ops:?}");
+        a.on_key(k('A'));
+        assert_eq!(who(&a), "", "mine already: unassigned");
+        a.on_key(k('u'));
+        assert_eq!(who(&a), "Doe, Jane", "undo");
+        assert_eq!(sent_ops().len(), 2);
+        // the popup: nobody, me first, then the others
+        a.on_key(k('a'));
+        let pp = a.popup.as_ref().unwrap();
+        let names: Vec<&str> = pp.options.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["(nobody)", "Doe, Jane (me)", "Roe, Rick"]);
+        let rick = pp.visible().iter().position(|&i| pp.options[i].name == "Roe, Rick").unwrap();
+        a.popup.as_mut().unwrap().cursor = rick;
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(who(&a), "Roe, Rick");
+        assert_eq!(sent_ops().len(), 1);
+        // not allowlisted
+        focus(&mut a, "B");
+        a.on_key(k('A'));
+        assert!(a.message.as_ref().unwrap().0.contains("PROJ-2"));
+        a.on_key(k('a'));
+        assert!(a.popup.is_none());
+        assert!(sent_ops().is_empty());
+    }
+
+    /// Jira with comment writes: c on an allowlisted issue opens the box and sends the
+    /// comment; on others it is refused before the box opens.
+    #[test]
+    fn comment_writes_on_jira() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: vec!["PROJ-1".into()],
+                fields: vec!["comments".into()],
+                per_minute: 100,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        for (it, key) in a.project.as_mut().unwrap().items.iter_mut().zip(["PROJ-1", "PROJ-2"]) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+        }
+        a.focus = Focus::List;
+        sent_ops();
+        focus(&mut a, "B");
+        a.on_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(a.input.is_none());
+        assert!(a.message.as_ref().unwrap().0.contains("PROJ-2"));
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('c')));
+        assert!(a.input.is_some(), "{:?}", a.message);
+        a.on_paste("**Done**, see PR");
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains("AddComment") && ops[0].contains("**Done**, see PR"), "{ops:?}");
     }
 
     /// Many labels: the popup shows the most used ones (sorted by name) and those of the

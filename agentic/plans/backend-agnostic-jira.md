@@ -232,6 +232,25 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 
 ### Stage 4: comments
 
+- [x] `c` on an issue with `comments` on the field allowlist; `RemoteOp::AddComment` →
+      `write_comment`: allowlist, scope (search), journal, dry run, `POST
+      /issue/{key}/comment` with only `body`, read back by id. The issue needn't be
+      unchanged (others' edits don't block a comment); the snapshot follows the
+      comment's `updated` only if it was current.
+- [x] Markdown → wiki (`wiki::to_wiki`), round trip through `to_markdown` tested.
+      Never edits or deletes comments.
+- [ ] Tested by the user: dry run, then live on the test ticket.
+
+### Stage 4b: assignee (asked for by the user, 2026-12-11)
+
+- [x] `a` (popup: nobody, me, people assigned in the project) and `A` (assign to me /
+      unassign; the user's choice: `a` no longer means new issue, no extra `i`); `Change::Assignee` with undo; `RemoteOp::SetAssignee` with the display
+      name. The backend maps display name → login from the users seen in the scope
+      (assignee, reporter, myself); a display name two logins share is refused.
+      `PUT /issue/{key}` with only `fields.assignee`, read back to verify.
+- [x] Live read-only check: 23 people known, none ambiguous, the viewer among them.
+- [ ] Tested by the user: dry run, then live.
+
 ### Stage 5: status transitions (`d`, `x`, status panel)
 
 - [ ] Load transitions per issue (`/transitions`). Never guess a transition id.

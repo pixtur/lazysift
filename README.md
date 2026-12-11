@@ -91,7 +91,7 @@ repositories involved.
 
 lazysift can show a Jira **Data Center / Server** project. For now it is **read-only**:
 it sends only read requests, and every key that would change something says so instead.
-The exceptions are [titles, order, milestones and labels](#changing-titles-order-milestones-and-labels), which you switch on per issue.
+The exceptions are listed in [Writing to Jira](#writing-to-jira); you switch them on per issue and field.
 You can browse, filter, search, select, copy, open issues in the browser and use local
 [groups](#groups-local-separators).
 
@@ -158,10 +158,11 @@ Bug = "󰃤"
 List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 `statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
 
-### Changing titles, order, milestones and labels
+### Writing to Jira
 
 Opt-in. lazysift can change the **title**, the **rank** (the order), the **milestone**
-(Fix Version) and the **labels** of issues you list by key, and nothing else. It is off by default and can only be switched on in
+(Fix Version), the **labels** and the **assignee** of issues you list by key, and add
+**comments** to them, and nothing else. It is off by default and can only be switched on in
 your personal `.lazysift.local.toml` (in `.lazysift.toml` it is an error, so a committed
 file never turns it on for the team):
 
@@ -169,7 +170,7 @@ file never turns it on for the team):
 [jira.writes]
 enabled = true
 issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the scope)
-fields  = ["title", "rank", "milestone", "labels"]   # allowlist: what may change
+fields  = ["title", "rank", "milestone", "labels", "comments", "assignee"]   # allowlist: what may change
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session
 # per_minute = 3         # more than this per minute: lazysift asks (y/n)
@@ -188,6 +189,14 @@ new milestone's paired version is added, too: `2026.REL07.1` + `R26.07` becomes
 `2026.REL08.1` + `R26.08`. lazysift never creates versions: if one of the two doesn't exist
 in Jira, nothing changes. `t` adds and removes labels (existing ones). Both send only the
 values to add and remove, so values someone else set meanwhile stay.
+
+`c` adds a comment to the issue under the cursor. You type markdown; lazysift sends it
+as Jira wiki markup (bold, italic, code, lists, links, tables, `@name` mentions) and reads
+it back to verify. A comment can't be undone in lazysift (it is never deleted).
+
+`a` assigns the selected issues (popup: nobody, you, then everyone assigned in the
+project); `A` assigns them to you, or unassigns them if they are yours already. lazysift
+knows people from the scope (assignees, reporters); a name two people share is refused.
 
 Before sending, lazysift checks again that the issue is still inside the `scope` and that
 nobody changed it in Jira since it was loaded. It writes the old and new value to a journal
@@ -294,7 +303,7 @@ that entry **flashes** briefly so you see where it went.
 
 ### Creating issues
 
-`n` (or `a`) asks for a title and inserts the new issue **below the cursor**. On a separator, it goes
+`n` asks for a title and inserts the new issue **below the cursor**. On a separator, it goes
 to the **top of that group**. It takes what you are looking at from the filters:
 
 - the **milestone** filter (e.g. *v4.5*);
@@ -383,10 +392,12 @@ Press **`?`** in the app for the same list.
 | `M` / `>` | Move to the next open milestone |
 | `<` | Move to the previous open milestone |
 | `t` | Labels (popup, multi-select; `◪` = only some of the selected issues have it, left as it is unless you toggle it) |
+| `a` | Assign (popup; Jira) |
+| `A` | Assign to me; again: unassign (Jira) |
 | `T` | Issue type: Bug, Feature, … (popup; issues only, PRs have no type) |
 | `s` | Status (popup) |
 | `z` | Size (popup) |
-| `n` (or `a`) | New issue below the cursor (on a separator: at the top of its group). Milestone, status and label come from the active filters |
+| `n` | New issue below the cursor (on a separator: at the top of its group). Milestone, status and label come from the active filters |
 | `r` | Rename (edit the title inline) |
 | `e` | Edit the description inline (see [Editing text](#editing-text)) |
 | `E` | Edit title + description in `$VISUAL` / `$EDITOR` |

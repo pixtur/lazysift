@@ -45,6 +45,13 @@ All notable changes to lazysift. The format follows
   selected or not; `◦` = only other selected issues. Its labels stay in the shortened
   label list.
 - Fixed: a crash when one label change both removed and added labels.
+- Jira: **assigning** allowlisted issues (`fields = ["assignee"]`): `a` picks a person
+  (you first, then everyone assigned in the project), `A` assigns to you or unassigns.
+- Keys: `a` no longer creates an issue (only `n` does); it assigns now.
+  Undo works; the login name comes from the people seen in the scope.
+- Jira: **comments** on allowlisted issues (`c`, `fields = ["comments"]`). Typed as
+  markdown, sent as Jira wiki markup, read back to verify; same guards as other writes
+  (scope, journal, dry run, limits).
 - Jira, fixed: a second write to the same issue (e.g. adding, then removing labels) was
   refused as "changed in Jira since it was loaded": Jira's search gives `updated` to the
   second, reading the issue gives milliseconds. The check compares to the second now
