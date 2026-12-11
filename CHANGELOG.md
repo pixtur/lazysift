@@ -40,6 +40,8 @@ All notable changes to lazysift. The format follows
 - Your own initials are bold in the assignee column.
 - The mouse wheel scrolls the issue list and the sidebar panels instead of moving the
   focused issue or changing the filter.
+- The focused issue stands out more: a bar at the left edge, a bold title and a brighter
+  number.
 
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.

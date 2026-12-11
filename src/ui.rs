@@ -360,6 +360,9 @@ struct RowCtx {
     people: std::collections::HashMap<String, String>,
     /// all issues share one Jira project: the key column shows only the number
     number_only: bool,
+    /// the focused issue (emphasized: bar, bold title, bright number)
+    cursor: Option<String>,
+    list_focused: bool,
 }
 
 /// Person colors: calm, distinct on the dark background.
@@ -383,7 +386,7 @@ impl RowCtx {
         let mut prefixes = p.into_iter().flat_map(|p| p.items.iter()).filter_map(|i| i.key.as_deref()?.rsplit_once('-').map(|x| x.0));
         let first = prefixes.next();
         let number_only = first.is_some() && prefixes.all(|x| Some(x) == first);
-        RowCtx { cols, people, number_only }
+        RowCtx { cols, people, number_only, cursor: app.focused_id(), list_focused: app.focus == Focus::List }
     }
 
     fn key_text(&self, it: &Item) -> String {
@@ -459,7 +462,15 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
     } else {
         TEXT
     };
-    let mut cells = vec![Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(YELLOW).bold()))];
+    let is_cur = ctx.cursor.as_deref() == Some(it.id.as_str());
+    let mark = if is_sel {
+        Span::styled(ic.selected, fg(YELLOW).bold())
+    } else if is_cur {
+        Span::styled("▍", fg(if ctx.list_focused { LAVENDER } else { OVERLAY0 }))
+    } else {
+        Span::raw(" ")
+    };
+    let mut cells = vec![Cell::from(mark)];
     for &c in &ctx.cols {
         cells.push(match c {
             C::State => {
@@ -477,11 +488,11 @@ fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
                 let (m, col) = priority_mark(app, it);
                 Cell::from(Span::styled(m, fg(col)))
             }
-            C::Key => Cell::from(Span::styled(ctx.key_text(it), fg(OVERLAY0))),
+            C::Key => Cell::from(Span::styled(ctx.key_text(it), fg(if is_cur { SUBTEXT } else { OVERLAY0 }))),
             C::Title => Cell::from(Line::from(highlight(
                 &clean(&it.title),
                 &app.search,
-                if is_sel { fg(tcol).bold() } else { fg(tcol) },
+                if is_sel || is_cur { fg(tcol).bold() } else { fg(tcol) },
             ))),
             C::Assignee => Cell::from(match it.assignees.first().and_then(|a| Some((a, ctx.people.get(a)?))) {
                 Some((a, s)) => {

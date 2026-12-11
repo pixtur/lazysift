@@ -4374,6 +4374,27 @@ mod tests {
         assert!(a.list_offset <= 1);
     }
 
+    /// The focused row stands out: a bar at the left, the title in bold.
+    #[test]
+    fn focused_row_is_emphasized() {
+        let (mut a, _rt) = app(&["Apple", "Banana"]);
+        a.focus = Focus::List;
+        focus(&mut a, "Banana");
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let t = a.hits.table;
+        let row_of = |name: &str| (t.y..t.y + t.height).find(|&y| (t.x..t.x + t.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains(name)).unwrap();
+        let title_bold = |name: &str| {
+            let y = row_of(name);
+            let line: String = (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            let x = line[..line.find(name).unwrap()].chars().count() as u16;
+            (buf[(t.x, y)].symbol().to_string(), buf[(x, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+        };
+        assert_eq!(title_bold("Banana"), ("▍".to_string(), true));
+        assert_eq!(title_bold("Apple"), (" ".to_string(), false));
+    }
+
     /// Milestones are listed latest first; M still steps to the next (later) one.
     #[test]
     fn milestones_latest_first_and_step_forward() {
