@@ -175,6 +175,8 @@ pub struct Created {
     pub content_id: String,
     pub number: u64,
     pub url: String,
+    /// The tracker's key (Jira: `PROJ-123`).
+    pub key: Option<String>,
 }
 
 impl RemoteOp {

@@ -45,6 +45,10 @@ All notable changes to lazysift. The format follows
   selected or not; `◦` = only other selected issues. Its labels stay in the shortened
   label list.
 - Fixed: a crash when one label change both removed and added labels.
+- Jira: **creating issues** (`n`, `fields = ["create"]`). Type, component, milestone and
+  label come from the filters, the config or the scope's most common values; Jira's
+  create screen is checked first; the new issue is read back, checked against the scope
+  and ranked below the cursor. At most 3 at once; never deleted.
 - Jira: **assigning** allowlisted issues (`fields = ["assignee"]`): `a` picks a person
   (you first, then everyone assigned in the project; with their colored initials, the
   current assignee marked ●), `A` assigns to you or unassigns.

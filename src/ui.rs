@@ -1259,7 +1259,7 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     let limited: Vec<(&str, &str)> = {
         let w = writes.as_deref().unwrap_or("");
         let mut v = Vec::new();
-        for (field, key, what) in [("rank", "JK", "rank"), ("title", "r", "rename"), ("milestone", "m/M", "milestone"), ("labels", "t", "labels"), ("comments", "c", "comment"), ("assignee", "a/A", "assign")] {
+        for (field, key, what) in [("rank", "JK", "rank"), ("title", "r", "rename"), ("milestone", "m/M", "milestone"), ("labels", "t", "labels"), ("comments", "c", "comment"), ("assignee", "a/A", "assign"), ("create", "n", "new")] {
             if w.contains(field) {
                 v.push((key, what));
             }

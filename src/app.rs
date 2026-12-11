@@ -747,6 +747,7 @@ impl App {
                 }
                 RemoteOp::AddComment { content_id, .. } => self.backend.check_write(content_id, "comments").is_ok(),
                 RemoteOp::SetAssignee { content_id, .. } => self.backend.check_write(content_id, "assignee").is_ok(),
+                RemoteOp::CreateIssue { .. } => self.backend.check_write("", "create").is_ok(),
                 RemoteOp::Move { item_id, .. } => {
                     // the allowlist holds content ids (Jira: the issue key)
                     let cid = self.project.as_ref().and_then(|p| p.items.iter().find(|i| &i.id == item_id)).and_then(|i| i.content_id.clone());
@@ -868,8 +869,12 @@ impl App {
                 if let Some(it) = self.project.as_mut().and_then(|p| p.items.iter_mut().find(|i| i.id == c.item_id)) {
                     it.number = Some(c.number);
                     it.url = Some(c.url.clone());
+                    it.key = c.key.clone();
                 }
-                self.info(format!("Created #{}", c.number));
+                self.info(match &c.key {
+                    Some(k) => format!("Created {k}"),
+                    None => format!("Created #{}", c.number),
+                });
             }
             Msg::Created(_, Err(_)) => {} // reported by OpDone (→ reload removes the placeholder)
             Msg::Polled(r, started) => {
@@ -1725,6 +1730,18 @@ impl App {
             let title = if lines.len() == 1 { bullet(title).unwrap_or(title) } else { title };
             Err((title.to_string(), it.next().unwrap_or("").trim().to_string()))
         }
+    }
+
+    /// Limited writes (Jira): a few new issues at a time, within the rate limit.
+    fn create_refused(&mut self, text: &str) -> Option<String> {
+        self.read_only?;
+        let n = self.new_issue_plan(text).map_or(1, |t| t.len());
+        if n > CONFIRM_OVER {
+            return Some(format!("Create at most {CONFIRM_OVER} issues at once here ({n} given)"));
+        }
+        let max = self.backend.writes_per_minute()?;
+        self.write_times.retain(|t| t.elapsed() < Duration::from_secs(60));
+        (self.write_times.len() + n > max).then(|| format!("{} writes in the last minute; try again in a moment", self.write_times.len()))
     }
 
     fn submit_new_issues(&mut self, text: &str) {
@@ -3582,7 +3599,13 @@ impl App {
             return self.submit_separator(ip);
         }
         if ip.kind == InputKind::NewIssue {
-            return self.submit_new_issues(&ip.input.text());
+            let text = ip.input.text();
+            if let Some(why) = self.create_refused(&text) {
+                // the text stays in the box
+                self.input = Some(ip);
+                return self.info(why);
+            }
+            return self.submit_new_issues(&text);
         }
         let text = ip.input.text().trim().to_string();
         let Some(p) = self.project.as_mut() else { return };
@@ -3889,6 +3912,10 @@ impl App {
             };
             if let Some(field) = field {
                 if let Err(e) = self.may_write(field) {
+                    return self.info(e);
+                }
+            } else if k.code == KeyCode::Char('n') && plain {
+                if let Err(e) = self.backend.check_write("", "create") {
                     return self.info(e);
                 }
             } else if k.code == KeyCode::Char('c') && plain && self.focused_sep().is_none() {
@@ -4825,6 +4852,27 @@ mod tests {
         let t = std::time::Instant::now();
         let p = _rt_block(backend.load()).unwrap();
         println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        // a new issue, prepared only (createmeta is read; nothing is sent)
+        let repo = &p.repos[0];
+        let ms = repo.milestones.iter().find(|m| m.open).map(|m| m.id.clone());
+        let new = |milestone_id: Option<String>, issue_type_id: Option<String>| RemoteOp::CreateIssue {
+            temp_item: "tmp:item:1".into(),
+            temp_content: "tmp:content:1".into(),
+            repo_id: repo.id.clone(),
+            title: "lazysift preview (never sent)".into(),
+            body: "Some **text**".into(),
+            milestone_id,
+            issue_type_id,
+            label_ids: vec![],
+            project_id: String::new(),
+            status: None,
+            after_id: p.items.first().map(|i| i.id.clone()),
+        };
+        println!("create preview: {:?}", backend.preview_create(&new(None, None)).map(|f| f.to_string()));
+        println!("create preview with milestone: {:?}", backend.preview_create(&new(ms, None)).map(|f| f["fixVersions"].to_string()));
+        for t in &p.issue_types {
+            println!("create preview as {}: {:?}", t.name, backend.preview_create(&new(None, Some(t.id.clone()))).map(|f| f["issuetype"].to_string()));
+        }
         let (known, ambiguous, me) = backend.people_summary(&p.viewer);
         let assignees: std::collections::HashSet<&String> = p.items.iter().flat_map(|i| &i.assignees).collect();
         println!("people: {known} known, {ambiguous} ambiguous, viewer known: {me}, {} distinct assignees", assignees.len());
@@ -5586,6 +5634,53 @@ mod tests {
         assert!(sent_ops().is_empty());
     }
 
+    /// Jira with create writes: n opens the box only with `create` allowed; up to three
+    /// issues at once, more are refused and the text stays.
+    #[test]
+    fn create_on_jira() {
+        let jira = |fields: &[&str]| {
+            let cfg = crate::config::JiraConfig {
+                url: "https://jira.example.com".into(),
+                scope: "project = PROJ".into(),
+                fields: Default::default(),
+                create: Default::default(),
+                board: None,
+                writes: crate::config::JiraWrites {
+                    enabled: true,
+                    issues: vec!["PROJ-1".into()],
+                    fields: fields.iter().map(|f| f.to_string()).collect(),
+                    per_minute: 100,
+                    ..Default::default()
+                },
+            };
+            crate::jira::Jira::new(cfg, "t".into())
+        };
+        let (mut a, _rt) = app(&["A", "B"]);
+        let b = jira(&["title"]);
+        a.read_only = b.read_only();
+        a.backend = Arc::new(b);
+        a.focus = Focus::List;
+        focus(&mut a, "A");
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(a.input.is_none());
+        assert!(a.message.as_ref().unwrap().0.contains("create"), "{:?}", a.message);
+        a.backend = Arc::new(jira(&["create"]));
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        assert!(a.input.is_some(), "{:?}", a.message);
+        a.on_paste("- one\n- two\n- three\n- four");
+        a.submit_input();
+        assert!(a.input.is_some(), "four at once: refused, the text stays");
+        assert!(a.message.as_ref().unwrap().0.contains("at most 3"), "{:?}", a.message);
+        assert!(sent_ops().is_empty());
+        a.input = None;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("A new one");
+        a.submit_input();
+        let ops = sent_ops();
+        assert!(ops.len() == 1 && ops[0].contains("CreateIssue") && ops[0].contains("A new one"), "{ops:?}");
+    }
+
     /// Jira with comment writes: c on an allowlisted issue opens the box and sends the
     /// comment; on others it is refused before the box opens.
     #[test]
@@ -6299,7 +6394,7 @@ mod tests {
         assert!(format!("{:?}", op.translate(&ids)).contains("I_real"));
         a.on_msg(Msg::Created(
             "tmp:item:1".into(),
-            Ok(crate::backend::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into() }),
+            Ok(crate::backend::Created { item_id: "PVTI_new".into(), content_id: "I_real".into(), number: 1200, url: "u".into(), key: None }),
         ));
         let it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == "PVTI_new").expect("renamed");
         assert_eq!((it.number, it.content_id.as_deref(), it.closed), (Some(1200), Some("I_real"), true));

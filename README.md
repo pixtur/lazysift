@@ -161,8 +161,8 @@ List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 ### Writing to Jira
 
 Opt-in. lazysift can change the **title**, the **rank** (the order), the **milestone**
-(Fix Version), the **labels** and the **assignee** of issues you list by key, and add
-**comments** to them, and nothing else. It is off by default and can only be switched on in
+(Fix Version), the **labels** and the **assignee** of issues you list by key, add
+**comments** to them, and **create** issues, and nothing else. It is off by default and can only be switched on in
 your personal `.lazysift.local.toml` (in `.lazysift.toml` it is an error, so a committed
 file never turns it on for the team):
 
@@ -170,7 +170,7 @@ file never turns it on for the team):
 [jira.writes]
 enabled = true
 issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the scope)
-fields  = ["title", "rank", "milestone", "labels", "comments", "assignee"]   # allowlist: what may change
+fields  = ["title", "rank", "milestone", "labels", "comments", "assignee", "create"]   # allowlist: what may change
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session
 # per_minute = 3         # more than this per minute: lazysift asks (y/n)
@@ -197,6 +197,21 @@ it back to verify. A comment can't be undone in lazysift (it is never deleted).
 `a` assigns the selected issues (popup: nobody, you, then everyone assigned in the
 project); `A` assigns them to you, or unassigns them if they are yours already. lazysift
 knows people from the scope (assignees, reporters); a name two people share is refused.
+
+`n` creates an issue below the cursor (with `create` on the field list; the issue list
+doesn't apply, a new issue has no key yet). It gets:
+
+- the type of the type filter, else `[jira.create] type`, else the type most issues in
+  the scope have;
+- `[jira.create] component`, else, if every issue in the scope has a component, the
+  most used one;
+- the milestone (with its paired version) and the label of the active filters, you as
+  reporter, the description as wiki markup.
+
+lazysift asks Jira's create screen first and refuses (nothing sent) when a required
+field would be missing. Afterwards it checks that the issue is inside the scope and ranks
+it below the cursor (if `rank` is allowed). At most 3 issues at once. lazysift never
+deletes issues: one created by mistake has to be closed or deleted in Jira.
 
 Before sending, lazysift checks again that the issue is still inside the `scope` and that
 nobody changed it in Jira since it was loaded. It writes the old and new value to a journal

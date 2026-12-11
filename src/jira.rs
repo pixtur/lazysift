@@ -139,6 +139,26 @@ impl Client {
         str_of(&v["id"]).ok_or_else(|| anyhow!("Jira created the comment but sent no id"))
     }
 
+    /// Create one issue with these fields; returns its key. Nothing else is sent.
+    async fn post_issue(&self, fields: &Value) -> Result<String> {
+        let path = "/rest/api/2/issue";
+        let resp = self
+            .http
+            .post(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .json(&serde_json::json!({ "fields": fields }))
+            .send()
+            .await
+            .with_context(|| format!("POST {path}"))?;
+        let status = resp.status();
+        let v: Value = resp.json().await.unwrap_or_default();
+        if status.as_u16() != 201 {
+            bail!("Jira HTTP {status} for POST {path}: {} {}", v["errorMessages"], v["errors"]);
+        }
+        str_of(&v["key"]).filter(|k| crate::config::is_issue_key(k)).ok_or_else(|| anyhow!("Jira created an issue but sent no key"))
+    }
+
     /// Set the summary of one issue. Nothing else is sent.
     async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
         self.put_issue(key, &summary_body(summary)).await
@@ -184,6 +204,133 @@ fn learn_people<'a>(people: &mut HashMap<String, Option<String>>, users: impl It
             }
         }
     }
+}
+
+/// Issue types and components of the scope's issues, with counts: a new issue gets
+/// the same kind of values, so it stays inside the scope.
+#[derive(Default, Debug, Clone)]
+struct ScopeStats {
+    /// (id, name, issues)
+    types: Vec<(String, String, usize)>,
+    /// (name, issues)
+    components: Vec<(String, usize)>,
+    total: usize,
+    without_component: usize,
+}
+
+impl ScopeStats {
+    fn of(issues: &[Value]) -> Self {
+        let mut s = ScopeStats { total: issues.len(), ..Default::default() };
+        for i in issues {
+            let f = &i["fields"];
+            if let (Some(id), Some(name)) = (str_of(&f["issuetype"]["id"]), str_of(&f["issuetype"]["name"])) {
+                match s.types.iter_mut().find(|t| t.0 == id) {
+                    Some(t) => t.2 += 1,
+                    None => s.types.push((id, name, 1)),
+                }
+            }
+            let comps: Vec<String> = f["components"].as_array().into_iter().flatten().filter_map(|c| str_of(&c["name"])).collect();
+            if comps.is_empty() {
+                s.without_component += 1;
+            }
+            for c in comps {
+                match s.components.iter_mut().find(|x| x.0 == c) {
+                    Some(x) => x.1 += 1,
+                    None => s.components.push((c, 1)),
+                }
+            }
+        }
+        // most used first (ties: by name), so the default is the first
+        s.types.sort_by(|a, b| b.2.cmp(&a.2).then(a.1.cmp(&b.1)));
+        s.components.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        s
+    }
+}
+
+/// Type (id, name) and component of a new issue: the type of the active filter, else
+/// `[jira.create] type`, else the scope's most used type; the component from
+/// `[jira.create] component`, else, if every issue in the scope has one, the most used.
+/// Values the scope's issues don't have are refused: the new issue would fall out.
+fn create_kind(cfg: &JiraConfig, stats: &ScopeStats, filter_type: Option<&str>) -> Result<((String, String), Option<String>), String> {
+    let pick_type = |name: &str, from: &str| {
+        stats
+            .types
+            .iter()
+            .find(|t| t.0 == name || t.1 == name)
+            .map(|t| (t.0.clone(), t.1.clone()))
+            .ok_or(format!("{from} \"{name}\" isn't a type of any issue in the scope; nothing sent"))
+    };
+    let ty = match (filter_type, &cfg.create.issue_type) {
+        (Some(t), _) => pick_type(t, "issue type")?,
+        (None, Some(t)) => pick_type(t, "[jira.create] type")?,
+        (None, None) => stats.types.first().map(|t| (t.0.clone(), t.1.clone())).ok_or("no issue types known yet: reload first")?,
+    };
+    let component = match &cfg.create.component {
+        Some(c) if stats.components.iter().any(|x| &x.0 == c) => Some(c.clone()),
+        Some(c) => return Err(format!("[jira.create] component \"{c}\" isn't on any issue in the scope; nothing sent")),
+        None if stats.total > 0 && stats.without_component == 0 => stats.components.first().map(|c| c.0.clone()),
+        None => None,
+    };
+    Ok((ty, component))
+}
+
+/// A new issue, checked and ready to send.
+struct NewIssue {
+    project: String,
+    summary: String,
+    type_name: String,
+    versions: Vec<String>,
+    fields: Value,
+}
+
+/// Fields of a new issue: only these, empty ones left out.
+#[allow(clippy::too_many_arguments)]
+fn create_fields(project: &str, type_id: &str, summary: &str, reporter: Option<&str>, wiki: &str, component: Option<&str>, versions: &[String], labels: &[String]) -> Value {
+    let mut f = serde_json::Map::new();
+    f.insert("project".into(), serde_json::json!({ "key": project }));
+    f.insert("issuetype".into(), serde_json::json!({ "id": type_id }));
+    f.insert("summary".into(), serde_json::json!(summary));
+    if let Some(r) = reporter {
+        f.insert("reporter".into(), serde_json::json!({ "name": r }));
+    }
+    if !wiki.is_empty() {
+        f.insert("description".into(), serde_json::json!(wiki));
+    }
+    if let Some(c) = component {
+        f.insert("components".into(), serde_json::json!([{ "name": c }]));
+    }
+    if !versions.is_empty() {
+        f.insert("fixVersions".into(), Value::Array(versions.iter().map(|v| serde_json::json!({ "name": v })).collect()));
+    }
+    if !labels.is_empty() {
+        f.insert("labels".into(), serde_json::json!(labels));
+    }
+    Value::Object(f)
+}
+
+/// Check new-issue fields against Jira's create screen (`createmeta` of the type): every
+/// field sent must be on it, every required field must be sent or have a default.
+fn check_create_screen(meta: &Value, fields: &Value) -> Result<(), String> {
+    let screen: Vec<&Value> = meta["values"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    if screen.is_empty() {
+        return Err("Jira sent no create screen for this type; nothing sent".into());
+    }
+    let sent: Vec<&String> = fields.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+    let on_screen = |id: &str| screen.iter().any(|f| f["fieldId"].as_str() == Some(id));
+    let off: Vec<&str> = sent.iter().map(|s| s.as_str()).filter(|s| !on_screen(s)).collect();
+    if !off.is_empty() {
+        return Err(format!("Jira's create screen has no field {}; nothing sent", off.join(", ")));
+    }
+    let missing: Vec<String> = screen
+        .iter()
+        .filter(|f| f["required"].as_bool() == Some(true) && f["hasDefaultValue"].as_bool() != Some(true))
+        .filter(|f| !sent.iter().any(|s| Some(s.as_str()) == f["fieldId"].as_str()))
+        .map(|f| str_of(&f["name"]).or_else(|| str_of(&f["fieldId"])).unwrap_or_default())
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("Jira requires {} for a new issue; create it in Jira. Nothing sent", missing.join(", ")));
+    }
+    Ok(())
 }
 
 /// The JSON of an assignment: the assignee field only (null: nobody).
@@ -385,6 +532,10 @@ pub struct Jira {
     /// People seen in the scope (assignees, reporters, the viewer): display name →
     /// login name; None when two people share a display name.
     people: Mutex<HashMap<String, Option<String>>>,
+    /// What the scope's issues look like (types, components), for new issues.
+    stats: Mutex<ScopeStats>,
+    /// The viewer's login name (the reporter of new issues).
+    me: Mutex<Option<String>>,
     /// Writes in this session (dry runs included).
     writes: AtomicUsize,
     journal: std::path::PathBuf,
@@ -403,7 +554,7 @@ struct Meta {
 
 /// Issue fields lazysift loads.
 fn issue_fields(cfg: &JiraConfig, rank: Option<u64>) -> String {
-    let mut fields = ["summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority", "updated", "created", "description"].join(",");
+    let mut fields = ["summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority", "updated", "created", "description", "components"].join(",");
     if let Some(size) = &cfg.fields.size {
         fields = format!("{fields},{size}");
     }
@@ -430,6 +581,8 @@ impl Jira {
             cfg,
             loaded: Mutex::new(HashMap::new()),
             people: Mutex::new(HashMap::new()),
+            stats: Mutex::new(ScopeStats::default()),
+            me: Mutex::new(None),
             writes: AtomicUsize::new(0),
             // tests never write the user's journal
             journal: if cfg!(test) {
@@ -450,7 +603,8 @@ impl Jira {
         if !w.fields.iter().any(|f| f == field) {
             return Err(format!("Jira: {field} is not on the write allowlist (jira.writes.fields)"));
         }
-        if !w.issues.iter().any(|k| k == key || k == "*") {
+        // a new issue has no key yet: only the field allowlist applies
+        if field != "create" && !w.issues.iter().any(|k| k == key || k == "*") {
             return Err(format!("Jira: {key} is not on the write allowlist (jira.writes.issues)"));
         }
         if self.writes.load(Ordering::SeqCst) >= w.session_limit {
@@ -609,6 +763,118 @@ impl Jira {
             self.loaded.lock().unwrap().insert(key.to_string(), Loaded { updated, ..before });
         }
         Ok(())
+    }
+
+    /// Everything before sending a new issue (read-only: the create screen is read):
+    /// checks, type, component, versions, the fields to send.
+    async fn prepare_create(&self, op: &RemoteOp) -> Result<NewIssue> {
+        let RemoteOp::CreateIssue { repo_id: project, title, body, milestone_id, issue_type_id, label_ids, .. } = op else {
+            bail!("not a create");
+        };
+        let summary = title.trim();
+        if summary.is_empty() || summary.contains('\n') || summary.chars().count() > 255 {
+            bail!("a title must be one line of 1 to 255 characters; nothing sent");
+        }
+        let meta = self.meta.lock().unwrap().clone();
+        let Some(meta) = meta else { bail!("not loaded yet; nothing sent") };
+        let Some((_, project_versions)) = meta.versions.iter().find(|(k, _)| k == project) else {
+            bail!("project {project:?} isn't in the scope; nothing sent");
+        };
+        // issue type: the filter's (an id from the loaded types), checked like the rest
+        let filter_type = issue_type_id.as_deref();
+        let stats = self.stats.lock().unwrap().clone();
+        let ((type_id, type_name), component) = create_kind(&self.cfg, &stats, filter_type).map_err(|e| anyhow!(e))?;
+        // the milestone (a version id) with its paired version
+        let versions = match milestone_id {
+            None => vec![],
+            Some(id) => {
+                let name = project_versions.as_array().into_iter().flatten().find(|v| str_of(&v["id"]).as_deref() == Some(id)).and_then(|v| str_of(&v["name"]));
+                let Some(name) = name else { bail!("unknown version id {id}; nothing sent") };
+                versions_after(&self.cfg, &self.known_versions(), &[], Some(&name)).map_err(|e| anyhow!(e))?
+            }
+        };
+        let wiki = crate::wiki::to_wiki(body);
+        if wiki.chars().count() > 30000 {
+            bail!("the description is too long for lazysift (over 30000 characters); nothing sent");
+        }
+        let reporter = self.me.lock().unwrap().clone();
+        let fields = create_fields(project, &type_id, summary, reporter.as_deref(), &wiki, component.as_deref(), &versions, label_ids);
+        let screen = self
+            .client
+            .get(&format!("/rest/api/2/issue/createmeta/{project}/issuetypes/{type_id}"), &[("maxResults", "500".into())])
+            .await?;
+        check_create_screen(&screen, &fields).map_err(|e| anyhow!(e))?;
+        Ok(NewIssue { project: project.clone(), summary: summary.to_string(), type_name, versions, fields })
+    }
+
+    /// Tests (live, read-only): what a new issue with this title would be sent as.
+    #[cfg(test)]
+    pub fn preview_create(&self, op: &RemoteOp) -> Result<Value> {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(self.prepare_create(op)).map(|n| n.fields)
+    }
+
+    /// Create one issue (a `RemoteOp::CreateIssue`): only in a project of the scope, with
+    /// a type and component its issues have, checked against Jira's create screen;
+    /// journaled before sending; read back; then placed after `after_id` (rank).
+    async fn write_create(&self, op: &RemoteOp) -> Result<Created> {
+        let RemoteOp::CreateIssue { body, label_ids, after_id, .. } = op else {
+            bail!("not a create");
+        };
+        self.allowed("", "create").map_err(|e| anyhow!(e))?;
+        let NewIssue { project, summary, type_name, versions, fields } = self.prepare_create(op).await?;
+        let summary = summary.as_str();
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let request = serde_json::json!({ "method": "POST", "path": "/rest/api/2/issue", "body": { "fields": fields } });
+        let entry = |key: Option<&str>, state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "create",
+                "old": null, "new": summary, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(None, if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would create a {type_name} in {project}: \"{summary}\" (not sent; see {})", self.journal.display());
+        }
+        let key = match self.client.post_issue(&fields).await {
+            Ok(k) => k,
+            Err(e) => {
+                let _ = journal(&self.journal, entry(None, &format!("failed: {e:#}")));
+                return Err(e);
+            }
+        };
+        let _ = journal(&self.journal, entry(Some(&key), "created"));
+        // read back: the title, and whether it is inside the scope
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "summary,updated".into())]).await?;
+        if str_of(&v["fields"]["summary"]).as_deref() != Some(summary) {
+            let _ = journal(&self.journal, entry(Some(&key), "created, but Jira shows another title"));
+            bail!("{key} was created, but Jira shows another title; reloading");
+        }
+        let search = self
+            .client
+            .get("/rest/api/2/search", &[("jql", format!("key = {key} AND ({})", self.cfg.scope)), ("maxResults", "2".into()), ("fields", "updated".into())])
+            .await?;
+        if in_scope(&key, &search).is_err() {
+            let _ = journal(&self.journal, entry(Some(&key), "created, but outside the scope"));
+            bail!("{key} was created, but it isn't inside the scope, so lazysift won't show it; check [jira.create]");
+        }
+        let _ = journal(&self.journal, entry(Some(&key), "verified"));
+        let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
+        let labels: Vec<String> = label_ids.clone();
+        self.loaded.lock().unwrap().insert(
+            key.clone(),
+            Loaded { updated, summary: summary.to_string(), body: body.trim().to_string(), versions, labels, rank: None },
+        );
+        // place it below the issue it was created after (a rank write with its guards)
+        if let Some(after) = after_id.as_deref().filter(|a| crate::config::is_issue_key(a)) {
+            if self.allowed(&key, "rank").is_ok() && self.rank_field().is_some() {
+                self.write_rank(&key, Some(after), None).await.with_context(|| format!("{key} was created, but placing it failed"))?;
+            }
+        }
+        let number = key.rsplit_once('-').and_then(|(_, n)| n.parse().ok()).unwrap_or(0);
+        Ok(Created { item_id: key.clone(), content_id: key.clone(), number, url: format!("{}/browse/{key}", self.cfg.url), key: Some(key) })
     }
 
     /// Assign one issue (to a person seen in the scope, by display name) or unassign it.
@@ -854,6 +1120,8 @@ impl Jira {
             versions.push((k.clone(), c.get(&format!("/rest/api/2/project/{k}/versions"), &[]).await?));
         }
         let meta = Meta { viewer: myself["displayName"].as_str().unwrap_or("me").to_string(), board, priorities, versions };
+        *self.stats.lock().unwrap() = ScopeStats::of(&issues);
+        *self.me.lock().unwrap() = str_of(&myself["name"]);
         {
             let mut people = self.people.lock().unwrap();
             people.clear();
@@ -992,8 +1260,16 @@ impl Backend for Jira {
     fn comments<'a>(&'a self, content_id: &'a str) -> BoxFut<'a, Vec<Comment>> {
         Box::pin(self.load_comments(content_id))
     }
-    fn create_issue<'a>(&'a self, _op: &'a RemoteOp) -> BoxFut<'a, Created> {
-        Box::pin(async { Err(anyhow!(READ_ONLY)) })
+    fn create_issue<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, Created> {
+        Box::pin(async move {
+            let r = self.write_create(op).await;
+            if let Err(e) = &r {
+                if !e.to_string().starts_with("Dry run") {
+                    let _ = journal(&self.journal, serde_json::json!({ "host": self.host(), "key": null, "field": "create", "state": format!("not done: {e:#}") }));
+                }
+            }
+            r
+        })
     }
     fn create_milestone<'a>(&'a self, _r: &'a str, _t: &'a str, _d: Option<&'a str>) -> BoxFut<'a, Milestone> {
         Box::pin(async { Err(anyhow!(READ_ONLY)) })
@@ -1598,6 +1874,80 @@ mod tests {
         assert!(err(lab("PROJ-2", &["two words"])).contains("not a Jira label"));
         assert!(err(lab("PROJ-2", &["ok"])).contains("not loaded"));
         assert!(err(ver("PROJ-2", &["v1"])).contains("not loaded"));
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0);
+    }
+
+    /// New issues get the kind of type and component the scope's issues have; two
+    /// made-up projects with different names.
+    #[test]
+    fn create_kind_follows_the_scope() {
+        let issue = |tid: &str, ty: &str, comps: &[&str]| {
+            json!({ "fields": { "issuetype": { "id": tid, "name": ty }, "components": comps.iter().map(|c| json!({ "name": c })).collect::<Vec<_>>() } })
+        };
+        // project 1: mostly Tasks, every issue has a component
+        let s1 = ScopeStats::of(&[issue("3", "Task", &["Frontend"]), issue("3", "Task", &["Frontend"]), issue("1", "Bug", &["Backend"])]);
+        // project 2: Stories and Defects, some without component
+        let s2 = ScopeStats::of(&[issue("20", "Story", &[]), issue("21", "Defect", &["Core"]), issue("21", "Defect", &[])]);
+        let mut c = cfg(None, None);
+        assert_eq!(create_kind(&c, &s1, None).unwrap(), (("3".into(), "Task".into()), Some("Frontend".into())));
+        assert_eq!(create_kind(&c, &s2, None).unwrap(), (("21".into(), "Defect".into()), None), "no component when not every issue has one");
+        assert_eq!(create_kind(&c, &s1, Some("1")).unwrap().0, ("1".into(), "Bug".into()), "the filter's type (by id)");
+        c.create.issue_type = Some("Story".into());
+        c.create.component = Some("Core".into());
+        assert_eq!(create_kind(&c, &s2, None).unwrap(), (("20".into(), "Story".into()), Some("Core".into())));
+        assert!(create_kind(&c, &s1, None).unwrap_err().contains("Story"), "a type the scope doesn't have");
+        c.create.issue_type = None;
+        assert!(create_kind(&c, &s1, None).unwrap_err().contains("Core"), "a component the scope doesn't have");
+        assert!(create_kind(&cfg(None, None), &ScopeStats::default(), None).is_err());
+    }
+
+    /// The create request holds only the given fields; the create screen decides what
+    /// may be sent and what is missing.
+    #[test]
+    fn create_fields_and_screen() {
+        let f = create_fields("PROJ", "3", "New thing", Some("jdoe"), "", Some("Frontend"), &["R1".into()], &[]);
+        assert_eq!(
+            f.to_string(),
+            r#"{"components":[{"name":"Frontend"}],"fixVersions":[{"name":"R1"}],"issuetype":{"id":"3"},"project":{"key":"PROJ"},"reporter":{"name":"jdoe"},"summary":"New thing"}"#
+        );
+        let field = |id: &str, required: bool, default: bool| json!({ "fieldId": id, "name": id.to_uppercase(), "required": required, "hasDefaultValue": default });
+        let base = ["project", "issuetype", "summary", "reporter", "components", "fixVersions"].map(|id| field(id, ["project", "issuetype", "summary"].contains(&id), false));
+        let screen = |extra: Vec<Value>| json!({ "values": base.iter().cloned().chain(extra).collect::<Vec<_>>() });
+        assert!(check_create_screen(&screen(vec![field("priority", true, true)]), &f).is_ok(), "required with a default is fine");
+        assert!(check_create_screen(&screen(vec![field("customfield_1", true, false)]), &f).unwrap_err().contains("CUSTOMFIELD_1"));
+        let no_versions = json!({ "values": base.iter().filter(|v| v["fieldId"] != "fixVersions").cloned().collect::<Vec<_>>() });
+        assert!(check_create_screen(&no_versions, &f).unwrap_err().contains("fixVersions"));
+        assert!(check_create_screen(&json!({}), &f).is_err());
+    }
+
+    /// Creating: only with `create` on the field allowlist (the issue allowlist doesn't
+    /// apply); refused before anything is sent when not loaded or the title is bad.
+    #[test]
+    fn create_refusals_before_sending() {
+        let op = |title: &str| RemoteOp::CreateIssue {
+            temp_item: "tmp:item:1".into(),
+            temp_content: "tmp:content:1".into(),
+            repo_id: "PROJ".into(),
+            title: title.into(),
+            body: String::new(),
+            milestone_id: None,
+            issue_type_id: None,
+            label_ids: vec![],
+            project_id: String::new(),
+            status: None,
+            after_id: None,
+        };
+        let j = Jira::new(writes_cfg(true), "t".into());
+        let err = |j: &Jira, t: &str| rt().block_on(j.create_issue(&op(t))).unwrap_err().to_string();
+        assert!(err(&j, "New").contains("create is not on the write allowlist"));
+        assert!(j.check_write("", "create").is_err());
+        let mut c = writes_cfg(true);
+        c.writes.fields = vec!["create".into()];
+        let j = Jira::new(c, "t".into());
+        assert!(j.check_write("", "create").is_ok(), "no key needed");
+        assert!(err(&j, "  ").contains("one line"));
+        assert!(err(&j, &"x".repeat(256)).contains("one line"));
+        assert!(err(&j, "New").contains("not loaded"));
         assert_eq!(j.writes.load(Ordering::SeqCst), 0);
     }
 

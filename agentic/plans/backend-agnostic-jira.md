@@ -266,17 +266,21 @@ the Data Center API since Jira 9):
 
 Plan:
 
-- [ ] `create` on the field allowlist. Issue allowlists don't apply (no key yet);
+- [x] `create` on the field allowlist. Issue allowlists don't apply (no key yet);
       writes stay limited to the project of the scope.
-- [ ] Fields: project and type from `[jira.create]`, component from config, summary,
-      reporter = the viewer, plus description, Fix Version, labels, assignee from the
-      active filters. Nothing else is sent.
-- [ ] Before sending: the new issue must match the scope (check the values against the
-      scope's project/type/component, or refuse); a required field without a value
-      refuses.
-- [ ] Journal, dry run, limits; read back by key; then the rank write below the cursor.
-- [ ] Undo can't delete (never implemented): undo of a create is refused with a hint
-      to close it in Jira (or, after Stage 5, a close).
+- [x] Fields: type from the filter / `[jira.create] type` / the scope's most used type;
+      component from config, else the most used one if every issue in the scope has
+      one; summary, reporter = the viewer, description, Fix Version (+ paired), labels
+      from the filters. Nothing else is sent. Values no issue in the scope has are
+      refused (the issue would fall out).
+- [x] Before sending: Jira's create screen for the type: every field sent must be on
+      it, every required field sent or defaulted. After: read back, scope search (an
+      issue outside the scope is reported), then the rank write below the cursor.
+- [x] Journal, dry run, limits; at most 3 at once (the box keeps the text when refused).
+- [x] Creates were never on the undo stack; nothing to delete.
+- [x] Live read-only preview (`prepare_create`): the fields for the real project as
+      expected, with milestone pair and both types.
+- [ ] Tested by the user: dry run, then live.
 
 ### Stage 5: status transitions (`d`, `x`, status panel)
 
