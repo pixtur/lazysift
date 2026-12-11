@@ -105,6 +105,10 @@ pub struct JiraBoard {
     /// Symbol per column name. Others get one from the column's position.
     #[serde(default)]
     pub icons: BTreeMap<String, String>,
+    /// Order of the status panel and the list sections. Columns not listed follow, in
+    /// the default order: by role (active, done, muted, closed), closest to done first.
+    #[serde(default)]
+    pub section_order: Vec<String>,
 }
 
 /// Paired versions: for a version matching `match`, the version `set` (with `$1`… from

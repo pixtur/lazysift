@@ -20,6 +20,9 @@ All notable changes to lazysift. The format follows
   people (`[people]`).
 - Search also covers descriptions, highlights matches in the titles and shows the
   number of matches.
+- Jira: with Status *All*, the list is split into foldable sections, one per board column
+  (`Space` / `Enter` / click on a header). The status panel and the sections are ordered by
+  role, closest to done first; `section_order` overrides it.
 
 ### Changed
 

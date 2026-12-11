@@ -237,6 +237,24 @@ fn position_icon(i: usize, n: usize) -> &'static str {
     FILL[(i as f32 * 4.0 / (n - 1) as f32).round() as usize]
 }
 
+/// Display order of the columns (status panel, list sections): the configured ones
+/// first; then by role (active, done, muted, closed); within a role, the column
+/// closest to done (furthest right on the board) first. "Off board" stays last.
+fn sort_sections(columns: &mut [Column], order: &[String]) {
+    let role_rank = |r: Role| match r {
+        Role::Active => 0,
+        Role::Done => 1,
+        Role::Muted => 2,
+        Role::Closed => 3,
+    };
+    let board_pos: HashMap<String, usize> = columns.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
+    columns.sort_by_key(|c| {
+        let configured = order.iter().position(|n| *n == c.name).unwrap_or(usize::MAX);
+        let off = c.name == OFF_BOARD;
+        (configured, off, role_rank(c.role), std::cmp::Reverse(board_pos[&c.name]))
+    });
+}
+
 fn category_role(cat: &str) -> Role {
     if cat == "done" { Role::Closed } else { Role::Active }
 }
@@ -407,6 +425,13 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
     if off_board && uses_off_board {
         columns.push(Column { name: OFF_BOARD.into(), role: off_role, icon: "✓".into() });
     }
+    let order: &[String] = cfg.board.as_ref().map_or(&[], |b| b.section_order.as_slice());
+    for name in order {
+        if !columns.iter().any(|c| &c.name == name) {
+            warnings.push(format!("Config: section_order names column \"{name}\", which the board doesn't have"));
+        }
+    }
+    sort_sections(&mut columns, order);
     // Only the priorities in use, in Jira's order: icons depend on the distance to
     // the usual one, and unused levels would skew that.
     let priorities: Vec<String> = priorities.into_iter().filter(|p| prio_count.contains_key(p)).collect();
@@ -526,7 +551,7 @@ mod tests {
         let mut icons = BTreeMap::new();
         icons.insert("On hold".to_string(), "⊘".to_string());
         let c = cfg(
-            Some(JiraBoard { id: 100, off_board: None, columns: roles, icons }),
+            Some(JiraBoard { id: 100, off_board: None, columns: roles, icons, section_order: vec![] }),
             Some(r"^\d{4}\.REL\d{2}\.\d+$"),
         );
         let issues = vec![
@@ -551,13 +576,14 @@ mod tests {
         );
 
         let cols: Vec<(&str, Role, &str)> = p.columns.iter().map(|c| (c.name.as_str(), c.role, c.icon.as_str())).collect();
+        // sorted by role, closest to done first; icons keep the board position
         assert_eq!(
             cols,
             vec![
-                ("Ideas", Role::Active, "○"),
-                ("On hold", Role::Muted, "⊘"),
                 ("Doing", Role::Active, "◑"),
+                ("Ideas", Role::Active, "○"),
                 ("Testing", Role::Done, "◕"),
+                ("On hold", Role::Muted, "⊘"),
                 ("Shipped", Role::Closed, "●"),
                 (OFF_BOARD, Role::Closed, "✓"),
             ]
@@ -608,7 +634,7 @@ mod tests {
             &Inputs { viewer: "Me".into(), board: None, priorities: &prios, issues: &issues, versions: &versions },
         );
         let cols: Vec<(&str, Role)> = p.columns.iter().map(|c| (c.name.as_str(), c.role)).collect();
-        assert_eq!(cols, vec![("Open", Role::Active), ("Coding", Role::Active), ("Ready", Role::Closed)]);
+        assert_eq!(cols, vec![("Coding", Role::Active), ("Open", Role::Active), ("Ready", Role::Closed)]);
         assert!(p.warnings.is_empty());
         let it = |k: &str| p.items.iter().find(|i| i.id == k).unwrap();
         assert!(it("SHOP-21").closed);
@@ -616,6 +642,17 @@ mod tests {
         assert_eq!(it("SHOP-22").milestone.as_deref(), Some("v2"));
         assert_eq!(p.usual_priority.as_deref(), Some("P2"));
         assert_eq!(p.milestones().len(), 2);
+    }
+
+    #[test]
+    fn configured_section_order_comes_first() {
+        let mut cols: Vec<Column> = ["A", "B", "C", OFF_BOARD]
+            .iter()
+            .map(|n| Column { name: n.to_string(), role: if *n == "C" { Role::Muted } else { Role::Active }, icon: String::new() })
+            .collect();
+        sort_sections(&mut cols, &["C".to_string()]);
+        let names: Vec<&str> = cols.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["C", "B", "A", OFF_BOARD]);
     }
 
     #[test]

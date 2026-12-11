@@ -123,10 +123,14 @@ Notes from Stage 0:
 - [x] Comment count from the loaded comments; single counts in the milestone panel;
       "No milestone" / "No version"; status icons in the status panel; search covers
       descriptions, highlights matches, shows the match count; frame color per mode.
-- [ ] **Status sections:** with Status *All*, the list is split into one foldable section
-      per column (header `▾ In Progress (9)`, `Space` / `Enter` folds, state remembered),
-      rank order inside each section. Separators: shown inside a section when the issue
-      they are attached to is in that section (to be tried; otherwise hidden in this view).
+- [x] **Status sections:** with Status *All*, the list is split into one foldable section
+      per column (`RowRef::Section`; `Space` / `Enter` / click folds; muted and closed start
+      folded; remembered in the UI state; all open while searching), rank order inside.
+      Separators show inside the section of the issue they are attached to.
+      Column order (status panel and sections): role (active, done, muted, closed), then
+      closest to done first; `[jira.board] section_order` overrides. Icons keep the board
+      position. Moving issues across sections (= a status change) comes with Stage 5;
+      until then, moves inside sections only once ranking (Stage 2) exists.
 - [ ] **Searching comments:** while searching, offer an action "Download and search
       comments for N issues" (the issues currently matching the other filters). Not
       downloaded by default.

@@ -249,6 +249,7 @@ fn draw_section(
     f.render_widget(Paragraph::new(header), Rect { height: 1, ..area });
 
     let counts = app.counts(panel, entries);
+    let sections = app.sections_active(&app.active_filters());
     let cur = app.cursor(panel);
     // Which entries describe the selected issues (or the issue under the cursor)?
     // Some(true) = all of them, Some(false) = some of them.
@@ -291,6 +292,13 @@ fn draw_section(
                 TEXT
             };
             let mut lstyle = if e.more { fg(OVERLAY0).italic() } else { fg(base) };
+            // Status "All" with sections: the open ones are bold, like a table of contents
+            if panel == Focus::Status && sections {
+                let open = app.project.as_ref().and_then(|p| p.column(&e.label)).is_some_and(|c| !app.is_folded(c));
+                if open {
+                    lstyle = lstyle.bold();
+                }
+            }
             if active {
                 lstyle = lstyle.fg(if e.color == TEXT { LAVENDER } else { e.color }).bold();
             }
@@ -573,15 +581,23 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     ]);
     f.render_widget(Paragraph::new(title), Rect { height: 1, ..inner });
     rule_color(f, area, inner.y + 1, border);
-    let matches = vis.iter().filter(|r| matches!(r, RowRef::Item(_) | RowRef::Extra(_))).count();
-    let found = format!("   {matches} match{}", if matches == 1 { "" } else { "es" });
+    // all matching issues, including those in folded sections and outside the filters
+    let matches = app.visible().len() + app.extra_matches().len();
+    let found = if app.search.trim().is_empty() {
+        String::new()
+    } else {
+        format!("   {matches} match{}", if matches == 1 { "" } else { "es" })
+    };
     let search = if app.search_active {
         Line::from(vec![
             Span::styled(format!(" {} ", ic.search), fg(PEACH).bold()),
             Span::styled(app.search.clone(), fg(TEXT).bold()),
             Span::styled("▏", fg(PEACH)),
             Span::styled(found, fg(PEACH)),
-            Span::styled("   enter keep · esc clear", fg(SUBTEXT)),
+            Span::styled(
+                if app.search.is_empty() { "title, description, labels, people" } else { "   enter keep · esc clear" },
+                fg(if app.search.is_empty() { OVERLAY0 } else { SUBTEXT }),
+            ),
         ])
         .style(Style::default().bg(blend(PEACH, BASE, 0.22)))
     } else if !app.search.is_empty() {
@@ -595,7 +611,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     } else {
         Line::from(vec![
             Span::styled(format!(" {} ", ic.search), fg(GREEN)),
-            Span::styled("(/) Type something", fg(OVERLAY0)),
+            Span::styled("Search", fg(OVERLAY0)),
         ])
     };
     f.render_widget(Paragraph::new(search), Rect { y: inner.y + 2, height: 1, ..inner });
@@ -718,6 +734,29 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             ]);
             let y = table_area.y + (k - app.list_offset) as u16;
             f.render_widget(Paragraph::new(line), Rect { y, height: 1, ..table_area });
+            continue;
+        }
+        if let RowRef::Section(c, n) = *r {
+            if k < app.list_offset || k >= app.list_offset + table_area.height as usize {
+                continue;
+            }
+            let Some(col) = app.project.as_ref().and_then(|p| p.columns.get(c)) else { continue };
+            let folded = app.is_folded(col);
+            let color = if col.role == Role::Closed { OVERLAY0 } else { role_color(col.role) };
+            let y = table_area.y + (k - app.list_offset) as u16;
+            let w = table_area.width as usize;
+            let head = format!("{} {} {} ", if folded { "▸" } else { "▾" }, col.icon, clean(&col.name));
+            let count = format!(" {n} ");
+            let line = Line::from(vec![
+                Span::styled(head.clone(), fg(color).bold()),
+                Span::styled(count.clone(), fg(OVERLAY0)),
+                Span::styled("─".repeat(w.saturating_sub(head.width() + count.width())), fg(SURFACE0)),
+            ]);
+            let mut style = Style::default().bg(blend(color, BASE, 0.07));
+            if k == app.list_cursor {
+                style = style.bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) });
+            }
+            f.render_widget(Paragraph::new(line).style(style), Rect { y, height: 1, ..table_area });
             continue;
         }
         let RowRef::Sep(sid) = r else { continue };
@@ -1101,6 +1140,8 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &[("type", "search"), ("enter", "done"), ("esc", "clear")]
     } else if app.read_only.is_some() && SIDEBAR.contains(&app.focus) {
         &[("jk", "filter"), ("enter", "list"), ("1-5", "panels"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]
+    } else if matches!(app.view_rows().get(app.list_cursor), Some(RowRef::Section(..))) {
+        &[("spc/enter", "fold/unfold"), ("jk", "move"), ("/", "search"), ("?", "help"), ("q", "quit")]
     } else if app.read_only.is_some() {
         &[
             ("spc", "select"),

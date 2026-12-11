@@ -131,9 +131,15 @@ columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
 Bug = "󰃤"
 ```
 
-- **Status panel:** the board's columns in order, plus *Off board*. A column's role sets
-  its color, and `closed` columns count as closed (hidden by the *Open* filter). Without a
-  board, the panel lists the statuses, and Jira's *Done* category counts as closed.
+- **Status panel:** the board's columns plus *Off board*, ordered by role (active, done,
+  muted, closed) and, within a role, closest to done first, so the work that matters now is
+  on top. A column's role sets its color, and `closed` columns count as closed (hidden by
+  the *Open* filter). `section_order = [...]` under `[jira.board]` sets your own order.
+  Without a board, the panel lists the statuses, and Jira's *Done* category counts as closed.
+- **Status sections:** with Status *All*, the list is split into one section per column, in
+  the same order, each in rank order. `Space` / `Enter` or a click on a header folds and
+  unfolds it (muted and closed sections start folded; lazysift remembers your choice). While
+  searching, every section is open. Separators show inside the section of their issue.
 - **Milestones** are Fix Versions (released ones are dimmed). With `milestone_pattern`, only
   matching versions appear in the panel; the detail panel lists all of them.
 - **Priority:** the most common priority shows no symbol, higher ones `↑` / `‼`, lower ones `↓`.

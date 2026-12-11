@@ -291,6 +291,9 @@ pub struct UiState {
     pub filters: std::collections::HashMap<String, String>,
     #[serde(default)]
     pub focused: Option<String>,
+    /// Folded status sections (column names). None: the default (muted and closed).
+    #[serde(default)]
+    pub folded: Option<Vec<String>>,
 }
 
 /// Remove repeated items (same id), keeping the first. Returns how many were removed.

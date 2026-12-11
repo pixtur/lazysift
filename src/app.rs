@@ -330,6 +330,8 @@ pub enum RowRef {
     Divider,
     /// A search match that the sidebar filters hide (shown below the divider).
     Extra(usize),
+    /// Header of a status section: (column index in `Project::columns`, issue count).
+    Section(usize, usize),
 }
 
 /// Stable identity of a row across reorders.
@@ -337,6 +339,7 @@ pub enum RowRef {
 enum RowKey {
     Item(String),
     Sep(u64),
+    Section(usize),
 }
 
 pub enum CommentState {
@@ -420,6 +423,9 @@ pub struct App {
     pub read_only: Option<&'static str>,
     /// The milestone panel shows all milestones (the user moved onto "show N more…").
     ms_more: bool,
+    /// Folded status sections (column names); None until the user folds one: then the
+    /// default applies (muted and closed sections folded).
+    folded: Option<HashSet<String>>,
     /// List columns, people aliases, type icons (from the config file).
     pub display: crate::config::Display,
     msg_tx: UnboundedSender<Msg>,
@@ -503,6 +509,7 @@ impl App {
             rt,
             read_only: backend.read_only(),
             ms_more: false,
+            folded: None,
             display,
             backend,
             msg_tx,
@@ -528,6 +535,9 @@ impl App {
     }
 
     fn apply_state(&mut self, st: UiState) {
+        if let Some(f) = st.folded {
+            self.folded = Some(f.into_iter().collect());
+        }
         for &f in &SIDEBAR {
             if let Some(label) = st.filters.get(Self::panel_name(f)) {
                 if let Some(i) = self.entries_with(f, false).iter().position(|e| &e.label == label) {
@@ -554,7 +564,12 @@ impl App {
                 Some((Self::panel_name(f).to_string(), label))
             })
             .collect();
-        crate::cache::save_state(&self.cache_key, &UiState { filters, focused: self.focused_id() });
+        let folded = self.folded.as_ref().map(|f| {
+            let mut v: Vec<String> = f.iter().cloned().collect();
+            v.sort();
+            v
+        });
+        crate::cache::save_state(&self.cache_key, &UiState { filters, focused: self.focused_id(), folded });
     }
 
     // ───────────────────────── messages / background ─────────────────────────
@@ -970,11 +985,50 @@ impl App {
     }
 
     /// Rows (issues + separators) for the given filters, leaving out `exclude`d items.
+    /// Is the list split into status sections? With board columns and Status "All".
+    pub fn sections_active(&self, filters: &[(Focus, Filt)]) -> bool {
+        self.project.as_ref().is_some_and(|p| !p.columns.is_empty())
+            && filters.iter().any(|(f, x)| *f == Focus::Status && *x == Filt::Any)
+    }
+
+    /// Is a status section folded? Never while searching: matches must stay visible.
+    pub fn is_folded(&self, column: &Column) -> bool {
+        if !self.search.trim().is_empty() {
+            return false;
+        }
+        match &self.folded {
+            Some(f) => f.contains(&column.name),
+            None => matches!(column.role, Role::Muted | Role::Closed),
+        }
+    }
+
+    fn toggle_section(&mut self, c: usize) {
+        let Some(col) = self.project.as_ref().and_then(|p| p.columns.get(c)).cloned() else { return };
+        if !self.search.trim().is_empty() {
+            return self.info("Sections stay open while searching");
+        }
+        let mut f: HashSet<String> = match &self.folded {
+            Some(f) => f.clone(),
+            None => self.project.as_ref().unwrap().columns.iter().filter(|c| self.is_folded(c)).map(|c| c.name.clone()).collect(),
+        };
+        if !f.remove(&col.name) {
+            f.insert(col.name.clone());
+        }
+        self.folded = Some(f);
+        if let Some(i) = self.row_index(&RowKey::Section(c)) {
+            self.list_cursor = i;
+        }
+        self.clamp_cursor();
+    }
+
     pub fn rows_for(&self, filters: &[(Focus, Filt)], exclude: &[String]) -> Vec<RowRef> {
         let Some(p) = &self.project else { return vec![] };
         let vis: Vec<usize> = (0..p.items.len())
             .filter(|&i| self.matches(&p.items[i], None, filters) && !exclude.contains(&p.items[i].id))
             .collect();
+        if self.sections_active(filters) {
+            return self.section_rows(p, &vis);
+        }
         let mut out = Vec::with_capacity(vis.len() + self.seps.list.len());
         let mut seen = HashSet::new();
         for &i in &vis {
@@ -997,11 +1051,55 @@ impl App {
         out
     }
 
+    /// Rows split into one section per board column (in `columns` order). Each section
+    /// keeps the rank order; separators show inside the section of the issue they are
+    /// attached to. Folded sections show only their header.
+    fn section_rows(&self, p: &Project, vis: &[usize]) -> Vec<RowRef> {
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); p.columns.len() + 1];
+        let mut seen = HashSet::new();
+        for &i in vis {
+            if !seen.insert(p.items[i].id.as_str()) {
+                continue;
+            }
+            let c = p.items[i].status.as_deref().and_then(|s| p.columns.iter().position(|c| c.name == s));
+            buckets[c.unwrap_or(p.columns.len())].push(i);
+        }
+        let mut out = Vec::new();
+        for (c, items) in buckets.iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            // issues without a known column: at the end, without a header
+            if let Some(col) = p.columns.get(c) {
+                out.push(RowRef::Section(c, items.len()));
+                if self.is_folded(col) {
+                    continue;
+                }
+            }
+            for &i in items {
+                let id = p.items[i].id.as_str();
+                for s in &self.seps.list {
+                    if s.before.as_deref() == Some(id) {
+                        out.push(RowRef::Sep(s.id));
+                    }
+                }
+                out.push(RowRef::Item(i));
+            }
+        }
+        for s in &self.seps.list {
+            if s.before.is_none() {
+                out.push(RowRef::Sep(s.id));
+            }
+        }
+        out
+    }
+
     fn key(&self, r: RowRef) -> RowKey {
         match r {
             RowRef::Item(i) | RowRef::Extra(i) => RowKey::Item(self.item(i).id.clone()),
             RowRef::Sep(s) => RowKey::Sep(s),
             RowRef::Divider => RowKey::Sep(u64::MAX), // never stored; just a stable key
+            RowRef::Section(c, _) => RowKey::Section(c),
         }
     }
 
@@ -1050,7 +1148,7 @@ impl App {
         // position: after which project item (global order), and separator to re-anchor
         let (after, reanchor): (Option<String>, Option<u64>) = match rows.get(cur) {
             Some(RowRef::Item(i)) | Some(RowRef::Extra(i)) => (Some(p.items[*i].id.clone()), None),
-            Some(RowRef::Divider) => (p.items.last().map(|i| i.id.clone()), None),
+            Some(RowRef::Divider) | Some(RowRef::Section(..)) => (p.items.last().map(|i| i.id.clone()), None),
             Some(RowRef::Sep(sid)) => {
                 let anchor = self.sep(*sid).and_then(|s| s.before.clone());
                 let after = match &anchor {
@@ -1786,6 +1884,10 @@ impl App {
                         }
                     }
                     self.list_cursor = row;
+                    // a click on a section header folds / unfolds it
+                    if let Some(RowRef::Section(c, _)) = self.view_rows().get(row).copied() {
+                        return self.toggle_section(c);
+                    }
                     // only the filtered list can be reordered by dragging
                     // read-only: separators may still be dragged (they are local)
                     let sep = matches!(self.rows().get(row), Some(RowRef::Sep(_)));
@@ -2005,7 +2107,7 @@ impl App {
                     out.push((out.len(), name, 0));
                 }
                 RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
-                RowRef::Divider | RowRef::Extra(_) => {} // not part of rows()
+                RowRef::Divider | RowRef::Extra(_) | RowRef::Section(..) => {}
             }
         }
         out
@@ -2249,7 +2351,7 @@ impl App {
             match r {
                 RowRef::Sep(s) => out.push((out.len(), self.sep(s).map(|x| x.name.clone()).unwrap_or_default(), 0)),
                 RowRef::Item(_) => out.last_mut().unwrap().2 += 1,
-                RowRef::Divider | RowRef::Extra(_) => {}
+                RowRef::Divider | RowRef::Extra(_) | RowRef::Section(..) => {}
             }
         }
         out
@@ -3216,6 +3318,16 @@ impl App {
     }
 
     fn list_key_inner(&mut self, k: KeyEvent) {
+        if let Some(RowRef::Section(c, _)) = self.view_rows().get(self.list_cursor).copied() {
+            match k.code {
+                KeyCode::Char(' ') | KeyCode::Enter => return self.toggle_section(c),
+                // a header is not an issue: it can't be moved
+                KeyCode::Char('J' | 'K') => return,
+                KeyCode::Up | KeyCode::Down if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) => return,
+                KeyCode::Char('j' | 'k') if k.modifiers.contains(KeyModifiers::CONTROL) => return,
+                _ => {}
+            }
+        }
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let n = self.view_rows().len();
         let half = (self.list_height / 2).max(1);
@@ -3613,6 +3725,7 @@ mod tests {
             .map(|&r| match r {
                 RowRef::Item(i) => a.item(i).id.clone(),
                 RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+                RowRef::Section(c, n) => format!("<{} {n}>", a.project.as_ref().unwrap().columns[c].name),
                 _ => "?".into(),
             })
             .collect::<Vec<_>>()
@@ -3921,6 +4034,83 @@ mod tests {
         a.on_key(KeyEvent::new(KeyCode::Char('0'), KeyModifiers::NONE));
         assert_eq!(labels(&a).last().map(String::as_str), Some("show 3 more…"));
         assert_eq!(a.filter_of(Focus::Milestones), Filt::Is("v5".into()));
+    }
+
+    /// Board columns + Status "All": the list is split into sections in column order,
+    /// rank order inside; separators stay with their issue; muted sections start folded;
+    /// Space / Enter fold and unfold; a search opens every section.
+    #[test]
+    fn status_sections_fold_and_keep_rank_order() {
+        let (mut a, _rt) = app(&["A", "B", "C", "D", "E"]);
+        {
+            let p = a.project.as_mut().unwrap();
+            p.jira = true;
+            p.columns = vec![
+                Column { name: "Doing".into(), role: Role::Active, icon: "◑".into() },
+                Column { name: "Todo".into(), role: Role::Active, icon: "○".into() },
+                Column { name: "Parked".into(), role: Role::Muted, icon: "⊘".into() },
+            ];
+            for (id, st) in [("A", "Todo"), ("B", "Doing"), ("C", "Todo"), ("D", "Parked"), ("E", "Doing")] {
+                p.items.iter_mut().find(|i| i.id == id).unwrap().status = Some(st.into());
+            }
+        }
+        sep(&mut a, 1, Some("C"), "later");
+        a.cursors.clear();
+        assert!(a.sections_active(&a.active_filters()));
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 2> A [later] C <Parked 1>");
+        // unfold "Parked" with Space, fold "Doing" with Enter
+        a.list_cursor = a.rows().iter().position(|r| matches!(r, RowRef::Section(2, _))).unwrap();
+        a.on_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE));
+        assert_eq!(layout(&a), "<Doing 2> B E <Todo 2> A [later] C <Parked 1> D");
+        a.list_cursor = 0;
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        assert_eq!(layout(&a), "<Doing 2> <Todo 2> A [later] C <Parked 1> D");
+        assert!(a.selected.is_empty(), "space on a header doesn't select");
+        // the status panel shows which sections are open: bold
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let bold_of = |label: &str| {
+            (0..30u16).find_map(|y| {
+                let line: String = (0..24u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+                let x = line.find(&format!(" {label} "))?;
+                let col = line[..x + 1].chars().count() as u16;
+                Some(buf[(col, y)].modifier.contains(ratatui::style::Modifier::BOLD))
+            })
+        };
+        assert_eq!(bold_of("Doing"), Some(false), "folded");
+        assert_eq!(bold_of("Parked"), Some(true), "open");
+        // a search opens every section
+        a.search = "E".into();
+        assert!(layout(&a).starts_with("<Doing 1> E"));
+        a.search.clear();
+        // the folding is remembered
+        a.save_state();
+        let st = crate::cache::load_state(&a.cache_key).unwrap();
+        assert_eq!(st.folded, Some(vec!["Doing".to_string()]));
+        // a single status: no sections
+        let idx = a.entries(Focus::Status).iter().position(|e| e.label == "Todo").unwrap();
+        a.cursors.insert(Focus::Status, idx);
+        assert_eq!(layout(&a), "A [later] C");
+    }
+
+    /// The search row: "Search" when idle, no count until something is typed, then the
+    /// number of all matching issues.
+    #[test]
+    fn search_row_counts_only_with_a_term() {
+        let (mut a, _rt) = app(&["Apple", "Banana", "Cherry"]);
+        let screen = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 20)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..20u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        assert!(screen(&mut a).contains("Search"));
+        a.on_key(KeyEvent::from(KeyCode::Char('/')));
+        let s = screen(&mut a);
+        assert!(!s.contains("match"), "no count before typing");
+        a.on_key(KeyEvent::from(KeyCode::Char('a')));
+        assert!(screen(&mut a).contains("2 matches"));
     }
 
     /// Milestones are listed latest first; M still steps to the next (later) one.
@@ -4350,6 +4540,7 @@ mod tests {
             RowRef::Extra(i) => format!("+{}", a.item(i).id),
             RowRef::Divider => "|".into(),
             RowRef::Sep(_) => "[sep]".into(),
+            RowRef::Section(..) => "<section>".into(),
         }).collect();
         assert_eq!(view, vec!["Apple", "Banana", "|", "+Avocado"]);
         // j from Banana skips the divider line
@@ -4392,6 +4583,7 @@ mod tests {
             .map(|&r| match r {
                 RowRef::Item(i) => a.item(i).id.clone(),
                 RowRef::Sep(s) => format!("[{}]", a.sep(s).unwrap().name),
+                RowRef::Section(c, n) => format!("<{} {n}>", a.project.as_ref().unwrap().columns[c].name),
                 _ => "?".into(),
             })
             .collect::<Vec<_>>()
