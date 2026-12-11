@@ -325,11 +325,106 @@ fn item_icon(it: &Item) -> (&'static str, Color) {
     }
 }
 
+/// Everything the rows of one frame share: the columns and per-project lookups.
+struct RowCtx {
+    cols: Vec<crate::config::ListColumn>,
+    /// assignee display name → short name
+    people: std::collections::HashMap<String, String>,
+    /// all issues share one Jira project: the key column shows only the number
+    number_only: bool,
+}
+
+/// Person colors: calm, distinct on the dark background.
+const PEOPLE: [Color; 6] = [TEAL, PEACH, MAUVE, BLUE, YELLOW, SAPPHIRE];
+
+impl RowCtx {
+    fn new(app: &App, show_ms: bool) -> Self {
+        use crate::config::ListColumn as C;
+        let p = app.project.as_ref();
+        let jira = p.is_some_and(|p| p.jira);
+        let mut cols = match &app.display.list.columns {
+            Some(c) => c.clone(),
+            None if jira => vec![C::Status, C::Type, C::Priority, C::Key, C::Title, C::Assignee, C::Labels, C::Milestone],
+            None => vec![C::State, C::Key, C::Type, C::Title, C::Labels, C::StatusName, C::Size, C::Milestone],
+        };
+        if !show_ms {
+            cols.retain(|c| *c != C::Milestone);
+        }
+        let names = p.into_iter().flat_map(|p| p.items.iter()).flat_map(|i| i.assignees.iter().map(String::as_str));
+        let people = crate::people::short_names(names, &app.display.people);
+        let mut prefixes = p.into_iter().flat_map(|p| p.items.iter()).filter_map(|i| i.key.as_deref()?.rsplit_once('-').map(|x| x.0));
+        let first = prefixes.next();
+        let number_only = first.is_some() && prefixes.all(|x| Some(x) == first);
+        RowCtx { cols, people, number_only }
+    }
+
+    fn key_text(&self, it: &Item) -> String {
+        match (&it.key, it.number) {
+            (Some(_), Some(n)) if self.number_only => n.to_string(),
+            _ if it.id.starts_with("tmp:") => "#…".into(),
+            _ => it.display_id(),
+        }
+    }
+
+    /// Column widths, given what the table has room for.
+    fn widths(&self, app: &App, table_w: u16) -> Vec<Constraint> {
+        use crate::config::ListColumn as C;
+        let p = app.project.as_ref();
+        let items = p.map(|p| p.items.as_slice()).unwrap_or(&[]);
+        let w = |c: C| -> u16 {
+            match c {
+                C::State | C::Status | C::Priority => 1,
+                C::Type => app.display.list.type_icons.values().map(|i| i.width()).max().unwrap_or(1).max(1) as u16,
+                C::Key => items.iter().map(|i| self.key_text(i).width()).max().unwrap_or(4).clamp(3, 14) as u16,
+                C::Assignee => self.people.values().map(|s| s.width()).max().unwrap_or(0).min(5) as u16,
+                C::StatusName => 11,
+                C::Size => 3,
+                C::Milestone => items.iter().filter_map(|i| i.milestone.as_ref()).map(|m| m.width()).max().unwrap_or(0).clamp(4, 12) as u16,
+                C::Title | C::Labels => 0,
+            }
+        };
+        // selection marker + fixed columns + spacing; labels only while the title keeps >= 40
+        let fixed: i32 = 1 + self.cols.iter().map(|&c| w(c) as i32 + 1).sum::<i32>();
+        let labels_w = (table_w as i32 - fixed - 40).clamp(0, 18) as u16;
+        let labels_w = if labels_w < 8 { 0 } else { labels_w };
+        let mut v = vec![Constraint::Length(1)];
+        for &c in &self.cols {
+            v.push(match c {
+                C::Title => Constraint::Fill(1),
+                C::Labels => Constraint::Length(labels_w),
+                c => Constraint::Length(w(c)),
+            });
+        }
+        v
+    }
+}
+
+/// Symbol and color of an issue's status: its board column (Jira) or status name.
+fn status_mark(app: &App, it: &Item) -> (String, Color) {
+    let col = app.project.as_ref().and_then(|p| p.column(it.status.as_deref()?));
+    match col {
+        Some(c) => (c.icon.clone(), role_color(c.role)),
+        None => ("●".into(), status_color(it.status.as_deref())),
+    }
+}
+
+/// Priority symbol by distance to the usual priority: ‼ / ↑ above, nothing, ↓ below.
+fn priority_mark(app: &App, it: &Item) -> (&'static str, Color) {
+    let Some(p) = &app.project else { return (" ", OVERLAY0) };
+    let pos = |name: &str| p.priorities.iter().position(|x| x == name);
+    match (it.priority.as_deref().and_then(pos), p.usual_priority.as_deref().and_then(pos)) {
+        (Some(i), Some(u)) if i + 1 < u => ("‼", PEACH),
+        (Some(i), Some(u)) if i < u => ("↑", YELLOW),
+        (Some(i), Some(u)) if i > u => ("↓", OVERLAY0),
+        _ => (" ", OVERLAY0),
+    }
+}
+
 /// One issue row of the list table.
-fn item_row(app: &App, it: &Item, show_ms: bool) -> Row<'static> {
+fn item_row(app: &App, it: &Item, ctx: &RowCtx) -> Row<'static> {
+    use crate::config::ListColumn as C;
     let ic = icons();
     let is_sel = app.selected.contains(&it.id);
-    let (icon, icol) = item_icon(it);
     let tcol = if is_sel {
         YELLOW
     } else if it.closed {
@@ -337,32 +432,42 @@ fn item_row(app: &App, it: &Item, show_ms: bool) -> Row<'static> {
     } else {
         TEXT
     };
-    let mut cells = vec![
-        Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(YELLOW).bold())),
-        Cell::from(Span::styled(icon, fg(icol))),
-        Cell::from(Span::styled(
-            match it.number {
-                Some(n) => format!("#{n}"),
-                None if it.id.starts_with("tmp:") => "#…".into(),
-                None => String::new(),
-            },
-            fg(OVERLAY0),
-        )),
-        // issue type as a colored dot (legend: Type panel)
-        Cell::from(match &it.issue_type {
-            Some(t) => Span::styled("●", fg(type_col(app, t))),
-            None => Span::raw(" "),
-        }),
-        Cell::from(Span::styled(clean(&it.title), if is_sel { fg(tcol).bold() } else { fg(tcol) })),
-        Cell::from(Line::from(label_spans(&it.labels))),
-        Cell::from(Span::styled(it.status.clone().unwrap_or_default(), fg(status_color(it.status.as_deref())))),
-        Cell::from(Span::styled(
-            it.size.clone().unwrap_or_default(),
-            fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
-        )),
-    ];
-    if show_ms {
-        cells.push(Cell::from(Span::styled(clean(&it.milestone.clone().unwrap_or_default()), fg(BLUE))));
+    let mut cells = vec![Cell::from(Span::styled(if is_sel { ic.selected } else { " " }, fg(YELLOW).bold()))];
+    for &c in &ctx.cols {
+        cells.push(match c {
+            C::State => {
+                let (icon, icol) = item_icon(it);
+                Cell::from(Span::styled(icon, fg(icol)))
+            }
+            C::Status => {
+                let (icon, col) = status_mark(app, it);
+                Cell::from(Span::styled(icon, fg(col)))
+            }
+            C::Type => Cell::from(match &it.issue_type {
+                Some(t) => match app.display.list.type_icons.get(t) {
+                    Some(icon) => Span::styled(icon.clone(), fg(type_col(app, t))),
+                    None => Span::styled("●", fg(type_col(app, t))),
+                },
+                None => Span::raw(" "),
+            }),
+            C::Priority => {
+                let (m, col) = priority_mark(app, it);
+                Cell::from(Span::styled(m, fg(col)))
+            }
+            C::Key => Cell::from(Span::styled(ctx.key_text(it), fg(OVERLAY0))),
+            C::Title => Cell::from(Span::styled(clean(&it.title), if is_sel { fg(tcol).bold() } else { fg(tcol) })),
+            C::Assignee => Cell::from(match it.assignees.first().and_then(|a| ctx.people.get(a)) {
+                Some(s) => Span::styled(s.clone(), fg(PEOPLE[crate::people::color_index(s, PEOPLE.len())])),
+                None => Span::raw(""),
+            }),
+            C::Labels => Cell::from(Line::from(label_spans(&it.labels))),
+            C::StatusName => Cell::from(Span::styled(it.status.clone().unwrap_or_default(), fg(status_color(it.status.as_deref())))),
+            C::Size => Cell::from(Span::styled(
+                it.size.clone().unwrap_or_default(),
+                fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
+            )),
+            C::Milestone => Cell::from(Span::styled(clean(&it.milestone.clone().unwrap_or_default()), fg(BLUE))),
+        });
     }
     if is_sel {
         // faint yellow tint across the whole row
@@ -467,6 +572,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
     }
 
     let show_ms = app.filter_of(Focus::Milestones) == Filt::Any;
+    let ctx = RowCtx::new(app, show_ms);
     let p = app.project.as_ref().unwrap();
     // Items currently gliding (drawn on top later; their slot stays empty).
     let anim_t = app
@@ -488,7 +594,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
         .iter()
         .map(|&r| match r {
             RowRef::Item(i) if !flying.iter().any(|(id, _)| *id == p.items[i].id) => {
-                let row = item_row(app, &p.items[i], show_ms);
+                let row = item_row(app, &p.items[i], &ctx);
                 match landed {
                     Some((k, ids)) if ids.iter().any(|(id, _)| *id == p.items[i].id) => {
                         row.style(Style::default().bg(blend(LAVENDER, BASE, MOVE_GLOW * k)))
@@ -497,28 +603,12 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
                 }
             }
             // search match outside the filters: dimmed a little
-            RowRef::Extra(i) => item_row(app, &p.items[i], show_ms).style(Style::default().add_modifier(Modifier::DIM)),
+            RowRef::Extra(i) => item_row(app, &p.items[i], &ctx).style(Style::default().add_modifier(Modifier::DIM)),
             _ => Row::new(vec![Cell::from("")]),
         })
         .collect();
 
-    // Title gets the space; labels only show while the title keeps >= 40 columns.
-    let fixed = 1 + 1 + 5 + 1 + 11 + 3 + if show_ms { 8 } else { 0 } + 9;
-    let labels_w = (table_area.width as i32 - fixed - 40).clamp(0, 18) as u16;
-    let labels_w = if labels_w < 8 { 0 } else { labels_w };
-    let mut widths = vec![
-        Constraint::Length(1),
-        Constraint::Length(1),
-        Constraint::Length(5),
-        Constraint::Length(1),
-        Constraint::Fill(1),
-        Constraint::Length(labels_w),
-        Constraint::Length(11),
-        Constraint::Length(3),
-    ];
-    if show_ms {
-        widths.push(Constraint::Length(8));
-    }
+    let widths = ctx.widths(app, table_area.width);
     let table = Table::new(rows, widths.clone())
         .column_spacing(1)
         .row_highlight_style(Style::default().bg(if focused { SURFACE0 } else { Color::Rgb(0x28, 0x28, 0x3a) }));
@@ -546,7 +636,7 @@ fn draw_list(f: &mut Frame, area: Rect, app: &mut App) {
             let r = Rect { y: table_area.y + y as u16, height: 1, ..table_area };
             f.render_widget(Clear, r);
             f.render_widget(
-                Table::new(vec![item_row(app, it, show_ms)], widths.clone())
+                Table::new(vec![item_row(app, it, &ctx)], widths.clone())
                     .column_spacing(1)
                     .style(Style::default().bg(blend(LAVENDER, BASE, MOVE_GLOW))),
                 r,
@@ -770,7 +860,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     let area = Rect { x: area.x + 2, width: area.width.saturating_sub(3), ..area };
     let num = app
         .focused()
-        .map(|it| it.number.map(|n| format!("#{n}")).unwrap_or_else(|| "draft".into()))
+        .map(|it| Some(it.display_id()).filter(|s| !s.is_empty()).unwrap_or_else(|| "draft".into()))
         .unwrap_or_default();
     let head = format!("{num} ");
     let tail = " 6";
@@ -802,20 +892,31 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         (true, None) => ("Closed".into(), MAUVE),
     };
     lines.push(Line::from(vec![key("State"), Span::styled(state.0, fg(state.1))]));
-    lines.push(Line::from(vec![
+    let (smark, scol) = status_mark(app, it);
+    let mut st = vec![
         key("Status"),
-        Span::styled(
-            it.status.clone().map(|s| format!("● {s}")).unwrap_or("—".into()),
-            fg(status_color(it.status.as_deref())),
-        ),
-    ]));
-    lines.push(Line::from(vec![
-        key("Size"),
-        Span::styled(
-            it.size.clone().unwrap_or("—".into()),
-            fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
-        ),
-    ]));
+        Span::styled(it.status.clone().map(|s| format!("{smark} {s}")).unwrap_or("—".into()), fg(scol)),
+    ];
+    // Jira: the workflow status, when it differs from the board column
+    if let Some(n) = it.status_name.as_ref().filter(|n| Some(*n) != it.status.as_ref()) {
+        st.push(Span::styled(format!("  ({n})"), fg(OVERLAY0)));
+    }
+    lines.push(Line::from(st));
+    let jira = app.project.as_ref().is_some_and(|p| p.jira);
+    if !jira || it.size.is_some() {
+        lines.push(Line::from(vec![
+            key("Size"),
+            Span::styled(
+                it.size.clone().unwrap_or("—".into()),
+                fg(it.size.as_deref().map(size_color).unwrap_or(OVERLAY0)),
+            ),
+        ]));
+    }
+    if let Some(pr) = &it.priority {
+        let (m, c) = priority_mark(app, it);
+        let m = if m.trim().is_empty() { String::new() } else { format!("{m} ") };
+        lines.push(Line::from(vec![key("Priority"), Span::styled(format!("{m}{pr}"), fg(if m.is_empty() { SUBTEXT } else { c }))]));
+    }
     if it.kind == Kind::Issue {
         lines.push(Line::from(match &it.issue_type {
             Some(t) => vec![key("Type"), Span::styled(clean(t), fg(type_col(app, t)))],
@@ -826,6 +927,14 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         key("Milestone"),
         Span::styled(clean(&it.milestone.clone().unwrap_or("—".into())), fg(BLUE)),
     ]));
+    // Jira: all Fix Versions, including those the milestone panel doesn't show
+    let others: Vec<&String> = it.versions.iter().filter(|v| Some(*v) != it.milestone.as_ref()).collect();
+    if !others.is_empty() {
+        lines.push(Line::from(vec![
+            key("Versions"),
+            Span::styled(clean(&others.iter().map(|v| v.as_str()).collect::<Vec<_>>().join(", ")), fg(SUBTEXT)),
+        ]));
+    }
     let mut ls = vec![key("Labels")];
     if it.labels.is_empty() {
         ls.push(Span::styled("—", fg(OVERLAY0)));
@@ -836,11 +945,15 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     if !it.assignees.is_empty() {
         lines.push(Line::from(vec![
             key("Assignees"),
-            Span::styled(it.assignees.iter().map(|a| format!("@{a}")).collect::<Vec<_>>().join(" "), fg(TEAL)),
+            Span::styled(
+                if jira { it.assignees.join(", ") } else { it.assignees.iter().map(|a| format!("@{a}")).collect::<Vec<_>>().join(" ") },
+                fg(TEAL),
+            ),
         ]));
     }
     if let Some(a) = &it.author {
-        lines.push(Line::from(vec![key("Author"), Span::styled(format!("@{a}"), fg(SUBTEXT))]));
+        let a = if jira { a.clone() } else { format!("@{a}") };
+        lines.push(Line::from(vec![key("Author"), Span::styled(a, fg(SUBTEXT))]));
     }
     if let Some((n, t)) = &it.parent {
         lines.push(Line::from(vec![
@@ -935,6 +1048,20 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &[("0-9", "move to group"), ("jk", "pick"), ("enter", "move"), ("esc", "cancel")]
     } else if app.search_active {
         &[("type", "search"), ("enter", "done"), ("esc", "clear")]
+    } else if app.read_only.is_some() && SIDEBAR.contains(&app.focus) {
+        &[("jk", "filter"), ("enter", "list"), ("1-5", "panels"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]
+    } else if app.read_only.is_some() {
+        &[
+            ("spc", "select"),
+            ("-", "separator"),
+            ("C", "copy"),
+            ("y", "copy URL"),
+            ("o", "open"),
+            ("/", "search"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
     } else if app.focus == Focus::Milestones {
         &[("jk", "filter"), ("n", "new milestone"), ("d", "mark done/reopen"), ("enter", "list"), ("/", "search"), ("?", "help"), ("q", "quit")]
     } else if SIDEBAR.contains(&app.focus) {
@@ -965,6 +1092,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 
     let right = if app.loading {
+        Span::styled("⟳ loading… ", fg(YELLOW))
+    } else if app.read_only.is_some() {
+        let synced = app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default();
+        Span::styled(format!("read-only{synced} "), fg(PEACH))
+    } else if app.loading {
         Span::styled("⟳ loading… ", fg(YELLOW))
     } else if app.pending > 0 {
         Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))

@@ -26,6 +26,11 @@ pub trait Backend: Send + Sync {
     fn create_milestone<'a>(&'a self, repo: &'a str, title: &'a str, due: Option<&'a str>) -> BoxFut<'a, Milestone>;
     /// Run any other `RemoteOp`.
     fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()>;
+    /// Why nothing may be changed, if so. The app refuses every edit up front, and a
+    /// read-only backend also rejects every write it is handed.
+    fn read_only(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Remote mutations. Executed sequentially by the sync worker.

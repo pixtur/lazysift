@@ -3,8 +3,10 @@
 //! from the current folder upwards, like `.git`; the local file overrides the shared one.
 //! Tokens never go into either file.
 
+use crate::model::Role;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 pub const SHARED_FILE: &str = ".lazysift.toml";
@@ -16,6 +18,49 @@ struct RawConfig {
     backend: Option<BackendKind>,
     github: Option<GithubConfig>,
     jira: Option<JiraConfig>,
+    #[serde(default)]
+    list: ListConfig,
+    /// Display name → short name for the assignee column, e.g. "Doe, Jane (ACME)" = "JD".
+    #[serde(default)]
+    people: BTreeMap<String, String>,
+}
+
+/// What the issue list shows.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListConfig {
+    /// Columns from left to right. None: the backend's default.
+    pub columns: Option<Vec<ListColumn>>,
+    /// Issue type name → symbol, e.g. `Bug = "󰃤"`. Others get a colored dot.
+    #[serde(default)]
+    pub type_icons: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ListColumn {
+    /// Open/closed icon (GitHub style).
+    State,
+    /// Status column symbol, colored by its role (Jira board) or status name.
+    Status,
+    Type,
+    Priority,
+    /// `#123` / `123` (the number; the full key is in the detail panel).
+    Key,
+    Title,
+    Assignee,
+    Labels,
+    /// Status as text.
+    StatusName,
+    Size,
+    Milestone,
+}
+
+/// Settings for how issues look, independent of the backend.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Display {
+    pub list: ListConfig,
+    pub people: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -44,6 +89,32 @@ pub struct JiraConfig {
     pub fields: JiraFields,
     #[serde(default)]
     pub create: JiraCreate,
+    /// The team's board: its columns become the status panel, and it names the Rank field.
+    pub board: Option<JiraBoard>,
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JiraBoard {
+    pub id: u64,
+    /// Role of issues whose status the board doesn't show (default: closed).
+    pub off_board: Option<Role>,
+    /// Role per column name. Columns not listed get one from the Jira status category.
+    #[serde(default)]
+    pub columns: BTreeMap<String, Role>,
+    /// Symbol per column name. Others get one from the column's position.
+    #[serde(default)]
+    pub icons: BTreeMap<String, String>,
+}
+
+/// Paired versions: for a version matching `match`, the version `set` (with `$1`… from
+/// the match) belongs to it. Used when changing versions (later stage).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Companion {
+    #[serde(rename = "match")]
+    pub pattern: String,
+    pub set: String,
 }
 
 /// Which Jira fields lazysift's panels use.
@@ -54,6 +125,9 @@ pub struct JiraFields {
     pub milestone: Option<String>,
     /// Field for the size column, e.g. a story points custom field.
     pub size: Option<String>,
+    /// Regex: only versions matching it appear in the milestone panel.
+    pub milestone_pattern: Option<String>,
+    pub companion: Option<Companion>,
 }
 
 /// Defaults for new issues, so they match the scope.
@@ -76,6 +150,7 @@ pub enum Target {
 #[derive(Debug)]
 pub struct Loaded {
     pub target: Target,
+    pub display: Display,
     /// The files it was read from, shared file first.
     pub files: Vec<PathBuf>,
 }
@@ -108,8 +183,9 @@ fn load(files: &[PathBuf]) -> Result<Loaded> {
     let raw: RawConfig = toml::Value::Table(merged)
         .try_into()
         .with_context(|| format!("error in {names}"))?;
+    let display = Display { list: raw.list.clone(), people: raw.people.clone() };
     let target = resolve(raw).with_context(|| format!("error in {names}"))?;
-    Ok(Loaded { target, files: files.to_vec() })
+    Ok(Loaded { target, display, files: files.to_vec() })
 }
 
 /// Deep merge: tables are merged key by key, every other value is replaced.
@@ -154,6 +230,12 @@ fn resolve(raw: RawConfig) -> Result<Target> {
             j.scope = strip_order_by(&j.scope);
             if j.scope.is_empty() {
                 bail!("jira.scope is empty: it must limit which issues lazysift loads and edits");
+            }
+            if let Some(p) = &j.fields.milestone_pattern {
+                regex::Regex::new(p).with_context(|| "jira.fields.milestone_pattern is not a valid regex")?;
+            }
+            if let Some(c) = &j.fields.companion {
+                regex::Regex::new(&c.pattern).with_context(|| "jira.fields.companion.match is not a valid regex")?;
             }
             Ok(Target::Jira(j))
         }
@@ -262,6 +344,56 @@ mod tests {
         assert!(err("[github]\norg = \"o\"\nproject = 3\n[jira]\nurl = \"https://x\"\nscope = \"a\"\n").contains("backend ="));
         assert!(err("backend = \"jira\"\n[github]\norg = \"o\"\nproject = 3\n").contains("[jira] section"));
         assert!(err("backend = \"gitlab\"\n").contains("gitlab"));
+    }
+
+    #[test]
+    fn board_list_and_people() {
+        let d = dir("board");
+        std::fs::write(
+            d.join(SHARED_FILE),
+            r#"
+[jira]
+url = "https://jira.example.com"
+scope = "project = PROJ"
+[jira.board]
+id = 100
+off_board = "closed"
+[jira.board.columns]
+"On hold" = "muted"
+"Shipped" = "closed"
+[jira.board.icons]
+"On hold" = "⊘"
+[jira.fields]
+milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'
+companion = { match = '^\d{2}(\d{2})\.REL(\d{2})\.\d+$', set = 'R$1.$2' }
+[list]
+columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
+[list.type_icons]
+Bug = "b"
+"#,
+        )
+        .unwrap();
+        std::fs::write(d.join(LOCAL_FILE), "[people]\n\"Doe, Jane (ACME)\" = \"JD\"\n").unwrap();
+        let l = find(&d).unwrap().unwrap();
+        let Target::Jira(j) = l.target else { panic!("expected jira") };
+        let b = j.board.unwrap();
+        assert_eq!(b.id, 100);
+        assert_eq!(b.off_board, Some(Role::Closed));
+        assert_eq!(b.columns.get("On hold"), Some(&Role::Muted));
+        assert_eq!(b.icons.get("On hold").map(String::as_str), Some("⊘"));
+        assert_eq!(l.display.list.columns.as_ref().unwrap()[2], ListColumn::Priority);
+        assert_eq!(l.display.list.type_icons.get("Bug").map(String::as_str), Some("b"));
+        assert_eq!(l.display.people.get("Doe, Jane (ACME)").map(String::as_str), Some("JD"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rejects_bad_roles_columns_and_regexes() {
+        let err = |t: &str| format!("{:#}", parse(t).unwrap_err());
+        let base = "[jira]\nurl = \"https://jira.example.com\"\nscope = \"project = PROJ\"\n";
+        assert!(err(&format!("{base}[jira.board]\nid = 1\n[jira.board.columns]\nDoing = \"busy\"\n")).contains("busy"));
+        assert!(err(&format!("{base}[list]\ncolumns = [\"title\", \"colour\"]\n")).contains("colour"));
+        assert!(err(&format!("{base}[jira.fields]\nmilestone_pattern = \"(\"\n")).contains("milestone_pattern"));
     }
 
     #[test]

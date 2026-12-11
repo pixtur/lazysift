@@ -3,8 +3,11 @@ mod backend;
 mod cache;
 mod config;
 mod github;
+mod jira;
 mod model;
+mod people;
 mod theme;
+mod wiki;
 mod ui;
 
 use anyhow::Result;
@@ -40,6 +43,7 @@ fn main() -> Result<()> {
         println!("       lazysift --show-config            (print the config file in use and exit)");
         println!("config: {} and {} in this folder or above", config::SHARED_FILE, config::LOCAL_FILE);
         println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
+        println!("       Jira: $JIRA_TOKEN or ~/.config/lazysift/jira-token (personal access token)");
         println!("GP_NO_ICONS=1 disables Nerd Font icons");
         return Ok(());
     }
@@ -49,25 +53,24 @@ fn main() -> Result<()> {
         show_config(loaded.as_ref());
         return Ok(());
     }
-    let (org, num) = if !positional.is_empty() {
+    let display = loaded.as_ref().map(|l| l.display.clone()).unwrap_or_default();
+    let target = if !positional.is_empty() {
         // Arguments win over a config file.
         let org = positional[0].clone();
-        let num: i64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
-        (org, num)
+        let number: i64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
+        config::Target::GitHub { org, number }
     } else {
-        match loaded.map(|l| (l.target, l.files)) {
-            Some((config::Target::GitHub { org, number }, _)) => (org, number),
-            Some((config::Target::Jira(_), files)) => {
-                let f = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(", ");
-                anyhow::bail!("{f} selects Jira, which lazysift doesn't support yet");
-            }
-            None => ("tixl3d".into(), 3),
+        match loaded {
+            Some(l) => l.target,
+            None => config::Target::GitHub { org: "tixl3d".into(), number: 3 },
         }
     };
 
-    let token = github::get_token()?;
+    let backend: Arc<dyn Backend> = match target {
+        config::Target::GitHub { org, number } => Arc::new(GitHub::new(Client::new(github::get_token()?), org, number)),
+        config::Target::Jira(cfg) => Arc::new(jira::Jira::new(cfg, jira::get_token()?)),
+    };
     let rt = tokio::runtime::Runtime::new()?;
-    let backend: Arc<dyn Backend> = Arc::new(GitHub::new(Client::new(token), org, num));
     let (msg_tx, mut msg_rx) = unbounded_channel::<Msg>();
     let (op_tx, mut op_rx) = unbounded_channel::<RemoteOp>();
 
@@ -97,7 +100,7 @@ fn main() -> Result<()> {
     }
 
     let cache_key = backend.cache_key();
-    let mut app = App::new(backend, rt.handle().clone(), msg_tx, op_tx);
+    let mut app = App::new(backend, display, rt.handle().clone(), msg_tx, op_tx);
     app.reload();
 
     let mut terminal = init_terminal();
@@ -131,6 +134,12 @@ fn show_config(loaded: Option<&config::Loaded>) {
     for f in &l.files {
         println!("file:      {}", f.display());
     }
+    if let Some(c) = &l.display.list.columns {
+        println!("columns:   {c:?}");
+    }
+    for (name, short) in &l.display.people {
+        println!("person:    {name} = {short}");
+    }
     match &l.target {
         config::Target::GitHub { org, number } => {
             println!("backend:   github");
@@ -138,12 +147,24 @@ fn show_config(loaded: Option<&config::Loaded>) {
         }
         config::Target::Jira(j) => {
             let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-            println!("backend:   jira (not supported yet)");
+            println!("backend:   jira (read-only)");
             println!("url:       {}", j.url);
             println!("scope:     {}", j.scope);
             println!("milestone: {}", j.fields.milestone.clone().unwrap_or_else(|| "fixVersions".into()));
             println!("size:      {}", opt(&j.fields.size));
             println!("create:    type {}, component {}", opt(&j.create.issue_type), opt(&j.create.component));
+            if let Some(p) = &j.fields.milestone_pattern {
+                println!("versions:  matching {p}");
+            }
+            match &j.board {
+                Some(b) => {
+                    println!("board:     {} (off board: {:?})", b.id, b.off_board.unwrap_or(model::Role::Closed));
+                    for (c, r) in &b.columns {
+                        println!("           {c} = {r:?}");
+                    }
+                }
+                None => println!("board:     - (status panel from Jira statuses)"),
+            }
         }
     }
 }

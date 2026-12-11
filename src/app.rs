@@ -409,6 +409,10 @@ pub struct App {
 
     rt: tokio::runtime::Handle,
     backend: Arc<dyn Backend>,
+    /// Set when the backend can't change anything (Jira for now): every edit is refused.
+    pub read_only: Option<&'static str>,
+    /// List columns, people aliases, type icons (from the config file).
+    pub display: crate::config::Display,
     msg_tx: UnboundedSender<Msg>,
     op_tx: UnboundedSender<RemoteOp>,
 }
@@ -426,6 +430,7 @@ pub fn fuzzy(pattern: &str, text: &str) -> bool {
 impl App {
     pub fn new(
         backend: Arc<dyn Backend>,
+        display: crate::config::Display,
         rt: tokio::runtime::Handle,
         msg_tx: UnboundedSender<Msg>,
         op_tx: UnboundedSender<RemoteOp>,
@@ -487,6 +492,8 @@ impl App {
             seps_checked: Instant::now(),
             known_sep_ids: HashSet::new(),
             rt,
+            read_only: backend.read_only(),
+            display,
             backend,
             msg_tx,
             op_tx,
@@ -562,13 +569,19 @@ impl App {
     }
 
     fn send_op(&mut self, op: RemoteOp) {
+        if let Some(why) = self.read_only {
+            // Never reached through the keys (they are refused first); a safety net.
+            self.error(format!("{why}: change not sent, reloading"));
+            self.need_reload = true;
+            return;
+        }
         self.pending += 1;
         let _ = self.op_tx.send(op);
     }
 
     pub fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Loaded(Ok(p)) => {
+            Msg::Loaded(Ok(mut p)) => {
                 self.loading = false;
                 self.load_error = None;
                 if self.pending > 0 {
@@ -581,6 +594,10 @@ impl App {
                     .iter()
                     .map(|&f| (f, self.entries(f).get(self.cursor(f)).map(|e| e.label.clone())))
                     .collect();
+                let warnings = std::mem::take(&mut p.warnings);
+                if !warnings.is_empty() {
+                    self.error(warnings.join(" · "));
+                }
                 crate::cache::save(&self.cache_key, &p);
                 self.project = Some(p);
                 if let Some(st) = self.restore.take() {
@@ -755,6 +772,15 @@ impl App {
             }
             Focus::Status => {
                 let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
+                if !p.columns.is_empty() {
+                    for c in &p.columns {
+                        v.push(Entry {
+                            dim: c.role == Role::Closed,
+                            ..e(&c.name, Filt::Is(c.name.clone()), theme::role_color(c.role), "●")
+                        });
+                    }
+                    return v;
+                }
                 if let Some(sf) = &p.status_field {
                     for n in sf.names() {
                         v.push(e(&n, Filt::Is(n.clone()), theme::status_color(Some(&n)), "●"));
@@ -763,12 +789,18 @@ impl App {
                 v.push(e("No status", Filt::Missing, theme::OVERLAY0, "○"));
                 v
             }
-            Focus::State => vec![
-                e("Open", Filt::Is("open".into()), theme::GREEN, ic.open),
-                e("Closed", Filt::Is("closed".into()), theme::MAUVE, ic.closed),
-                e("All", Filt::Any, theme::TEXT, ic.all),
-                e("Mismatch", Filt::Is("mismatch".into()), theme::PEACH, ic.warn),
-            ],
+            Focus::State => {
+                let mut v = vec![
+                    e("Open", Filt::Is("open".into()), theme::GREEN, ic.open),
+                    e("Closed", Filt::Is("closed".into()), theme::MAUVE, ic.closed),
+                    e("All", Filt::Any, theme::TEXT, ic.all),
+                ];
+                // Jira: resolution vs. status is too inconsistent to be useful
+                if !p.jira {
+                    v.push(e("Mismatch", Filt::Is("mismatch".into()), theme::PEACH, ic.warn));
+                }
+                v
+            }
             Focus::Labels => {
                 let mut v = vec![e("All", Filt::Any, theme::TEXT, ic.all)];
                 for l in p.labels() {
@@ -822,8 +854,9 @@ impl App {
             return true;
         }
         let hay = format!(
-            "#{} {} {} {} {}",
+            "#{} {} {} {} {} {}",
             it.number.unwrap_or(0),
+            it.key.as_deref().unwrap_or(""),
             it.title,
             it.labels.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(" "),
             it.assignees.join(" "),
@@ -1039,6 +1072,10 @@ impl App {
             comment_count: 0,
             updated_at: String::new(),
             created_at: String::new(),
+            key: None,
+            priority: None,
+            versions: Vec::new(),
+            status_name: None,
         };
         let op = RemoteOp::CreateIssue {
             temp_item: temp_item.clone(),
@@ -1399,6 +1436,10 @@ impl App {
     // ───────────────────────── changes ─────────────────────────
 
     fn apply_group(&mut self, changes: Vec<Change>, record_undo: bool) -> usize {
+        if let Some(why) = self.read_only {
+            self.info(why);
+            return 0;
+        }
         let before: Vec<RowKey> = self.rows().into_iter().map(|r| self.key(r)).collect();
         // Remember which filter entries the edited issues matched, to flash new ones.
         let ids: Vec<String> = changes
@@ -1697,7 +1738,7 @@ impl App {
                     }
                     self.list_cursor = row;
                     // only the filtered list can be reordered by dragging
-                    if row < self.rows().len() {
+                    if row < self.rows().len() && self.read_only.is_none() {
                         self.drag = Some(Drag { from_row: row, over: None });
                     }
                 }
@@ -2441,7 +2482,8 @@ impl App {
 
     pub fn markdown_for(&self, it: &Item) -> String {
         let mut s = String::new();
-        let num = it.number.map(|n| format!("#{n} ")).unwrap_or_default();
+        let id = it.display_id();
+        let num = if id.is_empty() { id } else { format!("{id} ") };
         s += &format!("## {num}{}\n", it.title);
         if let Some(u) = &it.url {
             s += &format!("{u}\n");
@@ -2458,6 +2500,9 @@ impl App {
         }
         if let Some(sz) = &it.size {
             meta.push(format!("Size: {sz}"));
+        }
+        if let Some(pr) = &it.priority {
+            meta.push(format!("Priority: {pr}"));
         }
         if !it.labels.is_empty() {
             meta.push(format!(
@@ -3011,6 +3056,11 @@ impl App {
     }
 
     fn sidebar_key(&mut self, f: Focus, k: KeyEvent) {
+        if let Some(why) = self.read_only {
+            if f == Focus::Milestones && matches!(k.code, KeyCode::Char('d' | 'n')) {
+                return self.info(why);
+            }
+        }
         if f == Focus::Milestones && k.code == KeyCode::Char('d') {
             return self.milestone_done();
         }
@@ -3053,6 +3103,11 @@ impl App {
     fn list_key(&mut self, k: KeyEvent) {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        if let Some(why) = self.read_only {
+            if !self.allowed_read_only(k) {
+                return self.info(why);
+            }
+        }
         // Below the divider: issues outside the filters can be edited, not ordered.
         if self.cursor_in_extras() {
             let structural = match k.code {
@@ -3076,6 +3131,26 @@ impl App {
             } else {
                 self.list_cursor + 1
             };
+        }
+    }
+
+    /// Keys that work in read-only mode: moving around, selecting, copying, opening,
+    /// and local-only groups. A list of what is allowed, so a key added later is
+    /// refused until someone decides it is safe.
+    fn allowed_read_only(&self, k: KeyEvent) -> bool {
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+        let on_sep = self.focused_sep().is_some();
+        match k.code {
+            KeyCode::Up | KeyCode::Down => !ctrl && !shift,
+            KeyCode::Char('j' | 'k') => !ctrl,
+            KeyCode::Char('d' | 'u') => ctrl,
+            KeyCode::Char('g' | 'G' | 'h' | 'l' | ' ' | 'V' | 'C' | 'y' | 'o') => true,
+            KeyCode::Home | KeyCode::End | KeyCode::Left | KeyCode::Right | KeyCode::Enter | KeyCode::Esc => true,
+            // separators are local: create, rename, delete
+            KeyCode::Char('-') => true,
+            KeyCode::Char('x' | 'r') | KeyCode::Delete => on_sep,
+            _ => false,
         }
     }
 
@@ -3420,6 +3495,10 @@ mod tests {
             comment_count: 0,
             updated_at: String::new(),
             created_at: String::new(),
+            key: None,
+            priority: None,
+            versions: Vec::new(),
+            status_name: None,
         }
     }
 
@@ -3436,7 +3515,7 @@ mod tests {
         let num = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // own project number per test → own separator/state files (tests run in parallel)
         let backend = crate::github::GitHub::new(crate::github::Client::new("x".into()), "test-org".into(), num);
-        let mut a = App::new(Arc::new(backend), rt.handle().clone(), msg_tx, op_tx);
+        let mut a = App::new(Arc::new(backend), Default::default(), rt.handle().clone(), msg_tx, op_tx);
         a.project = Some(Project {
             id: "P".into(),
             title: "t".into(),
@@ -3455,6 +3534,7 @@ mod tests {
             items: ids.iter().map(|i| item(i)).collect(),
             viewer: String::new(),
             issue_types: vec![],
+            ..Default::default()
         });
         a.seps = SeparatorFile::default();
         a.cursors.clear();
@@ -3630,6 +3710,131 @@ mod tests {
     }
 
     /// Remote operations queued so far (drains the queue).
+    /// Loads a real Jira scope (read-only: GET requests only) and renders it.
+    /// LS_LIVE_JIRA=<folder with a .lazysift.toml>; the token as for the app.
+    #[test]
+    fn live_jira_load_and_render() {
+        let Ok(dir) = std::env::var("LS_LIVE_JIRA") else { return };
+        let l = crate::config::find(std::path::Path::new(&dir)).unwrap().expect("no config file");
+        let crate::config::Target::Jira(cfg) = l.target else { panic!("not a Jira config") };
+        let backend = crate::jira::Jira::new(cfg, crate::jira::get_token().unwrap());
+        let t = std::time::Instant::now();
+        let p = _rt_block(backend.load()).unwrap();
+        println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        let (mut a, _rt) = app(&["A"]);
+        a.display = l.display;
+        a.read_only = backend.read_only();
+        a.project = Some(p);
+        a.cursors.clear();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(170, 45)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        for y in 0..45u16 {
+            let line: String = (0..170u16).map(|x| buf[(x, y)].symbol().to_string()).collect();
+            println!("{}", line.trim_end());
+        }
+    }
+
+    fn _rt_block<T>(f: crate::backend::BoxFut<'_, T>) -> anyhow::Result<T> {
+        tokio::runtime::Runtime::new().unwrap().block_on(f)
+    }
+
+    /// Read-only mode (Jira): no key may change anything, locally or remotely.
+    #[test]
+    fn read_only_refuses_every_edit_key() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        a.read_only = Some(crate::jira::READ_ONLY);
+        focus(&mut a, "B");
+        let before = layout(&a);
+        let titles: Vec<String> = a.project.as_ref().unwrap().items.iter().map(|i| format!("{}{:?}{}", i.title, i.milestone, i.closed)).collect();
+        let k = |c: KeyCode, m: KeyModifiers| KeyEvent::new(c, m);
+        let none = KeyModifiers::NONE;
+        let keys = [
+            k(KeyCode::Char('J'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('K'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            k(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            k(KeyCode::Down, KeyModifiers::SHIFT),
+            k(KeyCode::Up, KeyModifiers::CONTROL),
+            k(KeyCode::Char('d'), none),
+            k(KeyCode::Char('D'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('x'), none),
+            k(KeyCode::Char('m'), none),
+            k(KeyCode::Char('M'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('<'), none),
+            k(KeyCode::Char('t'), none),
+            k(KeyCode::Char('s'), none),
+            k(KeyCode::Char('z'), none),
+            k(KeyCode::Char('T'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('u'), none),
+            k(KeyCode::Char('r'), none),
+            k(KeyCode::Char('c'), none),
+            k(KeyCode::Char('e'), none),
+            k(KeyCode::Char('E'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('n'), none),
+            k(KeyCode::Char('a'), none),
+            k(KeyCode::Char(','), none),
+            k(KeyCode::Char(')'), KeyModifiers::SHIFT),
+            k(KeyCode::Char('!'), KeyModifiers::SHIFT),
+        ];
+        for key in keys {
+            a.on_key(key);
+            assert!(a.popup.is_none(), "{key:?} opened a popup");
+            assert!(a.input.is_none(), "{key:?} opened an input");
+            assert!(a.editor_for.is_none(), "{key:?} opened the editor");
+            assert!(!a.group_prefix, "{key:?} started a group move");
+        }
+        // with a selection, too
+        a.on_key(k(KeyCode::Char(' '), none));
+        a.on_key(k(KeyCode::Char('d'), none));
+        a.on_key(k(KeyCode::Char('J'), KeyModifiers::SHIFT));
+        // milestone panel: close / create
+        a.focus = Focus::Milestones;
+        a.on_key(k(KeyCode::Char('d'), none));
+        a.on_key(k(KeyCode::Char('n'), none));
+        assert!(a.popup.is_none() && a.input.is_none());
+        a.focus = Focus::List;
+
+        assert!(sent_ops().is_empty(), "nothing may be sent");
+        assert_eq!(layout(&a), before, "order unchanged");
+        let after: Vec<String> = a.project.as_ref().unwrap().items.iter().map(|i| format!("{}{:?}{}", i.title, i.milestone, i.closed)).collect();
+        assert_eq!(after, titles, "issues unchanged");
+        assert!(a.undo.is_empty());
+        // navigation and local groups still work
+        a.on_key(k(KeyCode::Char('j'), none));
+        a.on_key(k(KeyCode::Char('-'), none));
+        assert!(matches!(a.input.as_ref().map(|i| i.kind), Some(InputKind::Separator)));
+        // the hard stop below the keys: a change that slips through is refused too
+        assert_eq!(a.apply_group(vec![Change::Move { item: "A".into(), after: Some("C".into()) }], true), 0);
+        a.send_op(RemoteOp::AddComment { content_id: "C_A".into(), body: "x".into() });
+        assert!(sent_ops().is_empty());
+    }
+
+    /// Jira: the status panel lists the board columns (with roles), and there is
+    /// no "Mismatch" entry.
+    #[test]
+    fn board_columns_make_the_status_panel() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        {
+            let p = a.project.as_mut().unwrap();
+            p.jira = true;
+            p.columns = vec![
+                Column { name: "Ideas".into(), role: Role::Muted, icon: "○".into() },
+                Column { name: "Doing".into(), role: Role::Active, icon: "◑".into() },
+                Column { name: "Shipped".into(), role: Role::Closed, icon: "●".into() },
+            ];
+            p.items[0].status = Some("Doing".into());
+            p.items[1].status = Some("Shipped".into());
+        }
+        let st: Vec<(String, bool)> = a.entries(Focus::Status).iter().map(|e| (e.label.clone(), e.dim)).collect();
+        assert_eq!(
+            st,
+            vec![("All".into(), false), ("Ideas".into(), false), ("Doing".into(), false), ("Shipped".into(), true)]
+        );
+        let state: Vec<String> = a.entries(Focus::State).iter().map(|e| e.label.clone()).collect();
+        assert_eq!(state, vec!["Open", "Closed", "All"]);
+    }
+
     fn sent_ops() -> Vec<String> {
         OPS.with(|o| {
             let mut v = vec![];

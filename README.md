@@ -17,6 +17,7 @@ always one key away.
 
 - [Install & run](#install--run)
 - [Authentication](#authentication)
+- [Jira (read-only)](#jira-read-only)
 - [Layout](#layout)
 - [Concepts](#concepts)
   - [Filters](#filters)
@@ -85,6 +86,70 @@ gh auth refresh -h github.com -s read:project,project
 
 Editing issues, comments, labels and milestones also needs write access to the
 repositories involved.
+
+## Jira (read-only)
+
+lazysift can show a Jira **Data Center / Server** project. For now it is **read-only**:
+it sends only read requests, and every key that would change something says so instead.
+You can browse, filter, search, select, copy, open issues in the browser and use local
+[groups](#groups-local-separators).
+
+**Token.** In Jira, open your profile → *Personal Access Tokens* → *Create token*. Store it
+in `~/.config/lazysift/jira-token` (readable only by you), or set `$JIRA_TOKEN`:
+
+```sh
+read -rs T && printf %s "$T" > ~/.config/lazysift/jira-token && chmod 600 ~/.config/lazysift/jira-token
+```
+
+**Config.** A `.lazysift.toml` in your project folder selects what to load. The `scope` is a
+JQL query, and lazysift never touches anything outside it:
+
+```toml
+[jira]
+url   = "https://jira.example.com"
+scope = 'project = PROJ AND type in (Task, Bug) AND component = "Frontend"'
+
+[jira.board]               # optional: status panel = this board's columns, list order = its rank
+id = 100
+off_board = "closed"       # issues in statuses the board doesn't show
+
+[jira.board.columns]       # optional: role per column (muted, active, done, closed)
+"On hold" = "muted"
+"Testing" = "done"
+"Shipped" = "closed"
+
+[jira.board.icons]         # optional: symbol per column (default: fills up from left to right)
+"On hold" = "⊘"
+
+[jira.fields]
+milestone_pattern = '^\d{4}\.REL\d{2}\.\d+$'   # optional: Fix Versions shown as milestones
+
+[list]
+columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]
+
+[list.type_icons]
+Bug = "󰃤"
+```
+
+- **Status panel:** the board's columns in order, plus *Off board*. A column's role sets
+  its color, and `closed` columns count as closed (hidden by the *Open* filter). Without a
+  board, the panel lists the statuses, and Jira's *Done* category counts as closed.
+- **Milestones** are Fix Versions (released ones are dimmed). With `milestone_pattern`, only
+  matching versions appear in the panel; the detail panel lists all of them.
+- **Priority:** the most common priority shows no symbol, higher ones `↑` / `‼`, lower ones `↓`.
+- **Assignee:** initials, colored per person, like authors in lazygit. Names like
+  `Doe, Jane (ACME)` work, and two people with the same initials get `MaZ` / `MiZ`. Override
+  them in `.lazysift.local.toml`:
+
+  ```toml
+  [people]
+  "Doe, Jane (ACME)" = "JD"
+  ```
+
+- `lazysift --show-config` prints what the config selects, without connecting.
+
+List columns: `state`, `status`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
+`statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
 
 ## Layout
 
@@ -357,7 +422,7 @@ the shared file and belongs in `.gitignore`. Tokens never go into either file.
 - `lazysift --show-config` prints which files were found and what they select, without
   connecting to anything.
 
-Jira support is in progress; a `[jira]` section is checked, but not opened yet.
+For Jira, see [Jira (read-only)](#jira-read-only).
 
 ### Cache
 
@@ -442,6 +507,9 @@ Source layout:
 | `src/ui.rs` | Rendering (ratatui): panels, list, detail, popups, editor, animations |
 | `src/backend.rs` | `Backend` trait (the interface to a tracker) and the remote operations |
 | `src/github.rs` | GitHub GraphQL/REST client, loading, mutations; the `GitHub` backend |
+| `src/jira.rs` | Jira Data Center client (read-only) and the mapping to the model |
+| `src/wiki.rs` | Jira wiki markup → markdown |
+| `src/people.rs` | Short names (initials) for people |
 | `src/model.rs` | Data types |
 | `src/cache.rs` | Local files |
 | `src/config.rs` | Config file: lookup, merge, validation |

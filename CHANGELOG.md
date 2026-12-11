@@ -11,6 +11,13 @@ All notable changes to lazysift. The format follows
 - Config file: `.lazysift.toml` (shared) and `.lazysift.local.toml` (personal), found in the
   current folder or above. Selects the project, so no arguments are needed.
   `--show-config` prints what was found.
+- **Jira (read-only):** a `[jira]` config shows a Jira Data Center project: issues of a JQL
+  scope in the board's rank order, the board's columns as the status panel (with roles
+  for colors and closed), Fix Versions as milestones (optionally filtered by a pattern),
+  priority, assignee initials. Wiki markup in descriptions and comments is rendered.
+  Every key that would change something is refused.
+- Configurable list columns (`[list] columns`), icons per issue type, short names for
+  people (`[people]`).
 
 - Search (`/`) also lists matches that the sidebar filters hide (e.g. done or in another
   milestone), below a dashed line. They can be viewed and edited, but not reordered.

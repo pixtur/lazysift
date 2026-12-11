@@ -45,6 +45,55 @@ pub struct Item {
     pub comment_count: u32,
     pub updated_at: String,
     pub created_at: String,
+    /// Full issue key (Jira: `PROJ-123`). None for GitHub, which uses `#number`.
+    #[serde(default)]
+    pub key: Option<String>,
+    /// Priority name (Jira).
+    #[serde(default)]
+    pub priority: Option<String>,
+    /// All versions of the issue (Jira Fix Versions), including those the milestone
+    /// panel doesn't show.
+    #[serde(default)]
+    pub versions: Vec<String>,
+    /// The tracker's own status when `status` holds something else (Jira: the board
+    /// column is in `status`, the workflow status here).
+    #[serde(default)]
+    pub status_name: Option<String>,
+}
+
+impl Item {
+    /// `PROJ-123` for Jira, `#123` for GitHub, empty for drafts.
+    pub fn display_id(&self) -> String {
+        match (&self.key, self.number) {
+            (Some(k), _) => k.clone(),
+            (None, Some(n)) => format!("#{n}"),
+            (None, None) => String::new(),
+        }
+    }
+}
+
+/// How a status column is shown, and whether its issues count as closed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    /// Waiting or parked (gray).
+    Muted,
+    /// Being worked on (normal text color).
+    #[default]
+    Active,
+    /// Finished work that is still on the board (green).
+    Done,
+    /// Closed: dimmed, and hidden by the "Open" filter.
+    Closed,
+}
+
+/// One entry of the status panel when the tracker defines its own columns (Jira board).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Column {
+    pub name: String,
+    pub role: Role,
+    /// Short symbol for the list, e.g. `◔`.
+    pub icon: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -99,7 +148,7 @@ pub struct RepoMeta {
     pub labels: Vec<LabelDef>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Project {
     pub id: String,
     pub title: String,
@@ -112,6 +161,23 @@ pub struct Project {
     pub viewer: String,
     #[serde(default)]
     pub issue_types: Vec<IssueTypeDef>,
+    /// Status columns in display order (Jira board). Empty for GitHub, which uses
+    /// `status_field`.
+    #[serde(default)]
+    pub columns: Vec<Column>,
+    /// Priority names, highest first (Jira).
+    #[serde(default)]
+    pub priorities: Vec<String>,
+    /// The priority most issues have; shown without an icon.
+    #[serde(default)]
+    pub usual_priority: Option<String>,
+    /// Loaded from Jira (no "Mismatch" filter, no milestone editing yet).
+    #[serde(default)]
+    pub jira: bool,
+    /// Problems found while loading (e.g. a config names a column the board doesn't
+    /// have). Shown once after loading; not cached.
+    #[serde(skip)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -155,6 +221,10 @@ impl Project {
         }
         out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
         out
+    }
+
+    pub fn column(&self, name: &str) -> Option<&Column> {
+        self.columns.iter().find(|c| c.name == name)
     }
 
     pub fn index_of(&self, id: &str) -> Option<usize> {

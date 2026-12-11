@@ -30,6 +30,20 @@ pub fn status_color(s: Option<&str>) -> Color {
     }
 }
 
+/// Color of a status column by its role (Jira board).
+pub fn role_color(r: crate::model::Role) -> Color {
+    use crate::model::Role;
+    match r {
+        Role::Muted => OVERLAY0,
+        Role::Active => TEXT,
+        Role::Done => DONE_GREEN,
+        Role::Closed => SURFACE1,
+    }
+}
+
+/// A darker, calmer green for finished work.
+pub const DONE_GREEN: Color = Color::Rgb(0x5f, 0x9e, 0x6e);
+
 pub fn size_color(s: &str) -> Color {
     match s {
         "S" => GREEN,

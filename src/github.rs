@@ -277,6 +277,7 @@ impl Client {
             items,
             viewer: meta["viewer"]["login"].as_str().unwrap_or("me").to_string(),
             issue_types,
+            ..Default::default()
         })
     }
 
@@ -461,6 +462,10 @@ fn parse_item(n: &Value) -> Item {
         comment_count: c["comments"]["totalCount"].as_u64().unwrap_or(0) as u32,
         updated_at: s(c, "updatedAt").unwrap_or_default(),
         created_at: s(c, "createdAt").unwrap_or_default(),
+        key: None,
+        priority: None,
+        versions: Vec::new(),
+        status_name: None,
     }
 }
 

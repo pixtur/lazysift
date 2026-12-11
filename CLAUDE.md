@@ -63,8 +63,11 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/main.rs` | Argument parsing, terminal setup, event loop, sync worker, external editor |
 | `src/app.rs` | `App` state, key handling, filters, ordering, groups, undo. `apply_change` applies a `Change` to the local model |
 | `src/ui.rs` | Rendering: sidebar, list, detail, popups, editor, animations, markdown |
-| `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
+| `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`, `read_only`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
 | `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (org + project number) |
+| `src/jira.rs` | Jira Data Center backend: GET-only `Client`, `build_project` (pure mapping, tested with made-up projects). All writes return an error |
+| `src/wiki.rs` | Jira wiki markup → markdown for the detail panel |
+| `src/people.rs` | Initials for the assignee column (`Last, First (…)`, clashes, aliases) |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |
 | `src/cache.rs` | Files in `~/.cache/lazysift/` (project cache, separators, UI state) |
 | `src/config.rs` | `.lazysift.toml` / `.lazysift.local.toml`: upward lookup, merge, strict validation, `Target` |

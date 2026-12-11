@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 in progress** (config file and `Backend` trait done; display decisions made) · last updated 2026-12-11
+Status: **Stage 0 done** (read-only Jira works against the first target) · next: Stage 1 after the user's go · last updated 2026-12-11
 
 ## Goal
 
@@ -89,22 +89,34 @@ apply from the first write.
       is stored as `milestone`; `content_id` is an opaque backend id), and `RemoteOp`
       still carries GitHub ids. Renaming touches 100+ places and helps nothing while
       Jira is read-only. Revisit in Stage 1, when Jira needs its first `RemoteOp`.
-- [ ] Jira client, **GET only**: `serverInfo`, `myself`, search (paged, `fields=`),
+- [x] Jira client, **GET only**: `serverInfo`, `myself`, search (paged, `fields=`),
       project metadata (versions, components, issue types, statuses, priorities),
       board configuration (`/rest/agile/1.0/board/{id}/configuration`: columns with
       their status ids), comments.
-- [ ] Config: `[jira.board]` (id, column roles, `off_board`), `milestone_pattern`,
+- [x] Config: `[jira.board]` (id, column roles, `off_board`), `milestone_pattern`,
       `[list] columns`, `[people]`. Warnings for names the board or project doesn't have.
-- [ ] Mapping to the model: status → board column and role, closed, versions filtered by
+- [x] Mapping to the model: status → board column and role, closed, versions filtered by
       the pattern, assignee initials, priority rank.
-- [ ] List: configurable columns. New columns: status (shape and role color), priority,
+- [x] List: configurable columns. New columns: status (shape and role color), priority,
       assignee (initials). The key shows only the number when all issues share a project.
-- [ ] Status panel: board columns in order, plus "Off board".
-- [ ] Wiki markup → the existing markdown renderer, for the detail panel.
-- [ ] Every editing key reports "read-only" for Jira.
-- [ ] Tests with sample responses for **two made-up projects** with different columns,
+- [x] Status panel: board columns in order, plus "Off board".
+- [x] Wiki markup → the existing markdown renderer, for the detail panel.
+- [x] Every editing key reports "read-only" for Jira.
+- [x] Tests with sample responses for **two made-up projects** with different columns,
       versions and priorities (rule 6). No real responses in the repo.
-- [ ] README: Jira setup (token, config file), with placeholder names only.
+- [x] README: Jira setup (token, config file), with placeholder names only.
+
+Notes from Stage 0:
+- `src/jira.rs` (client + `build_project`), `src/wiki.rs`, `src/people.rs`.
+- Read-only is enforced three times: a list of allowed keys (anything else is refused),
+  a refusal in `apply_group` / `send_op`, and a backend whose write methods only
+  return errors. Tested in `read_only_refuses_every_edit_key`.
+- `milestone` is the highest version matching `milestone_pattern`. An issue with two
+  matching versions is filtered under the higher one only ("matches any" is not built).
+- Comments are not counted while loading (too heavy); they load when an issue is focused.
+- Live check: `LS_LIVE_JIRA=<folder with .lazysift.toml> cargo test --release live_jira -- --nocapture`.
+  First target: ~900 issues in ~1.3 s, rustls TLS works.
+- `companion` is parsed and validated, but not used before Stage 3.
 
 ### Stage 1: the first write, the title of one allowlisted issue
 
@@ -150,7 +162,5 @@ apply from the first write.
 - Will Jira **Cloud** be needed at all? If so: basic auth with email and token, ADF text,
   and `/rest/api/3/search/jql` paging.
 - Refresh: reload everything (fine for a few thousand issues), or only what changed (`updated >= …`)?
-- TLS: curl works against the first target with the system CA store. Check that `reqwest`
-  (rustls) does too, during Stage 0.
 - Undo for Jira: replaying the old value works for fields and Rank. For transitions it
   may not, because the workflow may not allow going back.
