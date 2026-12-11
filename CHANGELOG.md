@@ -45,6 +45,11 @@ All notable changes to lazysift. The format follows
   selected or not; `◦` = only other selected issues. Its labels stay in the shortened
   label list.
 - Fixed: a crash when one label change both removed and added labels.
+- Jira, fixed: a second write to the same issue (e.g. adding, then removing labels) was
+  refused as "changed in Jira since it was loaded": Jira's search gives `updated` to the
+  second, reading the issue gives milliseconds. The check compares to the second now
+  and reads the issue itself (the search stays for the scope check).
+- Jira: writes that were refused or failed are in the journal, with the reason.
 - A selected row under the cursor is brighter than other selected rows (it used to lose
   its tint).
 - A crash restores the terminal, prints the message and logs it with a backtrace to

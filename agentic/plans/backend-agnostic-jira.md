@@ -222,7 +222,13 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       verbs only (values others set meanwhile stay); read back and compared as a set.
 - [x] Live read-only check: 13 of 17 milestones settable; the 4 refused are old releases
       whose paired version doesn't exist.
-- [ ] Tested by the user: dry run, then live, on the test ticket.
+- [x] Tested by the user (2026-12-11): dry runs, then live label changes.
+- [x] Found live: two writes in a row on one issue were refused ("changed since
+      loaded"). Jira's search gives `updated` to the second (`.000`), `GET /issue` with
+      milliseconds; the snapshot had the latter after an own write. Now `check_current`:
+      scope via search, unchanged via `GET /issue`, compared to the second.
+- [x] Every write that didn't happen goes to the journal ("not done: reason"); tests
+      write a temp journal, never the user's.
 
 ### Stage 4: comments
 

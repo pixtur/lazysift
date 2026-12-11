@@ -280,15 +280,29 @@ fn sorted(v: &[String]) -> Vec<String> {
     v
 }
 
-/// The scope search for one issue (`key = X AND (scope)`) must find exactly that issue,
-/// with the title and `updated` it had when it was loaded.
-fn still_as_loaded(key: &str, before: &Loaded, search: &Value) -> Result<()> {
+/// The scope search for one issue (`key = X AND (scope)`) must find exactly that issue.
+fn in_scope(key: &str, search: &Value) -> Result<()> {
     let found = search["issues"].as_array().cloned().unwrap_or_default();
     if found.len() != 1 || found[0]["key"].as_str() != Some(key) {
         bail!("{key} is not inside the scope (jira.scope) anymore; nothing sent");
     }
-    let f = &found[0]["fields"];
-    if str_of(&f["updated"]).unwrap_or_default() != before.updated || str_of(&f["summary"]).unwrap_or_default() != before.summary {
+    Ok(())
+}
+
+/// `updated` to the second: the search answers `…:25.000+0100`, `GET /issue` the same
+/// moment as `…:25.110+0100`.
+fn to_second(updated: &str) -> String {
+    match (updated.find('.'), updated.rfind(['+', '-', 'Z'])) {
+        (Some(dot), Some(tz)) if tz > dot => format!("{}{}", &updated[..dot], &updated[tz..]),
+        _ => updated.to_string(),
+    }
+}
+
+/// The issue as Jira has it now (`fields` of `GET /issue`) must have the title and
+/// `updated` it had when it was loaded (or last written by lazysift), to the second.
+fn unchanged(key: &str, before: &Loaded, fields: &Value) -> Result<()> {
+    let updated = str_of(&fields["updated"]).unwrap_or_default();
+    if to_second(&updated) != to_second(&before.updated) || str_of(&fields["summary"]).unwrap_or_default() != before.summary {
         bail!("{key} was changed in Jira since it was loaded; nothing sent, reloading");
     }
     Ok(())
@@ -363,7 +377,12 @@ impl Jira {
             cfg,
             loaded: Mutex::new(HashMap::new()),
             writes: AtomicUsize::new(0),
-            journal: journal_path(),
+            // tests never write the user's journal
+            journal: if cfg!(test) {
+                std::env::temp_dir().join(format!("lazysift-test-journal-{}.jsonl", std::process::id()))
+            } else {
+                journal_path()
+            },
             meta: Mutex::new(None),
         }
     }
@@ -405,19 +424,8 @@ impl Jira {
         let Some(field) = self.rank_field() else { bail!("ranking needs [jira.board] (its rank field); nothing sent") };
         let before = self.loaded.lock().unwrap().get(key).cloned();
         let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
-        let now = self
-            .client
-            .get(
-                "/rest/api/2/search",
-                &[
-                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
-                    ("maxResults", "2".into()),
-                    ("fields", format!("summary,updated,customfield_{field}")),
-                ],
-            )
-            .await?;
-        still_as_loaded(key, &before, &now)?;
-        let old_rank = now["issues"][0]["fields"][format!("customfield_{field}")].clone();
+        let now = self.check_current(key, &before, Some(&format!("customfield_{field}"))).await?;
+        let old_rank = now[format!("customfield_{field}")].clone();
         self.writes.fetch_add(1, Ordering::SeqCst);
         let dry = self.cfg.writes.dry_run;
         let place = if after { serde_json::json!({ "after": reference }) } else { serde_json::json!({ "before": reference }) };
@@ -463,6 +471,28 @@ impl Jira {
     }
 
     /// Set the title of one issue, through every guard (see the module docs).
+    /// Before a write: still inside the scope (search), and unchanged since loaded. The
+    /// latter reads the issue itself: the search index can lag behind a write, so right
+    /// after an own change the search may still report the old `updated`.
+    /// Returns the issue's current fields (with `extra`, e.g. the rank field).
+    async fn check_current(&self, key: &str, before: &Loaded, extra: Option<&str>) -> Result<Value> {
+        let search = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[("jql", format!("key = {key} AND ({})", self.cfg.scope)), ("maxResults", "2".into()), ("fields", "updated".into())],
+            )
+            .await?;
+        in_scope(key, &search)?;
+        let fields = match extra {
+            Some(x) => format!("summary,updated,{x}"),
+            None => "summary,updated".into(),
+        };
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", fields)]).await?;
+        unchanged(key, before, &v["fields"])?;
+        Ok(v["fields"].clone())
+    }
+
     async fn write_title(&self, key: &str, title: &str, body: &str) -> Result<()> {
         self.allowed(key, "title").map_err(|e| anyhow!(e))?;
         if !crate::config::is_issue_key(key) {
@@ -477,18 +507,7 @@ impl Jira {
             return Ok(()); // nothing changed
         }
         // Still inside the scope, and unchanged in Jira since it was loaded?
-        let now = self
-            .client
-            .get(
-                "/rest/api/2/search",
-                &[
-                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
-                    ("maxResults", "2".into()),
-                    ("fields", "summary,updated".into()),
-                ],
-            )
-            .await?;
-        still_as_loaded(key, &before, &now)?;
+        self.check_current(key, &before, None).await?;
         // Counted before sending: a failed or dry-run write uses up the limit, too.
         self.writes.fetch_add(1, Ordering::SeqCst);
         let dry = self.cfg.writes.dry_run;
@@ -569,18 +588,7 @@ impl Jira {
         if sorted(&new) == sorted(&old) {
             return Ok(()); // nothing changed
         }
-        let now = self
-            .client
-            .get(
-                "/rest/api/2/search",
-                &[
-                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
-                    ("maxResults", "2".into()),
-                    ("fields", "summary,updated".into()),
-                ],
-            )
-            .await?;
-        still_as_loaded(key, &before, &now)?;
+        self.check_current(key, &before, None).await?;
         self.writes.fetch_add(1, Ordering::SeqCst);
         let dry = self.cfg.writes.dry_run;
         let body = list_body(field, &old, &new);
@@ -808,6 +816,32 @@ impl Backend for Jira {
     }
     fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()> {
         Box::pin(async move {
+            let r = self.execute_inner(op).await;
+            // every write that didn't happen is in the journal, with its reason (a
+            // refusal before sending has no entry of its own; a dry run has one)
+            if let Err(e) = &r {
+                let msg = format!("{e:#}");
+                if !msg.starts_with("Dry run") {
+                    let key = match op {
+                        RemoteOp::UpdateText { content_id, .. }
+                        | RemoteOp::SetVersions { content_id, .. }
+                        | RemoteOp::AddLabels { content_id, .. }
+                        | RemoteOp::RemoveLabels { content_id, .. } => content_id.clone(),
+                        RemoteOp::Move { item_id, .. } => item_id.clone(),
+                        _ => String::new(),
+                    };
+                    let op_json = serde_json::to_value(op).unwrap_or_default();
+                    let _ = journal(&self.journal, serde_json::json!({ "host": self.host(), "key": key, "field": "-", "state": format!("not done: {msg}"), "op": op_json }));
+                }
+            }
+            r
+        })
+    }
+}
+
+impl Jira {
+    async fn execute_inner(&self, op: &RemoteOp) -> Result<()> {
+        {
             match op {
                 RemoteOp::UpdateText { content_id, title, body, .. } => self.write_title(content_id, title, body).await,
                 RemoteOp::Move { item_id, after_id, before_id, .. } => self.write_rank(item_id, after_id.as_deref(), before_id.as_deref()).await,
@@ -816,7 +850,7 @@ impl Backend for Jira {
                 RemoteOp::RemoveLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, &[], label_ids).await,
                 _ => Err(anyhow!(LIMITED)),
             }
-        })
+        }
     }
 }
 
@@ -1420,15 +1454,22 @@ mod tests {
     #[test]
     fn changed_or_out_of_scope_is_refused() {
         let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new(), versions: vec![], labels: vec![], rank: None };
-        let hit = |key: &str, updated: &str, summary: &str| {
-            serde_json::json!({ "issues": [ { "key": key, "fields": { "updated": updated, "summary": summary } } ] })
-        };
-        assert!(still_as_loaded("PROJ-2", &before, &hit("PROJ-2", "U1", "Old")).is_ok());
-        let e = |v: Value| still_as_loaded("PROJ-2", &before, &v).unwrap_err().to_string();
-        assert!(e(hit("PROJ-2", "U2", "Old")).contains("changed in Jira"));
-        assert!(e(hit("PROJ-2", "U1", "Renamed by someone")).contains("changed in Jira"));
+        let fields = |updated: &str, summary: &str| serde_json::json!({ "updated": updated, "summary": summary });
+        assert!(unchanged("PROJ-2", &before, &fields("U1", "Old")).is_ok());
+        // the search gives seconds, GET /issue milliseconds: the same moment
+        let mut b2 = before.clone();
+        b2.updated = "2026-01-05T10:20:30.000+0100".into();
+        assert!(unchanged("PROJ-2", &b2, &fields("2026-01-05T10:20:30.123+0100", "Old")).is_ok());
+        assert!(unchanged("PROJ-2", &b2, &fields("2026-01-05T10:20:31.000+0100", "Old")).is_err());
+        assert_eq!(to_second("2026-01-05T10:20:30.123-0500"), "2026-01-05T10:20:30-0500");
+        let e = |v: Value| unchanged("PROJ-2", &before, &v).unwrap_err().to_string();
+        assert!(e(fields("U2", "Old")).contains("changed in Jira"));
+        assert!(e(fields("U1", "Renamed by someone")).contains("changed in Jira"));
+        let hit = |key: &str| serde_json::json!({ "issues": [ { "key": key } ] });
+        assert!(in_scope("PROJ-2", &hit("PROJ-2")).is_ok());
+        let e = |v: Value| in_scope("PROJ-2", &v).unwrap_err().to_string();
         assert!(e(serde_json::json!({ "issues": [] })).contains("scope"));
-        assert!(e(hit("PROJ-9", "U1", "Old")).contains("scope"));
+        assert!(e(hit("PROJ-9")).contains("scope"));
     }
 
     /// A title write sends the summary and nothing else.
