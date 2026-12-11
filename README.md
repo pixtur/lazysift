@@ -217,7 +217,7 @@ GitHub, too): later changes build on the one that failed.
 | **Labels** | `4` | All / No labels / labels, most frequent in the current list first: the top eight, plus those of the focused or selected issues, then "show N more…" (opens all and gives the panel the room of the others) |
 | **Type** | `5` | All / each organization issue type (Bug, Feature, …) / No type |
 | **Issue list** | `0` | The filtered issues in the project's manual order, plus your groups. A colored `●` shows the issue type |
-| **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments |
+| **Detail** | `6` | Focused issue: fields, description (rendered markdown), comments. Unfocused it keeps the last three comments in view and shortens a long description; `6` shows everything |
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.
 - The numbers next to sidebar entries count matching issues under the other active filters.

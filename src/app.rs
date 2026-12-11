@@ -5523,6 +5523,33 @@ mod tests {
         assert!(ops.len() == 1 && ops[0].contains("AddComment") && ops[0].contains("**Done**, see PR"), "{ops:?}");
     }
 
+    /// Compact detail panel: a long description is shortened so the last comments stay
+    /// visible; of more than three comments only the last three show. Focusing the panel
+    /// shows everything.
+    #[test]
+    fn detail_keeps_the_latest_comments_visible() {
+        let (mut a, _rt) = app(&["A"]);
+        a.project.as_mut().unwrap().items[0].body = (1..=80).map(|n| format!("Description line {n}")).collect::<Vec<_>>().join("\n\n");
+        let cs: Vec<Comment> = (1..=6).map(|n| Comment { author: format!("user{n}"), body: format!("Comment number {n}"), created_at: "2026-01-01".into() }).collect();
+        a.comments.insert("A".into(), CommentState::Loaded(cs));
+        a.focus = Focus::List;
+        let screen = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..40u16).map(|y| (0..160u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect::<String>()
+        };
+        let s = screen(&mut a);
+        assert!(s.contains("Comment number 6") && s.contains("Comment number 4"), "{s}");
+        assert!(!s.contains("Comment number 3"), "{s}");
+        assert!(s.contains("3 earlier comments") && s.contains("more lines"), "{s}");
+        assert!(s.contains("Description line 1 "), "the description starts as usual");
+        // focused: everything, from the top
+        a.focus = Focus::Detail;
+        let s = screen(&mut a);
+        assert!(!s.contains("earlier comments") && !s.contains("more lines"), "{s}");
+    }
+
     /// Many labels: the popup shows the most used ones (sorted by name) and those of the
     /// issue, then "show all N…"; typing searches all; the extra row is never a label.
     #[test]

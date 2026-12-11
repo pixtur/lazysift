@@ -1113,10 +1113,11 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(it.created_at.get(..10).unwrap_or("").to_string(), fg(SUBTEXT)),
     ]));
     lines.push(Line::styled("─".repeat(w), fg(SURFACE1)));
+    let mut desc: Vec<Line> = Vec::new();
     if it.body.trim().is_empty() {
-        lines.push(Line::styled("No description.", fg(OVERLAY0).italic()));
+        desc.push(Line::styled("No description.", fg(OVERLAY0).italic()));
     } else {
-        lines.extend(markdown(&it.body));
+        desc.extend(markdown(&it.body));
     }
 
     // Jira doesn't report a count up front: show the number once they are loaded.
@@ -1125,39 +1126,108 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         _ => None,
     };
     let has = loaded.map_or(it.comment_count > 0, |n| n > 0);
+    // the comments' heading (and loading / failure), then one block per comment
+    let mut comment_head: Vec<Line> = Vec::new();
+    let mut blocks: Vec<Vec<Line>> = Vec::new();
     if has {
         let head = match loaded {
             Some(n) => format!(" {} Comments ({n}) ", ic.comment),
             None if jira => format!(" {} Comments ", ic.comment),
             None => format!(" {} Comments ({}) ", ic.comment, it.comment_count),
         };
-        lines.push(Line::raw(""));
-        lines.push(Line::from(vec![
+        comment_head.push(Line::raw(""));
+        comment_head.push(Line::from(vec![
             Span::styled("──", fg(SURFACE1)),
             Span::styled(head.clone(), fg(BLUE).bold()),
             Span::styled("─".repeat(w.saturating_sub(head.width() + 2)), fg(SURFACE1)),
         ]));
         match app.comments.get(&it.id) {
-            None | Some(CommentState::Loading) => lines.push(Line::styled("loading…", fg(OVERLAY0).italic())),
-            Some(CommentState::Failed(e)) => lines.push(Line::styled(format!("failed: {e}"), fg(RED))),
+            None | Some(CommentState::Loading) => comment_head.push(Line::styled("loading…", fg(OVERLAY0).italic())),
+            Some(CommentState::Failed(e)) => comment_head.push(Line::styled(format!("failed: {e}"), fg(RED))),
             Some(CommentState::Loaded(cs)) => {
                 for c in cs {
-                    lines.push(Line::raw(""));
-                    lines.push(Line::from(vec![
-                        Span::styled(format!("@{}", c.author), fg(TEAL).bold()),
-                        Span::styled(format!("  {}", c.created_at.get(..10).unwrap_or("")), fg(OVERLAY0)),
-                    ]));
-                    lines.extend(markdown(&c.body));
+                    let mut b = vec![
+                        Line::raw(""),
+                        Line::from(vec![
+                            Span::styled(format!("@{}", c.author), fg(TEAL).bold()),
+                            Span::styled(format!("  {}", c.created_at.get(..10).unwrap_or("")), fg(OVERLAY0)),
+                        ]),
+                    ];
+                    b.extend(markdown(&c.body));
+                    blocks.push(b);
                 }
             }
         }
     }
+
+    // Compact (not focused, not scrolled): the latest comments matter most. More than
+    // COMMENTS_SHOWN: only the last ones; a long description is shortened to the room
+    // they leave. `6` (focus) or scrolling shows everything.
+    let compact = !focused && app.detail_scroll == 0;
+    let width = inner.width.max(1) as usize;
+    // rows after word wrapping, as the paragraph will render them
+    let rows = |ls: &[Line]| -> usize {
+        if ls.is_empty() {
+            0
+        } else {
+            Paragraph::new(ls.to_vec()).wrap(Wrap { trim: false }).line_count(width as u16)
+        }
+    };
+    let height = inner.height as usize;
+    let mut shown = blocks.len();
+    if compact {
+        shown = shown.min(COMMENTS_SHOWN);
+        let fixed = rows(&lines) + rows(&comment_head);
+        let earlier_line = |n: usize| (n > 0) as usize;
+        // fewer comments while even the newest ones don't fit (keep at least one)
+        while shown > 1
+            && fixed + DESC_MIN + 1 + earlier_line(blocks.len() - shown) + blocks[blocks.len() - shown..].iter().map(|b| rows(b)).sum::<usize>() > height
+        {
+            shown -= 1;
+        }
+    }
+    let skipped = blocks.len() - shown;
+    let mut tail: Vec<Line> = comment_head;
+    if skipped > 0 {
+        tail.push(Line::styled(
+            format!("↑ {skipped} earlier comment{} · 6 shows all", if skipped == 1 { "" } else { "s" }),
+            fg(OVERLAY0).italic(),
+        ));
+    }
+    for b in blocks.into_iter().skip(skipped) {
+        tail.extend(b);
+    }
+    if compact && rows(&lines) + rows(&desc) + rows(&tail) > height {
+        let room = height.saturating_sub(rows(&lines) + rows(&tail) + 1).max(DESC_MIN);
+        let mut used = 0;
+        let mut keep = 0;
+        for l in &desc {
+            let r = rows(std::slice::from_ref(l));
+            if used + r > room {
+                break;
+            }
+            used += r;
+            keep += 1;
+        }
+        let more = rows(&desc[keep..]);
+        desc.truncate(keep);
+        if more > 0 {
+            desc.push(Line::styled(format!("… {more} more line{} · 6 shows all", if more == 1 { "" } else { "s" }), fg(OVERLAY0).italic()));
+        }
+    }
+    lines.extend(desc);
+    lines.extend(tail);
 
     f.render_widget(
         Paragraph::new(lines).wrap(Wrap { trim: false }).scroll((app.detail_scroll, 0)),
         inner,
     );
 }
+
+/// Comments shown in the compact detail panel (the latest ones).
+const COMMENTS_SHOWN: usize = 3;
+/// Rows of a shortened description, at least.
+const DESC_MIN: usize = 3;
 
 // ───────────────────────── footer / popups ─────────────────────────
 
