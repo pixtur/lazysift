@@ -72,35 +72,20 @@ fn main() -> Result<()> {
     };
     let rt = tokio::runtime::Runtime::new()?;
     let (msg_tx, mut msg_rx) = unbounded_channel::<Msg>();
-    let (op_tx, mut op_rx) = unbounded_channel::<RemoteOp>();
+    let (op_tx, op_rx) = unbounded_channel::<RemoteOp>();
 
     // Sync worker: executes mutations strictly in order.
+    let sync_stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
+        let stopped = sync_stopped.clone();
         let backend = backend.clone();
         let tx = msg_tx.clone();
-        rt.spawn(async move {
-            // placeholder id → real id, for issues created in this session
-            let mut ids = std::collections::HashMap::new();
-            while let Some(op) = op_rx.recv().await {
-                let op = op.translate(&ids);
-                let r = if let RemoteOp::CreateIssue { temp_item, temp_content, .. } = &op {
-                    let r = backend.create_issue(&op).await.map_err(|e| format!("{e:#}"));
-                    if let Ok(c) = &r {
-                        ids.insert(temp_item.clone(), c.item_id.clone());
-                        ids.insert(temp_content.clone(), c.content_id.clone());
-                    }
-                    let _ = tx.send(Msg::Created(temp_item.clone(), r.clone()));
-                    r.map(|_| ())
-                } else {
-                    backend.execute(&op).await.map_err(|e| format!("{e:#}"))
-                };
-                let _ = tx.send(Msg::OpDone(r));
-            }
-        });
+        rt.spawn(app::sync_worker(backend, op_rx, tx, stopped));
     }
 
     let cache_key = backend.cache_key();
     let mut app = App::new(backend, display, rt.handle().clone(), msg_tx, op_tx);
+    app.sync_stopped = sync_stopped;
     app.reload();
 
     let mut terminal = init_terminal();
@@ -147,7 +132,14 @@ fn show_config(loaded: Option<&config::Loaded>) {
         }
         config::Target::Jira(j) => {
             let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
-            println!("backend:   jira (read-only)");
+            let w = &j.writes;
+            if w.enabled {
+                println!("backend:   jira (writes: {} of {} · {})", w.fields.join(", "), w.issues.join(", "), if w.dry_run { "dry run" } else { "LIVE" });
+                println!("limits:    {} writes per session, ask after {} per minute", w.session_limit, w.per_minute);
+                println!("journal:   {}", jira::journal_path().display());
+            } else {
+                println!("backend:   jira (read-only)");
+            }
             println!("url:       {}", j.url);
             println!("scope:     {}", j.scope);
             println!("milestone: {}", j.fields.milestone.clone().unwrap_or_else(|| "fixVersions".into()));

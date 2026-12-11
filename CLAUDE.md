@@ -65,7 +65,7 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/ui.rs` | Rendering: sidebar, list, detail, popups, editor, animations, markdown |
 | `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`, `read_only`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
 | `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (org + project number) |
-| `src/jira.rs` | Jira Data Center backend: GET-only `Client`, `build_project` (pure mapping, tested with made-up projects). All writes return an error |
+| `src/jira.rs` | Jira Data Center backend: `Client` (GETs plus one write, `put_summary`), `build_project` (pure mapping, tested with made-up projects), the guarded title write (`write_title`) and its journal. Every other write returns an error |
 | `src/wiki.rs` | Jira wiki markup → markdown for the detail panel |
 | `src/people.rs` | Initials for the assignee column (`Last, First (…)`, clashes, aliases) |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |

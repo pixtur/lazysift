@@ -1136,6 +1136,19 @@ fn ago(t: std::time::Instant) -> String {
 
 fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     f.render_widget(Block::default().style(Style::default().bg(MANTLE)), area);
+    // A question (rate limit of a write): the whole footer asks it.
+    if let Some((q, _, _)) = &app.confirm {
+        let line = Line::from(vec![
+            Span::styled(format!(" ⚠ {q} "), fg(BASE).bg(PEACH).bold()),
+            Span::styled("  y", fg(LAVENDER).bold()),
+            Span::styled(" send   ", fg(OVERLAY0)),
+            Span::styled("any other key", fg(LAVENDER).bold()),
+            Span::styled(" cancel", fg(OVERLAY0)),
+        ]);
+        f.render_widget(Paragraph::new(line), area);
+        return;
+    }
+    let writes = app.backend.write_mode();
     let hints: &[(&str, &str)] = if let Some(ip) = &app.input {
         if ip.kind == InputKind::Body {
             &[("ctrl-enter/ctrl-s", "save"), ("enter", "newline"), ("ctrl-e", "$EDITOR"), ("pgup/pgdn", "scroll"), ("esc", "cancel")]
@@ -1160,6 +1173,19 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         &[("jk", "filter"), ("enter", "list"), ("1-5", "panels"), ("/", "search"), ("R", "refresh"), ("?", "help"), ("q", "quit")]
     } else if matches!(app.view_rows().get(app.list_cursor), Some(RowRef::Section(..))) {
         &[("spc/enter", "fold/unfold"), ("jk", "move"), ("/", "search"), ("?", "help"), ("q", "quit")]
+    } else if app.read_only.is_some() && writes.is_some() {
+        &[
+            ("r", "rename"),
+            ("spc", "select"),
+            ("-", "separator"),
+            ("C", "copy"),
+            ("y", "copy URL"),
+            ("o", "open"),
+            ("/", "search"),
+            ("R", "refresh"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
     } else if app.read_only.is_some() {
         &[
             ("spc", "select"),
@@ -1203,6 +1229,13 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
 
     let right = if app.loading {
         Span::styled("⟳ loading… ", fg(YELLOW))
+    } else if app.read_only.is_some() && app.pending > 0 {
+        Span::styled(format!("⟳ {} syncing ", app.pending), fg(YELLOW))
+    } else if let Some(w) = &writes {
+        // writes allowed: say so loudly when they are real
+        let synced = app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default();
+        let live = w.contains("LIVE");
+        Span::styled(format!("{w}{synced} "), if live { fg(RED).bold() } else { fg(PEACH) })
     } else if app.read_only.is_some() {
         let synced = app.last_loaded.map(|t| format!(" · loaded {}", ago(t))).unwrap_or_default();
         Span::styled(format!("read-only{synced} "), fg(PEACH))

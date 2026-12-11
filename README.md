@@ -91,6 +91,7 @@ repositories involved.
 
 lazysift can show a Jira **Data Center / Server** project. For now it is **read-only**:
 it sends only read requests, and every key that would change something says so instead.
+The one exception is [changing titles](#changing-titles), which you switch on per issue.
 You can browse, filter, search, select, copy, open issues in the browser and use local
 [groups](#groups-local-separators).
 
@@ -153,6 +154,33 @@ Bug = "󰃤"
 
 List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 `statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
+
+### Changing titles
+
+The first write, opt-in. lazysift can change the **title** of issues
+you list by key, and nothing else. It is off by default and can only be switched on in
+your personal `.lazysift.local.toml` (in `.lazysift.toml` it is an error, so a committed
+file never turns it on for the team):
+
+```toml
+[jira.writes]
+enabled = true
+issues  = ["PROJ-123"]   # allowlist: only these issues
+fields  = ["title"]      # allowlist: only the title exists so far
+dry_run = true           # default: check and log, but don't send
+# session_limit = 5      # at most this many writes per session
+# per_minute = 3         # more than this per minute: lazysift asks (y/n)
+```
+
+Then `r` renames an allowlisted issue; every other edit stays refused. Before sending,
+lazysift checks again that the issue is still inside the `scope` and that nobody changed
+it in Jira since it was loaded. It writes old and new title to a journal
+(`~/.local/share/lazysift/jira-journal.jsonl`), sends only the new title, and reads the
+issue back to verify it. With `dry_run = true` it stops after the journal and shows what
+it would send. The footer shows the mode: `titles · dry run`, or `titles · LIVE` in red.
+
+After a failed change, lazysift sends nothing more until it has reloaded (this applies to
+GitHub, too): later changes build on the one that failed.
 
 ## Layout
 

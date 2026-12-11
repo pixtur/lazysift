@@ -89,6 +89,45 @@ pub struct JiraConfig {
     pub create: JiraCreate,
     /// The team's board: its columns become the status panel, and it names the Rank field.
     pub board: Option<JiraBoard>,
+    /// Writes. Only allowed in `.lazysift.local.toml`; off unless enabled there.
+    #[serde(default)]
+    pub writes: JiraWrites,
+}
+
+/// The fields lazysift can write to Jira (in this version: the title only).
+pub const WRITABLE_FIELDS: &[&str] = &["title"];
+
+/// Switches and limits for changes sent to Jira. Every write must pass all of them.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct JiraWrites {
+    /// Off by default: Jira is read-only.
+    pub enabled: bool,
+    /// On by default: a write is checked and written to the journal, but not sent.
+    pub dry_run: bool,
+    /// Issue keys that may be changed (allowlist; required when enabled).
+    pub issues: Vec<String>,
+    /// Fields that may be changed (allowlist; see `WRITABLE_FIELDS`).
+    pub fields: Vec<String>,
+    /// Most writes in one session (dry runs count too).
+    pub session_limit: usize,
+    /// More writes than this within a minute: lazysift asks before the next one.
+    pub per_minute: usize,
+}
+
+impl Default for JiraWrites {
+    fn default() -> Self {
+        Self { enabled: false, dry_run: true, issues: vec![], fields: vec![], session_limit: 5, per_minute: 3 }
+    }
+}
+
+/// A Jira issue key such as `PROJ-123` (also keeps the key safe inside a URL path).
+pub fn is_issue_key(s: &str) -> bool {
+    let Some((proj, num)) = s.split_once('-') else { return false };
+    proj.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+        && proj.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        && !num.is_empty()
+        && num.chars().all(|c| c.is_ascii_digit())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -176,6 +215,11 @@ fn load(files: &[PathBuf]) -> Result<Loaded> {
     for f in files {
         let text = std::fs::read_to_string(f).with_context(|| format!("can't read {}", f.display()))?;
         let table: toml::Table = toml::from_str(&text).with_context(|| format!("error in {}", f.display()))?;
+        // Writes are personal: a committed file must never switch them on for the team.
+        let writes = table.get("jira").and_then(|j| j.get("writes")).is_some();
+        if writes && f.file_name().is_some_and(|n| n == SHARED_FILE) {
+            bail!("{}: [jira.writes] belongs in {LOCAL_FILE} (personal, not committed)", f.display());
+        }
         merge(&mut merged, table);
     }
     let names = files.iter().map(|f| f.display().to_string()).collect::<Vec<_>>().join(" + ");
@@ -235,6 +279,19 @@ fn resolve(raw: RawConfig) -> Result<Target> {
             }
             if let Some(c) = &j.fields.companion {
                 regex::Regex::new(&c.pattern).with_context(|| "jira.fields.companion.match is not a valid regex")?;
+            }
+            let w = &j.writes;
+            if let Some(k) = w.issues.iter().find(|k| !is_issue_key(k)) {
+                bail!("jira.writes.issues: \"{k}\" is not an issue key like PROJ-123");
+            }
+            if let Some(f) = w.fields.iter().find(|f| !WRITABLE_FIELDS.contains(&f.as_str())) {
+                bail!("jira.writes.fields: \"{f}\" can't be written (possible: {})", WRITABLE_FIELDS.join(", "));
+            }
+            if w.enabled && (w.issues.is_empty() || w.fields.is_empty()) {
+                bail!("jira.writes.enabled needs the allowlists jira.writes.issues and jira.writes.fields");
+            }
+            if w.session_limit == 0 || w.per_minute == 0 {
+                bail!("jira.writes.session_limit and per_minute must be at least 1");
             }
             Ok(Target::Jira(j))
         }
@@ -324,6 +381,54 @@ mod tests {
         let l = find(&d).unwrap().unwrap();
         assert_eq!(l.target, Target::GitHub { org: "example-org".into(), number: 7 });
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Writes: only from the local file, off and dry-run by default, allowlists required.
+    #[test]
+    fn writes_only_from_the_local_file_and_validated() {
+        let base = "[jira]\nurl = \"https://jira.example.com\"\nscope = \"project = PROJ\"\n";
+        let d = dir("writes");
+        let shared = d.join(SHARED_FILE);
+        let local = d.join(LOCAL_FILE);
+        let jira = |d: &Path| match find(d).unwrap().unwrap().target {
+            Target::Jira(j) => j,
+            _ => panic!(),
+        };
+        // default: off, dry run
+        std::fs::write(&shared, base).unwrap();
+        let w = jira(&d).writes;
+        assert!(!w.enabled && w.dry_run && w.issues.is_empty());
+        // in the shared file: refused
+        std::fs::write(&shared, format!("{base}[jira.writes]\nenabled = false\n")).unwrap();
+        assert!(format!("{:#}", find(&d).unwrap_err()).contains(LOCAL_FILE));
+        // in the local file: fine
+        std::fs::write(&shared, base).unwrap();
+        std::fs::write(&local, "[jira.writes]\nenabled = true\nissues = [\"PROJ-7\"]\nfields = [\"title\"]\n").unwrap();
+        let w = jira(&d).writes;
+        assert!(w.enabled && w.dry_run);
+        assert_eq!(w.issues, vec!["PROJ-7"]);
+        // validation
+        for (bad, why) in [
+            ("enabled = true\nfields = [\"title\"]\n", "allowlists"),
+            ("issues = [\"PROJ-7\"]\nfields = [\"description\"]\n", "can't be written"),
+            ("issues = [\"proj 7\"]\n", "not an issue key"),
+            ("session_limit = 0\n", "at least 1"),
+        ] {
+            std::fs::write(&local, format!("[jira.writes]\n{bad}")).unwrap();
+            let e = format!("{:#}", find(&d).unwrap_err());
+            assert!(e.contains(why), "{bad}: {e}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn issue_keys() {
+        for k in ["PROJ-1", "AB2-345", "A_B-9"] {
+            assert!(is_issue_key(k), "{k}");
+        }
+        for k in ["proj-1", "PROJ", "PROJ-", "PROJ-1/../x", "-1", "PROJ-1a", "PROJ 1"] {
+            assert!(!is_issue_key(k), "{k}");
+        }
     }
 
     fn parse(text: &str) -> Result<Target> {

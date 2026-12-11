@@ -10,6 +10,9 @@ use std::pin::Pin;
 /// A boxed future, so `Backend` can be used as a trait object.
 pub type BoxFut<'a, T> = Pin<Box<dyn Future<Output = Result<T>> + Send + 'a>>;
 
+/// Result of an op the sync worker didn't send because an earlier one failed.
+pub const NOT_SENT: &str = "not sent: an earlier change failed";
+
 pub trait Backend: Send + Sync {
     /// Shown while loading and in errors, e.g. `example-org/projects/3`.
     fn name(&self) -> String;
@@ -29,6 +32,20 @@ pub trait Backend: Send + Sync {
     /// Why nothing may be changed, if so. The app refuses every edit up front, and a
     /// read-only backend also rejects every write it is handed.
     fn read_only(&self) -> Option<&'static str> {
+        None
+    }
+    /// For a read-only backend with a few allowed writes: may `field` of the issue
+    /// with this `content_id` be changed? Checked before the local change is made;
+    /// the backend checks again before sending.
+    fn check_write(&self, _content_id: &str, _field: &str) -> Result<(), String> {
+        Err("read-only".into())
+    }
+    /// Writes per minute before the app asks for confirmation (None: no limit).
+    fn writes_per_minute(&self) -> Option<usize> {
+        None
+    }
+    /// Short description of the write mode for the footer, e.g. "titles · dry run".
+    fn write_mode(&self) -> Option<String> {
         None
     }
 }

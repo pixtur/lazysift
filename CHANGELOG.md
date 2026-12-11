@@ -20,6 +20,10 @@ All notable changes to lazysift. The format follows
   people (`[people]`).
 - Search also covers descriptions, highlights matches in the titles and shows the
   number of matches.
+- Jira: changing the **title** of allowlisted issues (`r`), off by default and only
+  possible from `.lazysift.local.toml` (`[jira.writes]`). Dry run by default; checks scope
+  and remote changes before sending, keeps a journal, sends only the title and verifies it;
+  session limit and a per-minute limit that asks. Every other edit stays refused.
 - Jira: with Status *All*, the list is split into foldable sections, one per board column
   (`Space` / `Enter` / click on a header). The status panel and the sections are ordered by
   role, closest to done first; `section_order` overrides it.
@@ -38,6 +42,8 @@ All notable changes to lazysift. The format follows
   eight plus the labels of the focused or selected issues; "show N more…" opens all of
   them, and the other panels shrink to make room.
 - Your own initials are bold in the assignee column.
+- After a failed change, nothing more is sent until the next reload (later changes build
+  on the failed one). Before, the rest of the queue kept running.
 - The mouse wheel scrolls the issue list and the sidebar panels instead of moving the
   focused issue or changing the filter.
 - The focused issue stands out more: a bar at the left edge, a bold title and a brighter

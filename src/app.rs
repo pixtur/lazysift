@@ -424,9 +424,18 @@ pub struct App {
     restore: Option<UiState>,
 
     rt: tokio::runtime::Handle,
-    backend: Arc<dyn Backend>,
+    pub backend: Arc<dyn Backend>,
     /// Set when the backend can't change anything (Jira for now): every edit is refused.
     pub read_only: Option<&'static str>,
+    /// When the allowed writes of a read-only backend were sent (for its rate limit).
+    write_times: Vec<Instant>,
+    /// An edit waiting for "y" (rate limit): the question and the changes.
+    pub confirm: Option<(String, Vec<Change>, bool)>,
+    /// The sync worker stopped after an error: later changes are not sent until the
+    /// next reload (shared with the worker).
+    pub sync_stopped: Arc<std::sync::atomic::AtomicBool>,
+    /// Changes the stopped worker didn't send.
+    not_sent: usize,
     /// The milestone panel shows all milestones (the user moved onto "show N more…").
     ms_more: bool,
     /// The label panel shows all labels (the user moved onto "show N more…").
@@ -521,6 +530,10 @@ impl App {
             known_sep_ids: HashSet::new(),
             rt,
             read_only: backend.read_only(),
+            write_times: Vec::new(),
+            confirm: None,
+            sync_stopped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            not_sent: 0,
             ms_more: false,
             labels_more: false,
             label_filter: Filt::Any,
@@ -617,10 +630,14 @@ impl App {
 
     fn send_op(&mut self, op: RemoteOp) {
         if let Some(why) = self.read_only {
-            // Never reached through the keys (they are refused first); a safety net.
-            self.error(format!("{why}: change not sent, reloading"));
-            self.need_reload = true;
-            return;
+            // Only the allowed writes pass (checked before the local change; a safety net).
+            let allowed = matches!(&op, RemoteOp::UpdateText { content_id, .. } if self.backend.check_write(content_id, "title").is_ok());
+            if !allowed {
+                self.error(format!("{why}: change not sent, reloading"));
+                self.need_reload = true;
+                return;
+            }
+            self.write_times.push(Instant::now());
         }
         self.pending += 1;
         let _ = self.op_tx.send(op);
@@ -631,6 +648,11 @@ impl App {
             Msg::Loaded(Ok(mut p)) => {
                 self.loading = false;
                 self.load_error = None;
+                if self.pending == 0 {
+                    // fresh state from the tracker: the stopped queue may run again
+                    self.sync_stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+                    self.not_sent = 0;
+                }
                 if self.pending > 0 {
                     // Local edits still in flight; fetch again once they're done.
                     self.need_reload = true;
@@ -716,9 +738,16 @@ impl App {
             Msg::Created(_, Err(_)) => {} // reported by OpDone (→ reload removes the placeholder)
             Msg::OpDone(r) => {
                 self.pending = self.pending.saturating_sub(1);
-                if let Err(e) = r {
-                    self.error(format!("Sync failed: {e} — reloading"));
-                    self.need_reload = true;
+                match r {
+                    Err(e) if e == crate::backend::NOT_SENT => {
+                        self.not_sent += 1;
+                        self.error(format!("Sync stopped after an error: {} later change(s) not sent — reloading", self.not_sent));
+                    }
+                    Err(e) => {
+                        self.error(format!("Sync failed: {e} — reloading"));
+                        self.need_reload = true;
+                    }
+                    Ok(()) => {}
                 }
             }
         }
@@ -1687,9 +1716,20 @@ impl App {
     // ───────────────────────── changes ─────────────────────────
 
     fn apply_group(&mut self, changes: Vec<Change>, record_undo: bool) -> usize {
-        if let Some(why) = self.read_only {
-            self.info(why);
-            return 0;
+        if self.read_only.is_some() {
+            if let Err(e) = self.limited_writes_ok(&changes) {
+                self.info(e);
+                return 0;
+            }
+            // rate limit: ask before going on
+            if let Some(max) = self.backend.writes_per_minute() {
+                self.write_times.retain(|t| t.elapsed() < Duration::from_secs(60));
+                if self.write_times.len() >= max {
+                    let q = format!("{} writes in the last minute. Send this one too?", self.write_times.len());
+                    self.confirm = Some((q, changes, record_undo));
+                    return 0;
+                }
+            }
         }
         let before: Vec<RowKey> = self.rows().into_iter().map(|r| self.key(r)).collect();
         // Remember which filter entries the edited issues matched, to flash new ones.
@@ -3110,8 +3150,9 @@ impl App {
                     return;
                 }
                 let body = it.body.clone();
-                self.apply_group(vec![Change::Text { item: ip.item_id, title: text, body }], true);
-                self.info(format!("Renamed {num}"));
+                if self.apply_group(vec![Change::Text { item: ip.item_id, title: text, body }], true) > 0 {
+                    self.info(format!("Renamed {num}"));
+                }
             }
             InputKind::NewMilestone | InputKind::MilestoneDue | InputKind::Separator | InputKind::Body | InputKind::NewIssue => {}
             InputKind::Comment => {
@@ -3154,6 +3195,17 @@ impl App {
     }
 
     fn on_key_inner(&mut self, k: KeyEvent) {
+        // A pending question (rate limit): "y" applies the edit, any other key drops it.
+        if let Some((_, changes, undo)) = self.confirm.take() {
+            if k.code == KeyCode::Char('y') {
+                self.write_times.clear();
+                self.apply_group(changes, undo);
+                self.info("Sent");
+            } else {
+                self.info("Not sent");
+            }
+            return;
+        }
         if self.input.is_some() {
             return self.input_key(k);
         }
@@ -3377,7 +3429,12 @@ impl App {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
         if let Some(why) = self.read_only {
-            if !self.allowed_read_only(k) {
+            let rename = k.code == KeyCode::Char('r') && k.modifiers.is_empty() && self.focused_sep().is_none();
+            if rename {
+                if let Err(e) = self.may_write_title() {
+                    return self.info(e);
+                }
+            } else if !self.allowed_read_only(k) {
                 return self.info(why);
             }
         }
@@ -3410,6 +3467,30 @@ impl App {
     /// Keys that work in read-only mode: moving around, selecting, copying, opening,
     /// and local-only groups. A list of what is allowed, so a key added later is
     /// refused until someone decides it is safe.
+    /// Read-only backend with allowed writes: may the focused issue's title change?
+    fn may_write_title(&self) -> Result<(), String> {
+        if !self.selected.is_empty() {
+            return Err("Rename works on one issue: clear the selection first".into());
+        }
+        let it = self.focused().ok_or("No issue under the cursor")?;
+        let cid = it.content_id.as_deref().ok_or("This issue can't be renamed")?;
+        self.backend.check_write(cid, "title")
+    }
+
+    /// Read-only backend: only title changes that the backend allows, nothing else.
+    fn limited_writes_ok(&self, changes: &[Change]) -> Result<(), String> {
+        let p = self.project.as_ref().ok_or("not loaded")?;
+        for c in changes {
+            let Change::Text { item, body, .. } = c else { return Err(self.read_only.unwrap_or(crate::jira::READ_ONLY).into()) };
+            let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
+            if &it.body != body {
+                return Err("Only the title can be changed here, not the description".into());
+            }
+            self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
+        }
+        Ok(())
+    }
+
     fn allowed_read_only(&self, k: KeyEvent) -> bool {
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -3554,6 +3635,42 @@ impl App {
 type Applied = Option<(Change, Vec<RemoteOp>)>;
 
 /// Apply a change locally; return its inverse and the remote ops to sync it.
+/// The sync worker: runs the queued ops through the backend strictly in order. After
+/// the first error it sends nothing more (each later op is answered with `NOT_SENT`)
+/// until the app has reloaded and cleared `stopped`: later ops build on the failed one.
+pub async fn sync_worker(
+    backend: Arc<dyn Backend>,
+    mut op_rx: tokio::sync::mpsc::UnboundedReceiver<RemoteOp>,
+    tx: tokio::sync::mpsc::UnboundedSender<Msg>,
+    stopped: Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::sync::atomic::Ordering;
+    // placeholder id → real id, for issues created in this session
+    let mut ids = HashMap::new();
+    while let Some(op) = op_rx.recv().await {
+        if stopped.load(Ordering::SeqCst) {
+            let _ = tx.send(Msg::OpDone(Err(crate::backend::NOT_SENT.to_string())));
+            continue;
+        }
+        let op = op.translate(&ids);
+        let r = if let RemoteOp::CreateIssue { temp_item, temp_content, .. } = &op {
+            let r = backend.create_issue(&op).await.map_err(|e| format!("{e:#}"));
+            if let Ok(c) = &r {
+                ids.insert(temp_item.clone(), c.item_id.clone());
+                ids.insert(temp_content.clone(), c.content_id.clone());
+            }
+            let _ = tx.send(Msg::Created(temp_item.clone(), r.clone()));
+            r.map(|_| ())
+        } else {
+            backend.execute(&op).await.map_err(|e| format!("{e:#}"))
+        };
+        if r.is_err() {
+            stopped.store(true, Ordering::SeqCst);
+        }
+        let _ = tx.send(Msg::OpDone(r));
+    }
+}
+
 fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
     let project_id = p.id.clone();
     let idx_of = |p: &Project, id: &str| p.index_of(id).ok_or_else(|| "item vanished".to_string());
@@ -4096,6 +4213,126 @@ mod tests {
         assert_eq!(a.apply_group(vec![Change::Move { item: "A".into(), after: Some("C".into()) }], true), 0);
         a.send_op(RemoteOp::AddComment { content_id: "C_A".into(), body: "x".into() });
         assert!(sent_ops().is_empty());
+    }
+
+    /// The worker stops at the first error: later ops are not sent until the flag is
+    /// cleared (by a reload).
+    #[test]
+    fn sync_worker_stops_at_the_first_error() {
+        struct Fake(std::sync::Mutex<Vec<String>>);
+        impl Backend for Fake {
+            fn name(&self) -> String { "fake".into() }
+            fn cache_key(&self) -> String { "fake".into() }
+            fn load(&self) -> crate::backend::BoxFut<'_, Project> { Box::pin(async { Ok(Project::default()) }) }
+            fn comments<'a>(&'a self, _: &'a str) -> crate::backend::BoxFut<'a, Vec<crate::model::Comment>> { Box::pin(async { Ok(vec![]) }) }
+            fn create_issue<'a>(&'a self, _: &'a RemoteOp) -> crate::backend::BoxFut<'a, crate::backend::Created> { Box::pin(async { anyhow::bail!("no") }) }
+            fn create_milestone<'a>(&'a self, _: &'a str, _: &'a str, _: Option<&'a str>) -> crate::backend::BoxFut<'a, crate::model::Milestone> { Box::pin(async { anyhow::bail!("no") }) }
+            fn execute<'a>(&'a self, op: &'a RemoteOp) -> crate::backend::BoxFut<'a, ()> {
+                Box::pin(async move {
+                    let RemoteOp::AddComment { body, .. } = op else { anyhow::bail!("unexpected") };
+                    self.0.lock().unwrap().push(body.clone());
+                    if body == "fail" { anyhow::bail!("boom") }
+                    Ok(())
+                })
+            }
+        }
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let fake = Arc::new(Fake(Default::default()));
+        let (op_tx, op_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        rt.spawn(sync_worker(fake.clone(), op_rx, tx, stopped.clone()));
+        let send = |b: &str| op_tx.send(RemoteOp::AddComment { content_id: "C".into(), body: b.into() }).unwrap();
+        let results = |n: usize, rx: &mut tokio::sync::mpsc::UnboundedReceiver<Msg>| -> Vec<Result<(), String>> {
+            (0..n).map(|_| match rt.block_on(rx.recv()).unwrap() { Msg::OpDone(r) => r, _ => panic!() }).collect()
+        };
+        for b in ["one", "fail", "three", "four"] {
+            send(b);
+        }
+        let r = results(4, &mut rx);
+        assert!(r[0].is_ok() && r[1].as_ref().unwrap_err().contains("boom"));
+        assert_eq!(r[2], Err(crate::backend::NOT_SENT.to_string()));
+        assert_eq!(r[3], Err(crate::backend::NOT_SENT.to_string()));
+        assert_eq!(*fake.0.lock().unwrap(), vec!["one", "fail"], "nothing after the error was sent");
+        // after a reload the app clears the flag: the queue runs again
+        stopped.store(false, std::sync::atomic::Ordering::SeqCst);
+        send("five");
+        assert!(results(1, &mut rx)[0].is_ok());
+        assert_eq!(fake.0.lock().unwrap().last().unwrap(), "five");
+    }
+
+    /// Jira with title writes enabled: `r` works on allowlisted issues only, every other
+    /// edit stays refused, the description can't change, and the rate limit asks.
+    #[test]
+    fn titles_only_writes() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: vec!["PROJ-1".into(), "PROJ-2".into()],
+                fields: vec!["title".into()],
+                per_minute: 1,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        for (it, key) in a.project.as_mut().unwrap().items.iter_mut().zip(["PROJ-1", "PROJ-2", "PROJ-3"]) {
+            it.content_id = Some(key.into());
+        }
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        let rename = |a: &mut App, id: &str, to: &str| {
+            focus(a, id);
+            a.on_key(k('r'));
+            if a.input.is_none() {
+                return false;
+            }
+            a.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)); // clear
+            for c in to.chars() {
+                a.on_key(k(c));
+            }
+            a.on_key(KeyEvent::from(KeyCode::Enter));
+            true
+        };
+        let title = |a: &App, id: &str| a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap().title.clone();
+        // not on the allowlist: no input box, nothing changes
+        assert!(!rename(&mut a, "C", "New"));
+        assert!(a.message.as_ref().unwrap().0.contains("allowlist"));
+        // allowlisted: renamed locally, one UpdateText op
+        assert!(rename(&mut a, "A", "First"));
+        assert_eq!(title(&a, "A"), "First");
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1);
+        assert!(ops[0].starts_with("UpdateText") && ops[0].contains("PROJ-1"), "{ops:?}");
+        // the rate limit (1 per minute) asks; any other key cancels
+        assert!(rename(&mut a, "B", "Second"));
+        assert!(a.confirm.is_some());
+        a.on_key(k('n'));
+        assert_eq!(title(&a, "B"), "B");
+        assert!(sent_ops().is_empty());
+        // ... "y" sends it
+        assert!(rename(&mut a, "B", "Second"));
+        a.on_key(k('y'));
+        assert_eq!(title(&a, "B"), "Second");
+        assert_eq!(sent_ops().len(), 1);
+        // the description of an allowlisted issue can't change
+        assert_eq!(a.apply_group(vec![Change::Text { item: "A".into(), title: "First".into(), body: "new body".into() }], true), 0);
+        // every other edit key is still refused
+        focus(&mut a, "A");
+        for c in ['d', 'x', 'm', 't', 's', 'e', 'E', 'c', 'n', 'J'] {
+            a.on_key(k(c));
+            a.popup = None;
+            a.input = None;
+        }
+        assert!(sent_ops().is_empty());
+        assert_eq!(layout(&a), "A B C");
     }
 
     /// Read-only: a separator line can still be moved (it is local), its group can't.

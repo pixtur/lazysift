@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub enum Kind {
+    #[default]
     Issue,
     PullRequest,
     Draft,
@@ -15,7 +16,7 @@ pub struct Label {
     pub color: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Item {
     /// Project item id (PVTI_…)
     pub id: String,

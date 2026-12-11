@@ -1,7 +1,13 @@
 //! Jira Data Center / Server backend (REST API v2, personal access token).
 //!
-//! **Read-only.** This module sends GET requests only and contains no code that changes
-//! anything in Jira: every write method of the `Backend` trait returns an error.
+//! **Read-only, except the title of allowlisted issues** (`[jira.writes]` in the personal
+//! config file, off by default, dry run by default). The client's only write request is
+//! `Client::put_summary`; every other write method returns an error. A title write
+//! passes these guards, in this order (see "Remote writes" in CLAUDE.md):
+//! writes enabled, issue and field on the allowlists, session limit, loaded in this
+//! session, description unchanged, still inside the scope, unchanged in Jira since
+//! loading (`updated` and title), journal entry on disk, dry run, then the PUT with only
+//! the summary, and reading the issue back to verify it.
 //!
 //! Everything specific to one Jira installation (column roles, version scheme)
 //! comes from the config file (rule 6 in CLAUDE.md). Defaults come from Jira's own
@@ -13,8 +19,12 @@ use crate::model::*;
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::io::Write as _;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub const READ_ONLY: &str = "Jira is read-only in this version of lazysift";
+pub const TITLES_ONLY: &str = "Jira: only titles of allowlisted issues can be changed";
 /// Name of the status panel entry for statuses the board doesn't show.
 pub const OFF_BOARD: &str = "Off board";
 
@@ -81,17 +91,176 @@ impl Client {
         }
         Ok(v)
     }
+
+    /// The only write request: set the summary of one issue. Nothing else is sent.
+    async fn put_summary(&self, key: &str, summary: &str) -> Result<()> {
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        let path = format!("/rest/api/2/issue/{key}");
+        let resp = self
+            .http
+            .put(format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/json")
+            .json(&summary_body(summary))
+            .send()
+            .await
+            .with_context(|| format!("PUT {path}"))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let v: Value = resp.json().await.unwrap_or_default();
+            bail!("Jira HTTP {status} for PUT {path}: {} {}", v["errorMessages"], v["errors"]);
+        }
+        Ok(())
+    }
+}
+
+/// The JSON of a title write: the summary and nothing else.
+fn summary_body(summary: &str) -> Value {
+    serde_json::json!({ "fields": { "summary": summary } })
+}
+
+/// What lazysift loaded of an issue: the base for "changed in Jira since loading?".
+#[derive(Clone, Debug, PartialEq)]
+struct Loaded {
+    updated: String,
+    summary: String,
+    /// The description as shown (markdown), to detect description edits.
+    body: String,
+}
+
+/// The scope search for one issue (`key = X AND (scope)`) must find exactly that issue,
+/// with the title and `updated` it had when it was loaded.
+fn still_as_loaded(key: &str, before: &Loaded, search: &Value) -> Result<()> {
+    let found = search["issues"].as_array().cloned().unwrap_or_default();
+    if found.len() != 1 || found[0]["key"].as_str() != Some(key) {
+        bail!("{key} is not inside the scope (jira.scope) anymore; nothing sent");
+    }
+    let f = &found[0]["fields"];
+    if str_of(&f["updated"]).unwrap_or_default() != before.updated || str_of(&f["summary"]).unwrap_or_default() != before.summary {
+        bail!("{key} was changed in Jira since it was loaded; nothing sent, reloading");
+    }
+    Ok(())
+}
+
+/// The local journal: every write, with old and new value, before it is sent.
+pub fn journal_path() -> std::path::PathBuf {
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("lazysift").join("jira-journal.jsonl")
+}
+
+fn journal(path: &std::path::Path, entry: Value) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let mut e = entry;
+    e["unix_time"] = secs.into();
+    writeln!(f, "{e}")?;
+    f.sync_all()?;
+    Ok(())
 }
 
 /// One Jira scope (a JQL query, optionally with a board) as a `Backend`.
 pub struct Jira {
     client: Client,
     cfg: JiraConfig,
+    /// Issues as last loaded (key → updated, summary, description).
+    loaded: Mutex<HashMap<String, Loaded>>,
+    /// Writes in this session (dry runs included).
+    writes: AtomicUsize,
+    journal: std::path::PathBuf,
 }
 
 impl Jira {
     pub fn new(cfg: JiraConfig, token: String) -> Self {
-        Self { client: Client::new(&cfg.url, token), cfg }
+        Self {
+            client: Client::new(&cfg.url, token),
+            cfg,
+            loaded: Mutex::new(HashMap::new()),
+            writes: AtomicUsize::new(0),
+            journal: journal_path(),
+        }
+    }
+
+    /// The checks that need no network: writes enabled, allowlists, session limit.
+    fn allowed(&self, key: &str, field: &str) -> Result<(), String> {
+        let w = &self.cfg.writes;
+        if !w.enabled {
+            return Err(READ_ONLY.into());
+        }
+        if !w.fields.iter().any(|f| f == field) {
+            return Err(format!("Jira: {field} is not on the write allowlist (jira.writes.fields)"));
+        }
+        if !w.issues.iter().any(|k| k == key) {
+            return Err(format!("Jira: {key} is not on the write allowlist (jira.writes.issues)"));
+        }
+        if self.writes.load(Ordering::SeqCst) >= w.session_limit {
+            return Err(format!("Jira: write limit of this session reached ({}); restart lazysift to continue", w.session_limit));
+        }
+        Ok(())
+    }
+
+    /// Set the title of one issue, through every guard (see the module docs).
+    async fn write_title(&self, key: &str, title: &str, body: &str) -> Result<()> {
+        self.allowed(key, "title").map_err(|e| anyhow!(e))?;
+        if !crate::config::is_issue_key(key) {
+            bail!("not an issue key: {key}");
+        }
+        let before = self.loaded.lock().unwrap().get(key).cloned();
+        let Some(before) = before else { bail!("{key} was not loaded in this session: reload first") };
+        if body != before.body {
+            bail!("Jira: description changes are not enabled; nothing sent");
+        }
+        if title == before.summary {
+            return Ok(()); // nothing changed
+        }
+        // Still inside the scope, and unchanged in Jira since it was loaded?
+        let now = self
+            .client
+            .get(
+                "/rest/api/2/search",
+                &[
+                    ("jql", format!("key = {key} AND ({})", self.cfg.scope)),
+                    ("maxResults", "2".into()),
+                    ("fields", "summary,updated".into()),
+                ],
+            )
+            .await?;
+        still_as_loaded(key, &before, &now)?;
+        // Counted before sending: a failed or dry-run write uses up the limit, too.
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        let dry = self.cfg.writes.dry_run;
+        let request = serde_json::json!({ "method": "PUT", "path": format!("/rest/api/2/issue/{key}"), "body": summary_body(title) });
+        let entry = |state: &str| {
+            serde_json::json!({
+                "host": self.host(), "key": key, "field": "summary",
+                "old": before.summary, "new": title, "state": state, "request": request,
+            })
+        };
+        journal(&self.journal, entry(if dry { "dry run (not sent)" } else { "sending" }))
+            .with_context(|| format!("can't write the journal {}; nothing sent", self.journal.display()))?;
+        if dry {
+            bail!("Dry run: would set the title of {key} (not sent; see {})", self.journal.display());
+        }
+        if let Err(e) = self.client.put_summary(key, title).await {
+            let _ = journal(&self.journal, entry(&format!("failed: {e:#}")));
+            return Err(e);
+        }
+        // Read it back.
+        let v = self.client.get(&format!("/rest/api/2/issue/{key}"), &[("fields", "summary,updated".into())]).await?;
+        let got = str_of(&v["fields"]["summary"]).unwrap_or_default();
+        if got != title {
+            let _ = journal(&self.journal, entry(&format!("sent, but Jira shows \"{got}\"")));
+            bail!("{key}: Jira shows a different title after the change; reloading");
+        }
+        let _ = journal(&self.journal, entry("verified"));
+        self.loaded.lock().unwrap().insert(
+            key.to_string(),
+            Loaded { updated: str_of(&v["fields"]["updated"]).unwrap_or_default(), summary: got, body: before.body },
+        );
+        Ok(())
     }
 
     fn host(&self) -> &str {
@@ -151,7 +320,7 @@ impl Jira {
         for k in keys {
             versions.push((k.clone(), c.get(&format!("/rest/api/2/project/{k}/versions"), &[]).await?));
         }
-        Ok(build_project(
+        let p = build_project(
             &self.cfg,
             &Inputs {
                 viewer: myself["displayName"].as_str().unwrap_or("me").to_string(),
@@ -160,7 +329,18 @@ impl Jira {
                 issues: &issues,
                 versions: &versions,
             },
-        ))
+        );
+        self.remember(&p);
+        Ok(p)
+    }
+
+    /// Remember what was loaded: writes compare against it.
+    fn remember(&self, p: &Project) {
+        let mut l = self.loaded.lock().unwrap();
+        l.clear();
+        for it in &p.items {
+            l.insert(it.id.clone(), Loaded { updated: it.updated_at.clone(), summary: it.title.clone(), body: it.body.clone() });
+        }
     }
 
     async fn load_comments(&self, key: &str) -> Result<Vec<Comment>> {
@@ -191,7 +371,17 @@ impl Backend for Jira {
         format!("jira-{safe}-{:016x}", fnv1a(&self.cfg.scope))
     }
     fn read_only(&self) -> Option<&'static str> {
-        Some(READ_ONLY)
+        Some(if self.cfg.writes.enabled { TITLES_ONLY } else { READ_ONLY })
+    }
+    fn check_write(&self, content_id: &str, field: &str) -> Result<(), String> {
+        self.allowed(content_id, field)
+    }
+    fn writes_per_minute(&self) -> Option<usize> {
+        self.cfg.writes.enabled.then_some(self.cfg.writes.per_minute)
+    }
+    fn write_mode(&self) -> Option<String> {
+        let w = &self.cfg.writes;
+        w.enabled.then(|| format!("titles · {}", if w.dry_run { "dry run" } else { "LIVE" }))
     }
     fn load(&self) -> BoxFut<'_, Project> {
         Box::pin(self.load_project())
@@ -205,8 +395,13 @@ impl Backend for Jira {
     fn create_milestone<'a>(&'a self, _r: &'a str, _t: &'a str, _d: Option<&'a str>) -> BoxFut<'a, Milestone> {
         Box::pin(async { Err(anyhow!(READ_ONLY)) })
     }
-    fn execute<'a>(&'a self, _op: &'a RemoteOp) -> BoxFut<'a, ()> {
-        Box::pin(async { Err(anyhow!(READ_ONLY)) })
+    fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            match op {
+                RemoteOp::UpdateText { content_id, title, body, .. } => self.write_title(content_id, title, body).await,
+                _ => Err(anyhow!(TITLES_ONLY)),
+            }
+        })
     }
 }
 
@@ -514,6 +709,7 @@ mod tests {
             },
             create: JiraCreate::default(),
             board,
+            writes: Default::default(),
         }
     }
 
@@ -628,6 +824,110 @@ mod tests {
         assert_eq!(it("SHOP-22").milestone.as_deref(), Some("v2"));
         assert_eq!(p.usual_priority.as_deref(), Some("P2"));
         assert_eq!(p.milestones().len(), 2);
+    }
+
+    fn writes_cfg(enabled: bool) -> JiraConfig {
+        let mut c = cfg(None, None);
+        c.writes = crate::config::JiraWrites {
+            enabled,
+            issues: vec!["PROJ-2".into()],
+            fields: vec!["title".into()],
+            session_limit: 2,
+            ..Default::default()
+        };
+        c
+    }
+
+    fn rt() -> tokio::runtime::Runtime {
+        tokio::runtime::Runtime::new().unwrap()
+    }
+
+    /// Off by default; enabled: only allowlisted issues and fields, up to the session limit.
+    #[test]
+    fn write_allowlists_and_limit() {
+        let off = Jira::new(writes_cfg(false), "t".into());
+        assert_eq!(off.read_only(), Some(READ_ONLY));
+        assert_eq!(off.check_write("PROJ-2", "title"), Err(READ_ONLY.to_string()));
+        assert_eq!(off.write_mode(), None);
+        let j = Jira::new(writes_cfg(true), "t".into());
+        assert_eq!(j.read_only(), Some(TITLES_ONLY), "everything else stays refused");
+        assert_eq!(j.write_mode().as_deref(), Some("titles · dry run"));
+        assert!(j.check_write("PROJ-2", "title").is_ok());
+        assert!(j.check_write("PROJ-3", "title").unwrap_err().contains("allowlist"));
+        assert!(j.check_write("PROJ-2", "labels").unwrap_err().contains("allowlist"));
+        j.writes.store(2, Ordering::SeqCst);
+        assert!(j.check_write("PROJ-2", "title").unwrap_err().contains("limit"));
+    }
+
+    /// Refusals that happen before anything is sent (no network in these cases).
+    #[test]
+    fn write_refusals_before_sending() {
+        let j = Jira::new(writes_cfg(true), "t".into());
+        let text = |key: &str, title: &str, body: &str| RemoteOp::UpdateText {
+            content_id: key.into(),
+            is_pr: false,
+            title: title.into(),
+            body: body.into(),
+        };
+        let err = |op: RemoteOp| rt().block_on(j.execute(&op)).map_err(|e| e.to_string());
+        // other ops
+        let mv = RemoteOp::Move { project_id: "p".into(), item_id: "PROJ-2".into(), after_id: None };
+        assert_eq!(err(mv).unwrap_err(), TITLES_ONLY);
+        // not on the allowlist
+        assert!(err(text("PROJ-3", "New", "")).unwrap_err().contains("allowlist"));
+        // not loaded in this session
+        assert!(err(text("PROJ-2", "New", "")).unwrap_err().contains("not loaded"));
+        let mut p = Project::default();
+        let mut it = Item::default();
+        it.id = "PROJ-2".into();
+        it.title = "Old".into();
+        it.body = "The *description*".into();
+        it.updated_at = "2026-01-02T10:00:00.000+0100".into();
+        p.items.push(it);
+        j.remember(&p);
+        // a changed description is never sent
+        assert!(err(text("PROJ-2", "New", "Other")).unwrap_err().contains("description"));
+        // same title: nothing to do
+        assert!(err(text("PROJ-2", "Old", "The *description*")).is_ok());
+        assert_eq!(j.writes.load(Ordering::SeqCst), 0, "refusals don't count");
+    }
+
+    /// Changed in Jira since loading, or outside the scope: refused.
+    #[test]
+    fn changed_or_out_of_scope_is_refused() {
+        let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new() };
+        let hit = |key: &str, updated: &str, summary: &str| {
+            serde_json::json!({ "issues": [ { "key": key, "fields": { "updated": updated, "summary": summary } } ] })
+        };
+        assert!(still_as_loaded("PROJ-2", &before, &hit("PROJ-2", "U1", "Old")).is_ok());
+        let e = |v: Value| still_as_loaded("PROJ-2", &before, &v).unwrap_err().to_string();
+        assert!(e(hit("PROJ-2", "U2", "Old")).contains("changed in Jira"));
+        assert!(e(hit("PROJ-2", "U1", "Renamed by someone")).contains("changed in Jira"));
+        assert!(e(serde_json::json!({ "issues": [] })).contains("scope"));
+        assert!(e(hit("PROJ-9", "U1", "Old")).contains("scope"));
+    }
+
+    /// A title write sends the summary and nothing else.
+    #[test]
+    fn write_body_is_the_summary_only() {
+        assert_eq!(summary_body("New title").to_string(), r#"{"fields":{"summary":"New title"}}"#);
+        let e = rt().block_on(Client::new("https://jira.example.com", "t".into()).put_summary("PROJ-1/../x", "t"));
+        assert!(e.unwrap_err().to_string().contains("not an issue key"));
+    }
+
+    /// The journal is appended to and keeps old and new value.
+    #[test]
+    fn journal_appends_lines() {
+        let path = std::env::temp_dir().join(format!("ls-journal-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        journal(&path, serde_json::json!({ "key": "PROJ-2", "old": "A", "new": "B" })).unwrap();
+        journal(&path, serde_json::json!({ "key": "PROJ-2", "state": "verified" })).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["old"], "A");
+        assert!(lines[1]["unix_time"].as_u64().unwrap() > 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

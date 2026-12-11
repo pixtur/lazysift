@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 done** (read-only Jira works against the first target) · next: Stage 1 after the user's go · last updated 2026-12-11
+Status: **Stage 0 done**, accepted · **Stage 1 built** (title writes, off and dry-run by default) · next: the user tests it on one test ticket · last updated 2026-12-11
 
 ## Goal
 
@@ -120,6 +120,8 @@ Notes from Stage 0:
 
 ### Read-only follow-ups (from the user's first use)
 
+Accepted by the user on 2026-12-11. The open items below are parked for later.
+
 - [x] Comment count from the loaded comments; single counts in the milestone panel;
       "No milestone" / "No version"; search covers
       descriptions, highlights matches, shows the match count; frame color per mode.
@@ -140,12 +142,22 @@ Notes from Stage 0:
 
 ### Stage 1: the first write, the title of one allowlisted issue
 
-- [ ] Write guards: `writes.enabled`, allowlists of issues and fields, scope check,
-      `updated` check, session limit, journal, stop on first error, dry run.
-- [ ] Change the sync worker so it stops at the first error (for every backend, or at least Jira).
-- [ ] `PUT /rest/api/2/issue/{key}` with only `{"fields": {"summary": …}}`, then
-      read the issue again and verify the change.
-- [ ] Tested by the user on one test ticket created by hand.
+- [x] Write guards: `[jira.writes]` (only in `.lazysift.local.toml`, an error in the shared
+      file): `enabled` (off), `dry_run` (on), allowlists `issues` and `fields` (only
+      `title`), `session_limit` (5), `per_minute` (3, then the app asks y/n).
+      The app allows only `r` on an allowlisted issue (checked before the local change)
+      and refuses description changes. The backend checks again, then: loaded in this
+      session, description unchanged, scope query `key = X AND (scope)`, `updated` and
+      title unchanged, journal (`~/.local/share/lazysift/jira-journal.jsonl`, fsync)
+      before sending, dry run stops there.
+- [x] The sync worker (`app::sync_worker`, all backends) stops at the first error: later
+      ops get `NOT_SENT` until a reload clears the flag.
+- [x] `PUT /rest/api/2/issue/{key}` with only `{"fields": {"summary": …}}` (`Client::put_summary`,
+      the client's only write), then the issue is read back and verified.
+- [x] Confirmation for actions on many issues: not reachable (a rename touches one issue);
+      required from Stage 2 (rank moves of a selection).
+- [ ] Tested by the user on one test ticket created by hand: first with `dry_run = true`,
+      then live.
 
 ### Stage 2: Rank
 
