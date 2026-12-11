@@ -164,6 +164,10 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       items carry the board's rank value (`Item::rank`, LexoRank strings sort like
       Jira), and a changed rank moves the issue to its place. Own moves are already in
       place: no flash. Downside: every move changes `updated` for everyone (as on the board).
+- [x] A rank move can change the rank values of *other* issues too, without `updated`
+      (seen live: an issue landed one place off, in the group above). So when a refresh
+      brings a changed rank, the backend also fetches the rank values of all issues
+      (`Delta::ranks`, ~1 s) and the app sorts by them; never by stale local values.
 
 ### Stage 1: the first write, the title of one allowlisted issue
 

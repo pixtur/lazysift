@@ -934,22 +934,34 @@ impl App {
                 None => self.need_reload = true, // new in scope
                 Some(i) if p.items[i].updated_at == it.updated_at => {}
                 Some(i) => {
-                    let mut changed = visibly_different(&p.items[i], &it);
-                    let reranked = it.rank.is_some() && it.rank != p.items[i].rank;
-                    self.comments.remove(&it.id); // reloaded when looked at
-                    p.items[i] = it.clone();
-                    // moved by someone else: to its place by rank (the list is in rank order)
-                    if reranked {
-                        let x = p.items.remove(i);
-                        let r = x.rank.clone();
-                        let to = p.items.iter().position(|o| o.rank.is_some() && o.rank > r).unwrap_or(p.items.len());
-                        p.items.insert(to, x);
-                        changed |= to != i; // own moves are already in place: no flash
-                    }
-                    if changed {
+                    if visibly_different(&p.items[i], &it) {
                         self.remote_flash.insert(it.id.clone(), Instant::now());
                     }
+                    self.comments.remove(&it.id); // reloaded when looked at
+                    p.items[i] = it.clone();
                     merged.push(it);
+                }
+            }
+        }
+        // Moves: all rank values are fresh, so the list is sorted by them (the list is in
+        // rank order). Changed issues that got another neighbour above flash; own moves
+        // are already in place.
+        if let Some(ranks) = d.ranks {
+            let rank: HashMap<String, String> = ranks.into_iter().collect();
+            let above = |p: &Project| -> HashMap<String, Option<String>> {
+                p.items.iter().enumerate().map(|(k, it)| (it.id.clone(), k.checked_sub(1).map(|j| p.items[j].id.clone()))).collect()
+            };
+            let was = above(p);
+            for it in p.items.iter_mut() {
+                if let Some(r) = rank.get(&it.id) {
+                    it.rank = Some(r.clone());
+                }
+            }
+            p.items.sort_by(|a, b| (a.rank.is_none(), &a.rank).cmp(&(b.rank.is_none(), &b.rank)));
+            let now = above(p);
+            for it in &merged {
+                if was.get(&it.id) != now.get(&it.id) {
+                    self.remote_flash.insert(it.id.clone(), Instant::now());
                 }
             }
         }
@@ -4587,9 +4599,10 @@ mod tests {
         let t = std::time::Instant::now();
         let d = _rt_block(backend.poll(60, true)).unwrap().expect("Jira supports polling");
         println!(
-            "poll: {} changed in the last hour, {} keys in scope, too many: {}, {:.2}s",
+            "poll: {} changed in the last hour, {} keys in scope, {} rank values, too many: {}, {:.2}s",
             d.changed.len(),
             d.keys.as_ref().map_or(0, Vec::len),
+            d.ranks.as_ref().map_or(0, Vec::len),
             d.too_many,
             t.elapsed().as_secs_f32()
         );
@@ -4766,8 +4779,10 @@ mod tests {
         assert!(!crate::app::is_offline_error("Jira HTTP 500 for /x"));
     }
 
-    /// Issues moved by someone else (rank changed) go to their place by rank and flash;
-    /// an own move (already in place) only updates the rank value.
+    /// Moves: the refresh brings fresh rank values of all issues and the list is sorted
+    /// by them. Someone else's move flashes; an own move (already in place) doesn't.
+    /// Jira may change a neighbour's rank value silently (no `updated`): the sort uses
+    /// the fresh values, never the stale ones (that put an issue one place off before).
     #[test]
     fn remote_rank_changes_reposition() {
         use crate::backend::Delta;
@@ -4775,27 +4790,34 @@ mod tests {
         for (it, r) in a.project.as_mut().unwrap().items.iter_mut().zip(["0|a", "0|b", "0|c", "0|d"]) {
             it.rank = Some(r.into());
         }
-        let moved = |a: &App, id: &str, rank: &str| {
+        let changed = |a: &App, id: &str, rank: &str| {
             let mut it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap().clone();
-            it.updated_at = "later".into();
+            it.updated_at = format!("later {rank}");
             it.rank = Some(rank.into());
             it
         };
+        let ranks = |r: &[(&str, &str)]| Some(r.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>());
+        let poll = |a: &mut App, d: Delta| a.on_msg(Msg::Polled(Ok(Some(d)), Instant::now()));
         // someone moved A between C and D
-        let x = moved(&a, "A", "0|cm");
-        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
+        let x = changed(&a, "A", "0|cm");
+        poll(&mut a, Delta { changed: vec![x], ranks: ranks(&[("A", "0|cm"), ("B", "0|b"), ("C", "0|c"), ("D", "0|d")]), ..Default::default() });
         assert_eq!(layout(&a), "B C A D");
         assert!(a.remote_flash.contains_key("A"));
-        // an own move: B is already where its new rank puts it
+        // an own move, already in place locally: D after B. Jira gave D a value and moved
+        // C's value, too (C's `updated` stays): local C still has the stale "0|c".
         a.remote_flash.clear();
-        let x = moved(&a, "B", "0|ba");
-        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
-        assert_eq!(layout(&a), "B C A D");
+        let i = a.project.as_ref().unwrap().items.iter().position(|i| i.id == "D").unwrap();
+        let d = a.project.as_mut().unwrap().items.remove(i);
+        a.project.as_mut().unwrap().items.insert(1, d);
+        assert_eq!(layout(&a), "B D C A");
+        let x = changed(&a, "D", "0|c");
+        poll(&mut a, Delta { changed: vec![x], ranks: ranks(&[("A", "0|cm"), ("B", "0|b"), ("C", "0|ca"), ("D", "0|c")]), ..Default::default() });
+        assert_eq!(layout(&a), "B D C A", "stale neighbour values don't move it");
         assert!(a.remote_flash.is_empty());
-        // someone moved D to the top
-        let x = moved(&a, "D", "0|0");
-        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
-        assert_eq!(layout(&a), "D B C A");
+        // without rank values (nothing moved): the order stays
+        let x = changed(&a, "B", "0|b");
+        poll(&mut a, Delta { changed: vec![x], ..Default::default() });
+        assert_eq!(layout(&a), "B D C A");
     }
 
     /// A full reload flashes the rows that differ from what was shown.

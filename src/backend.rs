@@ -17,6 +17,9 @@ pub struct Delta {
     pub changed: Vec<Item>,
     /// Ids of all issues in scope, if asked for: to notice issues that came or went.
     pub keys: Option<Vec<String>>,
+    /// Rank values of all issues in scope (id → rank), when a rank changed: a move can
+    /// change the rank values of other issues, too (Jira), without touching `updated`.
+    pub ranks: Option<Vec<(String, String)>>,
     /// More changes than one request returns: a full reload is cheaper.
     pub too_many: bool,
 }

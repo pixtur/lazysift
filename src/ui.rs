@@ -1307,15 +1307,20 @@ fn draw_popup(f: &mut Frame, area: Rect, app: &mut App) {
         .title_bottom(segs(&[(hint.into(), OVERLAY0)], LAVENDER));
     let inner = block.inner(r);
     f.render_widget(block, r);
-    let search = Line::from(vec![
-        Span::styled(format!(" {} ", ic.search), fg(GREEN)),
-        if pp.filter.is_empty() {
-            Span::styled("type to filter", fg(OVERLAY0))
-        } else {
-            Span::styled(pp.filter.clone(), fg(TEXT))
-        },
-        Span::styled("▏", fg(LAVENDER)),
-    ]);
+    // the cursor sits where typing goes: before the placeholder, after typed text
+    let search = Line::from(if pp.filter.is_empty() {
+        vec![
+            Span::styled(format!(" {} ", ic.search), fg(GREEN)),
+            Span::styled("▏", fg(LAVENDER)),
+            Span::styled("type to filter", fg(OVERLAY0)),
+        ]
+    } else {
+        vec![
+            Span::styled(format!(" {} ", ic.search), fg(GREEN)),
+            Span::styled(pp.filter.clone(), fg(TEXT)),
+            Span::styled("▏", fg(LAVENDER)),
+        ]
+    });
     let confirm = pp.kind == PopupKind::CloseMilestone;
     if !confirm {
         f.render_widget(Paragraph::new(search), Rect { height: 1, ..inner });

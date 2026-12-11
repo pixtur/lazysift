@@ -167,6 +167,8 @@ struct Loaded {
     /// All Fix Versions and labels (names), as loaded.
     versions: Vec<String>,
     labels: Vec<String>,
+    /// The rank value, to notice moves in the refresh.
+    rank: Option<String>,
 }
 
 impl Loaded {
@@ -177,6 +179,7 @@ impl Loaded {
             body: it.body.clone(),
             versions: it.versions.clone(),
             labels: it.labels.iter().map(|l| l.name.clone()).collect(),
+            rank: it.rank.clone(),
         }
     }
 }
@@ -688,17 +691,33 @@ impl Jira {
         let issues = page["issues"].as_array().cloned().unwrap_or_default();
         let mut delta = Delta { too_many: page["total"].as_u64().unwrap_or(0) as usize > issues.len(), ..Default::default() };
         delta.changed = build_project(&self.cfg, &meta.inputs(&issues)).items;
-        if keys {
+        // A move (own or by others) can change other issues' rank values, too: then fetch
+        // all of them, so the list can be sorted exactly.
+        let rank_field = board_rank_field(meta.board.as_ref());
+        let moved = rank_field.is_some() && {
+            let l = self.loaded.lock().unwrap();
+            delta.changed.iter().any(|it| l.get(&it.id).is_some_and(|b| b.rank != it.rank))
+        };
+        if keys || moved {
+            let fields = match rank_field {
+                Some(id) => format!("customfield_{id}"),
+                None => "updated".into(),
+            };
             let jql = format!("({})", self.cfg.scope);
-            let mut all = Vec::new();
+            let mut all: Vec<(String, Option<String>)> = Vec::new();
             loop {
                 let page = c
                     .get(
                         "/rest/api/2/search",
-                        &[("jql", jql.clone()), ("startAt", all.len().to_string()), ("maxResults", "1000".into()), ("fields", "updated".into())],
+                        &[("jql", jql.clone()), ("startAt", all.len().to_string()), ("maxResults", "1000".into()), ("fields", fields.clone())],
                     )
                     .await?;
-                let got: Vec<String> = page["issues"].as_array().into_iter().flatten().filter_map(|i| str_of(&i["key"])).collect();
+                let got: Vec<(String, Option<String>)> = page["issues"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|i| Some((str_of(&i["key"])?, str_of(&i["fields"][&fields]))))
+                    .collect();
                 let total = page["total"].as_u64().unwrap_or(0) as usize;
                 let n = got.len();
                 all.extend(got);
@@ -706,7 +725,10 @@ impl Jira {
                     break;
                 }
             }
-            delta.keys = Some(all);
+            if rank_field.is_some() {
+                delta.ranks = Some(all.iter().filter_map(|(k, r)| Some((k.clone(), r.clone()?))).collect());
+            }
+            delta.keys = Some(all.into_iter().map(|(k, _)| k).collect());
         }
         Ok(Some(delta))
     }
@@ -1397,7 +1419,7 @@ mod tests {
     /// Changed in Jira since loading, or outside the scope: refused.
     #[test]
     fn changed_or_out_of_scope_is_refused() {
-        let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new(), versions: vec![], labels: vec![] };
+        let before = Loaded { updated: "U1".into(), summary: "Old".into(), body: String::new(), versions: vec![], labels: vec![], rank: None };
         let hit = |key: &str, updated: &str, summary: &str| {
             serde_json::json!({ "issues": [ { "key": key, "fields": { "updated": updated, "summary": summary } } ] })
         };

@@ -33,6 +33,10 @@ All notable changes to lazysift. The format follows
   one's; other versions stay. Only added and removed values are sent; versions are never
   created. Undo restores the exact list.
 - Rename: the box grows with long titles; a rename that only trims spaces sends nothing.
+- Jira: after a move, the refresh sorts by fresh rank values of all issues. Jira can
+  change a neighbour's rank silently, and an issue sometimes landed one place off (e.g. in
+  the group above).
+- Popups: the filter cursor sits before the "type to filter" placeholder.
 - Jira footer: a small spinner while the live refresh runs, instead of "loaded 4m ago"
   (the list is current anyway).
 - Jira: `issues = ["*"]` in `[jira.writes]` allows every issue inside the scope (each
