@@ -913,11 +913,21 @@ impl App {
                 None => self.need_reload = true, // new in scope
                 Some(i) if p.items[i].updated_at == it.updated_at => {}
                 Some(i) => {
-                    if visibly_different(&p.items[i], &it) {
-                        self.remote_flash.insert(it.id.clone(), Instant::now());
-                    }
+                    let mut changed = visibly_different(&p.items[i], &it);
+                    let reranked = it.rank.is_some() && it.rank != p.items[i].rank;
                     self.comments.remove(&it.id); // reloaded when looked at
                     p.items[i] = it.clone();
+                    // moved by someone else: to its place by rank (the list is in rank order)
+                    if reranked {
+                        let x = p.items.remove(i);
+                        let r = x.rank.clone();
+                        let to = p.items.iter().position(|o| o.rank.is_some() && o.rank > r).unwrap_or(p.items.len());
+                        p.items.insert(to, x);
+                        changed |= to != i; // own moves are already in place: no flash
+                    }
+                    if changed {
+                        self.remote_flash.insert(it.id.clone(), Instant::now());
+                    }
                     merged.push(it);
                 }
             }
@@ -1559,6 +1569,7 @@ impl App {
             priority: None,
             versions: Vec::new(),
             status_name: None,
+            rank: None,
         };
         let op = RemoteOp::CreateIssue {
             temp_item: temp_item.clone(),
@@ -4245,6 +4256,7 @@ mod tests {
             priority: None,
             versions: Vec::new(),
             status_name: None,
+            rank: None,
         }
     }
 
@@ -4468,6 +4480,9 @@ mod tests {
         let t = std::time::Instant::now();
         let p = _rt_block(backend.load()).unwrap();
         println!("loaded {} issues in {:.1}s; warnings: {:?}", p.items.len(), t.elapsed().as_secs_f32(), p.warnings);
+        // rank values: loaded for every issue, and their string order is Jira's order
+        let ranks: Vec<&str> = p.items.iter().filter_map(|i| i.rank.as_deref()).collect();
+        println!("rank values: {} of {}, sorted: {}", ranks.len(), p.items.len(), ranks.windows(2).all(|w| w[0] <= w[1]));
         let t = std::time::Instant::now();
         let d = _rt_block(backend.poll(60, true)).unwrap().expect("Jira supports polling");
         println!(
@@ -4648,6 +4663,38 @@ mod tests {
         assert!(footer(&mut a).contains("⚠ sync error"));
         assert!(crate::app::is_offline_error("operation timed out"));
         assert!(!crate::app::is_offline_error("Jira HTTP 500 for /x"));
+    }
+
+    /// Issues moved by someone else (rank changed) go to their place by rank and flash;
+    /// an own move (already in place) only updates the rank value.
+    #[test]
+    fn remote_rank_changes_reposition() {
+        use crate::backend::Delta;
+        let (mut a, _rt) = app(&["A", "B", "C", "D"]);
+        for (it, r) in a.project.as_mut().unwrap().items.iter_mut().zip(["0|a", "0|b", "0|c", "0|d"]) {
+            it.rank = Some(r.into());
+        }
+        let moved = |a: &App, id: &str, rank: &str| {
+            let mut it = a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap().clone();
+            it.updated_at = "later".into();
+            it.rank = Some(rank.into());
+            it
+        };
+        // someone moved A between C and D
+        let x = moved(&a, "A", "0|cm");
+        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
+        assert_eq!(layout(&a), "B C A D");
+        assert!(a.remote_flash.contains_key("A"));
+        // an own move: B is already where its new rank puts it
+        a.remote_flash.clear();
+        let x = moved(&a, "B", "0|ba");
+        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
+        assert_eq!(layout(&a), "B C A D");
+        assert!(a.remote_flash.is_empty());
+        // someone moved D to the top
+        let x = moved(&a, "D", "0|0");
+        a.on_msg(Msg::Polled(Ok(Some(Delta { changed: vec![x], ..Default::default() })), Instant::now()));
+        assert_eq!(layout(&a), "D B C A");
     }
 
     /// A full reload flashes the rows that differ from what was shown.

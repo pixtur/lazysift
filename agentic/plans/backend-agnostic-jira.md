@@ -1,6 +1,6 @@
 # Plan: backend-agnostic lazysift, with Jira as the second backend
 
-Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 built** (rank) · next: the user tests ranking on the test ticket · last updated 2026-12-11
+Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 done** (rank, tested live) · next: Stage 3 after the user's go · last updated 2026-12-11
 
 ## Goal
 
@@ -155,8 +155,11 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
 - [x] Footer: `⚠ offline · 2m` for connection errors (reqwest "error sending request", DNS,
       timeouts), `⚠ sync error` for error answers; cleared by the next success. While
       offline the 10 s poll keeps trying.
-- [ ] Open: does a rank change on the board update `updated`? If not, reorders by
-      others show up only with the full reload (every 5 min).
+- [x] A rank change **does** update `updated` (Jira, also in its own web UI; seen in the
+      journal of the first live rank writes). So the poll sees reorders by others:
+      items carry the board's rank value (`Item::rank`, LexoRank strings sort like
+      Jira), and a changed rank moves the issue to its place. Own moves are already in
+      place: no flash. Downside: every move changes `updated` for everyone (as on the board).
 
 ### Stage 1: the first write, the title of one allowlisted issue
 
@@ -191,7 +194,8 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       (that is a status change, Stage 5).
 - [x] Confirmation when a single action changes more than `CONFIRM_OVER` (3) issues,
       naming them. Undo (`u`) allowed; its changes pass the same checks.
-- [ ] Tested by the user: dry run, then live, on the test ticket inside its section.
+- [x] Tested by the user (2026-12-11): dry run, then three live moves of the test ticket,
+      each verified.
 - [ ] Later, the user's decision: widen the allowlist beyond test tickets (e.g. a
       wildcard for the whole scope, per field).
 

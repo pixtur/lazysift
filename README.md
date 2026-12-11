@@ -315,7 +315,8 @@ can edit it right away. Add a description with `e`.
 - **Changes from outside** (other people, the web UI) light up briefly in the list when
   they arrive. Jira also gets an incremental refresh every **10 seconds**: one small
   query for issues changed in the last minutes (~2 KB when nothing changed), merged in
-  place, so the order and your cursor stay. Every 2 minutes it also checks which issues
+  place, so your cursor stays. Cards someone else moved go to their new place (Jira
+  counts a move as a change). Every 2 minutes it also checks which issues
   are in the scope; new or vanished issues trigger a full reload.
 - Without a connection the footer shows **`⚠ offline · 2m`** (red) until a refresh works
   again; an error answer from the tracker (e.g. an expired token) shows **`⚠ sync error`**.

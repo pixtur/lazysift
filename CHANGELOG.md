@@ -25,7 +25,8 @@ All notable changes to lazysift. The format follows
 - Changes from outside light up briefly in the list (after a refresh, and at startup for
   changes since the last session).
 - Jira: incremental refresh every 10 seconds (only issues changed in the last minutes,
-  merged in place; a key check every 2 minutes notices issues that came or went).
+  merged in place; a key check every 2 minutes notices issues that came or went). Cards
+  others moved go to their new place, by the board's rank value.
 - Jira: **ranking** allowlisted issues with the move keys (`[jira.writes] fields = ["rank"]`),
   with the same guards as titles; an action on more than three issues asks first; undo
   works for moves and renames. In status sections, issues move only inside their section.

@@ -56,6 +56,10 @@ pub struct Item {
     /// panel doesn't show.
     #[serde(default)]
     pub versions: Vec<String>,
+    /// The tracker's sortable rank value (Jira: the board's rank field, a LexoRank
+    /// string), if known: the refresh uses it to place issues others moved.
+    #[serde(default)]
+    pub rank: Option<String>,
     /// The tracker's own status when `status` holds something else (Jira: the board
     /// column is in `status`, the workflow status here).
     #[serde(default)]

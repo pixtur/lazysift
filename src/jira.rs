@@ -215,12 +215,20 @@ struct Meta {
 }
 
 /// Issue fields lazysift loads.
-fn issue_fields(cfg: &JiraConfig) -> String {
+fn issue_fields(cfg: &JiraConfig, rank: Option<u64>) -> String {
     let mut fields = ["summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority", "updated", "created", "description"].join(",");
     if let Some(size) = &cfg.fields.size {
         fields = format!("{fields},{size}");
     }
+    if let Some(id) = rank {
+        fields = format!("{fields},customfield_{id}");
+    }
     fields
+}
+
+/// The board's rank field id (`ranking.rankCustomFieldId` of the board configuration).
+fn board_rank_field(board: Option<&Value>) -> Option<u64> {
+    board?["ranking"]["rankCustomFieldId"].as_u64()
 }
 
 /// JQL of an incremental refresh: the scope, changed in the last `minutes` minutes.
@@ -260,7 +268,7 @@ impl Jira {
 
     /// The board's rank field (`ranking.rankCustomFieldId`), from the last full load.
     fn rank_field(&self) -> Option<u64> {
-        self.meta.lock().unwrap().as_ref()?.board.as_ref()?["ranking"]["rankCustomFieldId"].as_u64()
+        board_rank_field(self.meta.lock().unwrap().as_ref()?.board.as_ref())
     }
 
     /// Place one issue directly after (or before) another, through every guard.
@@ -408,12 +416,13 @@ impl Jira {
         };
         let priorities = c.get("/rest/api/2/priority", &[]).await?;
         // Order by the board's own rank field, so the list matches the board.
-        let order = match board.as_ref().and_then(|b| b["ranking"]["rankCustomFieldId"].as_u64()) {
+        let rank = board_rank_field(board.as_ref());
+        let order = match rank {
             Some(id) => format!("cf[{id}]"),
             None => "Rank".into(),
         };
         let jql = format!("({}) ORDER BY {order} ASC", self.cfg.scope);
-        let fields = issue_fields(&self.cfg);
+        let fields = issue_fields(&self.cfg, rank);
         let mut issues: Vec<Value> = Vec::new();
         loop {
             let page = c
@@ -462,7 +471,7 @@ impl Jira {
                 &[
                     ("jql", changed_jql(&self.cfg.scope, minutes)),
                     ("maxResults", "100".into()),
-                    ("fields", issue_fields(&self.cfg)),
+                    ("fields", issue_fields(&self.cfg, board_rank_field(meta.board.as_ref()))),
                 ],
             )
             .await?;
@@ -777,6 +786,7 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
             priority,
             versions,
             status_name,
+            rank: board_rank_field(inp.board).and_then(|id| str_of(&f[format!("customfield_{id}")])),
         });
     }
     if off_board && uses_off_board {

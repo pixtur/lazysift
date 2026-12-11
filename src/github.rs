@@ -466,6 +466,7 @@ fn parse_item(n: &Value) -> Item {
         priority: None,
         versions: Vec::new(),
         status_name: None,
+        rank: None,
     }
 }
 
