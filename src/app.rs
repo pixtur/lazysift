@@ -1710,7 +1710,8 @@ impl App {
             None => (p.items.last().map(|i| i.id.clone()), None),
         };
         // repo: that of the nearest issue, else the first
-        let repo_name = rows[..=cur.min(rows.len().saturating_sub(1))]
+        // (an empty project has no rows at all)
+        let repo_name = rows[..(cur + 1).min(rows.len())]
             .iter()
             .rev()
             .chain(rows.iter())
@@ -1741,7 +1742,7 @@ impl App {
         });
         // the section the issue is created in: the status section around the cursor
         // (its header above), else the status of the issue it goes after
-        let section = rows[..=cur.min(rows.len().saturating_sub(1))]
+        let section = rows[..(cur + 1).min(rows.len())]
             .iter()
             .rev()
             .find_map(|r| match r {
@@ -4308,7 +4309,7 @@ impl App {
                     self.group_prefix = true;
                     // preselect the group the cursor is in
                     let rows = self.rows();
-                    self.group_cursor = rows[..=self.list_cursor.min(rows.len().saturating_sub(1))]
+                    self.group_cursor = rows[..(self.list_cursor + 1).min(rows.len())]
                         .iter()
                         .filter(|r| matches!(r, RowRef::Sep(_)))
                         .count();
@@ -5260,6 +5261,23 @@ mod tests {
         a.input.as_mut().unwrap().input.cursor = 10;
         a.on_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(a.input.as_ref().unwrap().input.cursor, 2, "title box: up a wrapped row");
+    }
+
+    /// The first issue of an empty project (a new one): goes into the project's
+    /// repository, no crash on the empty list.
+    #[test]
+    fn new_issue_in_an_empty_project() {
+        let (mut a, _rt) = app(&["A"]);
+        a.project.as_mut().unwrap().items.clear();
+        a.focus = Focus::List;
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("First idea");
+        a.on_key(KeyEvent::from(KeyCode::Enter));
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert!(ops[0].contains("First idea") && ops[0].contains("repo_id: \"R\""), "{}", ops[0]);
+        assert_eq!(a.focused().map(|i| i.title.as_str()), Some("First idea"));
     }
 
     /// The editor wraps at spaces; only a word longer than a row is split.

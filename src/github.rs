@@ -46,6 +46,7 @@ fn nodes<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
 const META_QUERY: &str = r#"
 query($org:String!,$num:Int!){ viewer{ login }
   repositoryOwner(login:$org){ ... on ProjectV2Owner{ projectV2(number:$num){ id title
+    repositories(first:20){ nodes{ nameWithOwner } }
     fields(first:50){ nodes{ __typename
       ... on ProjectV2FieldCommon{ id name }
       ... on ProjectV2SingleSelectField{ options{ id name } } } } } } } }"#;
@@ -297,7 +298,10 @@ impl Client {
             }
         }
 
+        // the repositories of the issues, and those linked to the project (a new,
+        // empty project knows only these: new issues go there)
         let mut repo_names: Vec<String> = items.iter().filter_map(|i| i.repo.clone()).collect();
+        repo_names.extend(nodes(p, "repositories").filter_map(|r| s(r, "nameWithOwner")));
         repo_names.sort();
         repo_names.dedup();
         let mut repos = Vec::new();

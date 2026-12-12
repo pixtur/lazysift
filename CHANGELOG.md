@@ -57,6 +57,8 @@ All notable changes to lazysift. The format follows
   `lazysift OWNER` lists that owner's projects. The built-in default project is gone.
   On a terminal, keys are bold and questions colored (`NO_COLOR` turns it off).
 - GitHub: projects owned by a user work, not only organization projects.
+- GitHub: the repositories linked to a project count as known repositories, so `n` works
+  in a new, empty project (it crashed there before).
 - New issue box: the title and the description are separate areas with a line between
   them and placeholder texts. `Tab`/`Shift+Tab` (or `↑`/`↓`) move between them; in the
   description `Enter` is a new line and `Ctrl+Enter` (`Alt+Enter`, `Ctrl+S`) creates.
