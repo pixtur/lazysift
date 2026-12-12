@@ -168,6 +168,10 @@ pub struct Project {
     /// `status_field`.
     #[serde(default)]
     pub columns: Vec<Column>,
+    /// The column names in the board's own order, left to right (Jira); `columns` is
+    /// sorted for display.
+    #[serde(default)]
+    pub board_order: Vec<String>,
     /// Priority names, highest first (Jira).
     #[serde(default)]
     pub priorities: Vec<String>,

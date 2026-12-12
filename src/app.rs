@@ -835,6 +835,7 @@ impl App {
                 }
                 RemoteOp::AddComment { content_id, .. } => self.backend.check_write(content_id, "comments").is_ok(),
                 RemoteOp::SetAssignee { content_id, .. } => self.backend.check_write(content_id, "assignee").is_ok(),
+                RemoteOp::Transition { content_id, .. } => self.backend.check_write(content_id, "status").is_ok(),
                 RemoteOp::CreateIssue { .. } => self.backend.check_write("", "create").is_ok(),
                 RemoteOp::Move { item_id, .. } => {
                     // the allowlist holds content ids (Jira: the issue key)
@@ -2298,6 +2299,9 @@ impl App {
     /// resolved — closed with that reason AND matching Status (Done / Closed).
     /// If they all already are, reopen them (Status Todo).
     fn resolve(&mut self, not_planned: bool) {
+        if self.board_columns() {
+            return self.resolve_on_board(not_planned);
+        }
         let targets = self.targets();
         let Some((changes, reopen)) = self.resolve_changes(&targets, not_planned) else { return };
         let subject = self.subject(&targets);
@@ -2307,6 +2311,50 @@ impl App {
                 (false, false) => format!("Done: {subject}"),
                 (false, true) => format!("Closed {subject} as not planned"),
             });
+        }
+    }
+
+    /// A board without a status field (Jira): columns are moved into with transitions.
+    fn board_columns(&self) -> bool {
+        self.project.as_ref().is_some_and(|p| p.status_field.is_none() && !p.columns.is_empty())
+    }
+
+    /// The column `d` moves to: in the board's order, the first with the role done,
+    /// else the first with the role closed.
+    pub fn done_column(&self) -> Option<String> {
+        let p = self.project.as_ref()?;
+        let role = |n: &String| p.columns.iter().find(|c| &c.name == n).map(|c| c.role);
+        let order: Vec<&String> = if p.board_order.is_empty() { p.columns.iter().map(|c| &c.name).collect() } else { p.board_order.iter().collect() };
+        [Role::Done, Role::Closed]
+            .iter()
+            .find_map(|want| order.iter().find(|n| role(n) == Some(*want) && n.as_str() != crate::jira::OFF_BOARD))
+            .map(|n| n.to_string())
+    }
+
+    /// `d` / `x` on a board: done = into the done column; not planned needs a
+    /// resolution, which lazyissue can't set yet.
+    fn resolve_on_board(&mut self, not_planned: bool) {
+        if not_planned {
+            return self.info("Not planned needs a resolution in Jira, which lazyissue can't set yet; use s to pick a column");
+        }
+        let Some(done) = self.done_column() else { return self.info("The board has no done or closed column") };
+        let targets = self.targets();
+        let Some(p) = &self.project else { return };
+        let finished = |i: &Item| {
+            p.columns.iter().find(|c| Some(&c.name) == i.status.as_ref()).is_some_and(|c| matches!(c.role, Role::Done | Role::Closed))
+        };
+        let changes: Vec<Change> = p
+            .items
+            .iter()
+            .filter(|i| targets.contains(&i.id) && !finished(i))
+            .map(|i| Change::Status { item: i.id.clone(), to: Some(done.clone()) })
+            .collect();
+        if changes.is_empty() {
+            return self.info("Already done; s picks another column");
+        }
+        let subject = self.subject(&targets);
+        if self.apply_group(changes, true) > 0 {
+            self.info(format!("Moving {subject} to {done}"));
         }
     }
 
@@ -2983,20 +3031,34 @@ impl App {
                 } else {
                     (&p.size_field, first.size.clone(), "Size")
                 };
-                let Some(field) = field else {
-                    self.error(format!("Project has no {title} field"));
-                    return;
-                };
-                let mut o = vec![none("(none)")];
-                for n in field.names() {
-                    let color = if kind == PopupKind::Status {
-                        theme::status_color(Some(&n))
-                    } else {
-                        theme::size_color(&n)
-                    };
-                    o.push(PopOpt { name: n.clone(), value: Some(n), color, checked: false });
+                match field {
+                    // a board (Jira): its columns, moved into with transitions
+                    None if kind == PopupKind::Status && !p.columns.is_empty() => {
+                        let o: Vec<PopOpt> = p
+                            .columns
+                            .iter()
+                            .filter(|c| c.name != crate::jira::OFF_BOARD)
+                            .map(|c| PopOpt { name: c.name.clone(), value: Some(c.name.clone()), color: theme::role_color(c.role), checked: false })
+                            .collect();
+                        (title, o, cur)
+                    }
+                    None => {
+                        self.error(format!("Project has no {title} field"));
+                        return;
+                    }
+                    Some(field) => {
+                        let mut o = vec![none("(none)")];
+                        for n in field.names() {
+                            let color = if kind == PopupKind::Status {
+                                theme::status_color(Some(&n))
+                            } else {
+                                theme::size_color(&n)
+                            };
+                            o.push(PopOpt { name: n.clone(), value: Some(n), color, checked: false });
+                        }
+                        (title, o, cur)
+                    }
                 }
-                (title, o, cur)
             }
             PopupKind::Milestone | PopupKind::MilestoneDone => {
                 let done = kind == PopupKind::MilestoneDone;
@@ -4165,12 +4227,16 @@ impl App {
                 KeyCode::Char('m' | 'M' | '<' | '>') if plain => Some("milestone"),
                 KeyCode::Char('t') if plain => Some("labels"),
                 KeyCode::Char('a' | 'A') if plain => Some("assignee"),
+                KeyCode::Char('s' | 'd') if plain && self.focus == Focus::List => Some("status"),
                 _ => None,
             };
             if let Some(field) = field {
                 if let Err(e) = self.may_write(field) {
                     return self.info(e);
                 }
+            } else if k.code == KeyCode::Char('x') && plain && self.focus == Focus::List && self.board_columns() {
+                // on a board, x only explains why it can't (a resolution is needed)
+                return self.resolve(true);
             } else if k.code == KeyCode::Char('n') && plain {
                 if let Err(e) = self.backend.check_write("", "create") {
                     return self.info(e);
@@ -4259,10 +4325,15 @@ impl App {
                     }
                     self.backend.check_write(it.content_id.as_deref().unwrap_or(""), "title")?;
                 }
-                Change::Move { item, .. } | Change::Versions { item, .. } | Change::Labels { item, .. } | Change::Assignee { item, .. } => {
+                Change::Move { item, .. }
+                | Change::Versions { item, .. }
+                | Change::Labels { item, .. }
+                | Change::Assignee { item, .. }
+                | Change::Status { item, .. } => {
                     let it = p.items.iter().find(|i| &i.id == item).ok_or("issue vanished")?;
                     let field = match c {
                         Change::Move { .. } => "rank",
+                        Change::Status { .. } => "status",
                         Change::Versions { .. } => "milestone",
                         Change::Assignee { .. } => "assignee",
                         _ => "labels",
@@ -4584,6 +4655,7 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
     let project_id = p.id.clone();
     let idx_of = |p: &Project, id: &str| p.index_of(id).ok_or_else(|| "item vanished".to_string());
     match c {
+        Change::Status { item, to } if p.status_field.is_none() && !p.columns.is_empty() => set_column(p, item, to),
         Change::Status { item, to } => set_select(p, item, to, true),
         Change::Size { item, to } => set_select(p, item, to, false),
         Change::Milestone { item, to } => {
@@ -4772,6 +4844,22 @@ fn apply_change(p: &mut Project, c: Change) -> Result<Applied, String> {
             )))
         }
     }
+}
+
+/// A board without a status field (Jira): the issue moves into a column; the backend
+/// finds the workflow transition. Closed follows the column's role.
+fn set_column(p: &mut Project, item: String, to: Option<String>) -> Result<Applied, String> {
+    let to = to.ok_or("an issue on a board is always in a column")?;
+    let role = p.columns.iter().find(|c| c.name == to).map(|c| c.role).ok_or_else(|| format!("the board has no column \"{to}\""))?;
+    let i = p.index_of(&item).ok_or("item vanished")?;
+    let it = &mut p.items[i];
+    if it.status.as_deref() == Some(to.as_str()) {
+        return Ok(None);
+    }
+    let cid = it.content_id.clone().ok_or("this item can't move")?;
+    let old = std::mem::replace(&mut it.status, Some(to.clone()));
+    it.closed = role == Role::Closed;
+    Ok(Some((Change::Status { item, to: old }, vec![RemoteOp::Transition { content_id: cid, to }])))
 }
 
 fn set_select(p: &mut Project, item: String, to: Option<String>, status: bool) -> Result<Applied, String> {
@@ -5765,6 +5853,83 @@ mod tests {
         assert_eq!(layout(&a), "<Doing 2> B E <Todo 3> C D A");
         assert!(sent_ops().is_empty());
         assert!(a.message.as_ref().unwrap().0.contains("another status"));
+    }
+
+    /// A board (Jira): `d` moves into the first done column (board order), `s` offers
+    /// the columns, `x` explains why it can't; status writes obey the allowlist.
+    #[test]
+    fn board_status_moves_by_transition() {
+        let (mut a, _rt) = app(&["A", "B", "C"]);
+        let keys = ["PROJ-1", "PROJ-2", "PROJ-3"];
+        let cfg = crate::config::JiraConfig {
+            url: "https://jira.example.com".into(),
+            scope: "project = PROJ".into(),
+            fields: Default::default(),
+            create: Default::default(),
+            board: None,
+            writes: crate::config::JiraWrites {
+                enabled: true,
+                issues: keys[..2].iter().map(|k| k.to_string()).collect(), // not PROJ-3
+                fields: vec!["status".into()],
+                per_minute: 100,
+                ..Default::default()
+            },
+        };
+        let backend = crate::jira::Jira::new(cfg, "t".into());
+        a.read_only = backend.read_only();
+        a.backend = Arc::new(backend);
+        let p = a.project.as_mut().unwrap();
+        p.status_field = None;
+        // display order (sorted) differs from the board's
+        p.columns = vec![
+            Column { name: "Doing".into(), role: Role::Active },
+            Column { name: "Review".into(), role: Role::Done },
+            Column { name: "Shipped".into(), role: Role::Done },
+            Column { name: "Gone".into(), role: Role::Closed },
+        ];
+        p.board_order = ["Doing", "Review", "Shipped", "Gone"].map(String::from).to_vec();
+        for (it, key) in p.items.iter_mut().zip(keys) {
+            it.content_id = Some(key.into());
+            it.key = Some(key.into());
+            it.status = Some("Doing".into());
+        }
+        a.cursors.clear();
+        a.focus = Focus::List;
+        assert_eq!(a.done_column().as_deref(), Some("Review"));
+        sent_ops();
+        let k = |c: char| KeyEvent::from(KeyCode::Char(c));
+        // d: into Review, one transition
+        focus(&mut a, "A");
+        a.on_key(k('d'));
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 1, "{ops:?}");
+        assert!(ops[0].contains("Transition") && ops[0].contains("PROJ-1") && ops[0].contains("Review"), "{ops:?}");
+        let st = |a: &App, id: &str| a.project.as_ref().unwrap().items.iter().find(|i| i.id == id).unwrap().status.clone();
+        assert_eq!(st(&a, "A").as_deref(), Some("Review"));
+        // d again: already done, nothing sent
+        focus(&mut a, "A");
+        a.on_key(k('d'));
+        assert!(sent_ops().is_empty());
+        // undo moves it back (another transition)
+        a.on_key(k('u'));
+        assert_eq!(st(&a, "A").as_deref(), Some("Doing"));
+        assert_eq!(sent_ops().len(), 1);
+        // x: needs a resolution, refused with a message
+        a.on_key(k('x'));
+        assert!(sent_ops().is_empty());
+        assert!(a.message.as_ref().unwrap().0.contains("resolution"), "{:?}", a.message);
+        // s: the board's columns
+        focus(&mut a, "B");
+        a.on_key(k('s'));
+        let names: Vec<String> = a.popup.as_ref().expect("popup").options.iter().map(|o| o.name.clone()).collect();
+        assert_eq!(names, ["Doing", "Review", "Shipped", "Gone"]);
+        a.popup = None;
+        // not allowlisted: refused before anything changes
+        focus(&mut a, "C");
+        a.on_key(k('d'));
+        assert!(sent_ops().is_empty());
+        assert_eq!(st(&a, "C").as_deref(), Some("Doing"));
+        assert!(a.message.as_ref().unwrap().0.contains("PROJ-3"));
     }
 
     /// Jira with rank writes: J/K on allowlisted issues send Move ops; others are refused

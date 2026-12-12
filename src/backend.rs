@@ -163,6 +163,11 @@ pub enum RemoteOp {
         content_id: String,
         to: Option<String>,
     },
+    /// Move an issue into a board column (Jira: a workflow transition).
+    Transition {
+        content_id: String,
+        to: String,
+    },
     /// GraphQL can't close milestones; this goes through REST.
     SetMilestoneOpen {
         repo: String,

@@ -418,6 +418,9 @@ impl Client {
         if let RemoteOp::SetAssignee { .. } = op {
             anyhow::bail!("assigning isn't supported for GitHub yet");
         }
+        if let RemoteOp::Transition { .. } = op {
+            anyhow::bail!("GitHub has no workflow transitions (the Status field is set instead)");
+        }
         if let RemoteOp::SetMilestoneOpen { repo, number, open } = op {
             let state = if *open { "open" } else { "closed" };
             return self
@@ -481,7 +484,7 @@ impl Client {
                 "mutation($id:ID!,$t:String!,$b:String!){updatePullRequest(input:{pullRequestId:$id,title:$t,body:$b}){clientMutationId}}",
                 json!({"id": content_id, "t": title, "b": body}),
             ),
-            RemoteOp::SetMilestoneOpen { .. } | RemoteOp::SetVersions { .. } | RemoteOp::SetAssignee { .. } => unreachable!(),
+            RemoteOp::SetMilestoneOpen { .. } | RemoteOp::SetVersions { .. } | RemoteOp::SetAssignee { .. } | RemoteOp::Transition { .. } => unreachable!(),
             RemoteOp::CreateIssue { .. } => anyhow::bail!("CreateIssue must go through create_issue"),
             RemoteOp::AddComment { content_id, body } => (
                 "mutation($id:ID!,$b:String!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}",

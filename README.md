@@ -234,6 +234,12 @@ Jira's own transitions (the first status of that board column it can reach direc
 otherwise it tells you where the issue landed. At most 3 issues at once. lazyissue never
 deletes issues: one created by mistake has to be closed or deleted in Jira.
 
+With `status` allowed, existing issues move between columns, too: `s` lists the board's
+columns, `d` moves into the first *done* column (board order; else the first *closed* one).
+Each move is one of Jira's own transitions, checked like any write. A transition whose
+screen requires a field (e.g. a resolution) is refused with its name, nothing sent; so is
+`x` (not planned needs a resolution). `u` moves the issue back.
+
 Before sending, lazyissue checks again that the issue is still inside the `scope` and that
 nobody changed it in Jira since it was loaded. It writes the old and new value to a journal
 (`~/.local/share/lazyissue/jira-journal.jsonl`), sends only that change, and reads it back

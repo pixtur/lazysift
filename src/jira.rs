@@ -325,6 +325,25 @@ fn pick_transition(transitions: &Value, ids: Option<&[String]>, section: &str) -
     Some((str_of(&found["id"])?, str_of(&found["to"]["name"]).unwrap_or_default()))
 }
 
+/// Fields a transition requires that have no default (e.g. a resolution on a screen),
+/// by name, from `/transitions?expand=transitions.fields`.
+fn required_fields(transitions: &Value, id: &str) -> Vec<String> {
+    let Some(t) = transitions["transitions"].as_array().and_then(|a| a.iter().find(|t| t["id"].as_str() == Some(id))) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = t["fields"]
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, f)| f["required"].as_bool() == Some(true) && f["hasDefaultValue"].as_bool() != Some(true))
+                .map(|(k, f)| str_of(&f["name"]).unwrap_or_else(|| k.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 /// A new issue, checked and ready to send.
 struct NewIssue {
     project: String,
@@ -973,10 +992,15 @@ impl Jira {
         if in_section(ids.as_deref(), section, &cur_id, &cur_name) {
             return Ok(()); // already there
         }
-        let transitions = self.client.get(&format!("/rest/api/2/issue/{key}/transitions"), &[]).await?;
+        let transitions = self.client.get(&format!("/rest/api/2/issue/{key}/transitions"), &[("expand", "transitions.fields".into())]).await?;
         let Some((tid, to)) = pick_transition(&transitions, ids.as_deref(), section) else {
             bail!("{key}: Jira has no direct way from {cur_name} to {section}; nothing sent");
         };
+        // a screen with required fields (e.g. a resolution): not filled in by lazyissue
+        let required = required_fields(&transitions, &tid);
+        if !required.is_empty() {
+            bail!("{key}: moving to {section} needs {} in Jira, which lazyissue can't fill in yet; nothing sent", required.join(", "));
+        }
         self.writes.fetch_add(1, Ordering::SeqCst);
         let dry = self.cfg.writes.dry_run;
         let request = serde_json::json!({ "method": "POST", "path": format!("/rest/api/2/issue/{key}/transitions"), "body": { "transition": { "id": tid } } });
@@ -1418,7 +1442,8 @@ impl Backend for Jira {
                         | RemoteOp::AddLabels { content_id, .. }
                         | RemoteOp::RemoveLabels { content_id, .. }
                         | RemoteOp::AddComment { content_id, .. }
-                        | RemoteOp::SetAssignee { content_id, .. } => content_id.clone(),
+                        | RemoteOp::SetAssignee { content_id, .. }
+                        | RemoteOp::Transition { content_id, .. } => content_id.clone(),
                         RemoteOp::Move { item_id, .. } => item_id.clone(),
                         _ => String::new(),
                     };
@@ -1442,6 +1467,7 @@ impl Jira {
                 RemoteOp::RemoveLabels { content_id, label_ids } => self.write_list(content_id, ListField::Labels, &[], label_ids).await,
                 RemoteOp::AddComment { content_id, body } => self.write_comment(content_id, body).await,
                 RemoteOp::SetAssignee { content_id, to } => self.write_assignee(content_id, to.as_deref()).await,
+                RemoteOp::Transition { content_id, to } => self.write_transition(content_id, to).await,
                 _ => Err(anyhow!(LIMITED)),
             }
         }
@@ -1664,6 +1690,7 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
             warnings.push(format!("Config: section_order names column \"{name}\", which the board doesn't have"));
         }
     }
+    let board_order: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
     sort_sections(&mut columns, order);
     // Only the priorities in use, in Jira's order: icons depend on the distance to
     // the usual one, and unused levels would skew that.
@@ -1712,6 +1739,7 @@ pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
         viewer: inp.viewer.clone(),
         issue_types: types,
         columns,
+        board_order,
         priorities,
         usual_priority,
         jira: true,
@@ -1761,6 +1789,23 @@ mod tests {
             board,
             writes: Default::default(),
         }
+    }
+
+    /// Required transition fields without a default block a move; optional ones and
+    /// ones with a default don't.
+    #[test]
+    fn transition_required_fields() {
+        let ts = json!({ "transitions": [
+            { "id": "31", "to": { "id": "3", "name": "Closed" }, "fields": {
+                "resolution": { "required": true, "name": "Resolution" },
+                "comment": { "required": false, "name": "Comment" },
+                "assignee": { "required": true, "hasDefaultValue": true, "name": "Assignee" },
+            } },
+            { "id": "21", "to": { "id": "2", "name": "Doing" }, "fields": {} },
+        ] });
+        assert_eq!(required_fields(&ts, "31"), ["Resolution"]);
+        assert!(required_fields(&ts, "21").is_empty());
+        assert!(required_fields(&ts, "99").is_empty());
     }
 
     /// Project 1: a board with five columns, a config that sets roles and an icon,
