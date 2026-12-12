@@ -1,4 +1,4 @@
-# Builds lazysift for Windows, Linux and macOS.
+# Builds lazyissue for Windows, Linux and macOS.
 # - Push a tag like v0.1.0 → binaries are attached to a GitHub Release.
 # - "Run workflow" (Actions tab) → test build; binaries are kept as workflow artifacts.
 name: Release
@@ -21,20 +21,20 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            bin: lazysift.exe
-            asset: lazysift-windows-x86_64.exe
+            bin: lazyissue.exe
+            asset: lazyissue-windows-x86_64.exe
           - os: ubuntu-22.04 # older glibc → runs on more distributions
             target: x86_64-unknown-linux-gnu
-            bin: lazysift
-            asset: lazysift-linux-x86_64
+            bin: lazyissue
+            asset: lazyissue-linux-x86_64
           - os: macos-latest
             target: aarch64-apple-darwin
-            bin: lazysift
-            asset: lazysift-macos-arm64
+            bin: lazyissue
+            asset: lazyissue-macos-arm64
           - os: macos-latest
             target: x86_64-apple-darwin
-            bin: lazysift
-            asset: lazysift-macos-x86_64
+            bin: lazyissue
+            asset: lazyissue-macos-x86_64
             cross: true # built on an Apple Silicon runner, tests can't run
     steps:
       - uses: actions/checkout@v4

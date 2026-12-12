@@ -1,5 +1,5 @@
-//! Configuration file: `.lazysift.toml` (shared, usually committed in the project it
-//! belongs to) and `.lazysift.local.toml` (personal, git-ignored). Both are looked up
+//! Configuration file: `.lazyissue.toml` (shared, usually committed in the project it
+//! belongs to) and `.lazyissue.local.toml` (personal, git-ignored). Both are looked up
 //! from the current folder upwards, like `.git`; the local file overrides the shared one.
 //! Tokens never go into either file.
 
@@ -9,8 +9,11 @@ use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub const SHARED_FILE: &str = ".lazysift.toml";
-pub const LOCAL_FILE: &str = ".lazysift.local.toml";
+pub const SHARED_FILE: &str = ".lazyissue.toml";
+pub const LOCAL_FILE: &str = ".lazyissue.local.toml";
+/// The files' names from the tool's former name (lazysift): still read.
+pub const OLD_SHARED_FILE: &str = ".lazysift.toml";
+pub const OLD_LOCAL_FILE: &str = ".lazysift.local.toml";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +84,7 @@ pub struct JiraConfig {
     /// Base URL, e.g. `https://jira.example.com` (no trailing slash after loading).
     pub url: String,
     /// JQL that defines which issues are loaded and may be edited. Any `ORDER BY` is
-    /// removed when loading: lazysift orders by Rank itself.
+    /// removed when loading: lazyissue orders by Rank itself.
     pub scope: String,
     #[serde(default)]
     pub fields: JiraFields,
@@ -89,12 +92,12 @@ pub struct JiraConfig {
     pub create: JiraCreate,
     /// The team's board: its columns become the status panel, and it names the Rank field.
     pub board: Option<JiraBoard>,
-    /// Writes. Only allowed in `.lazysift.local.toml`; off unless enabled there.
+    /// Writes. Only allowed in `.lazyissue.local.toml`; off unless enabled there.
     #[serde(default)]
     pub writes: JiraWrites,
 }
 
-/// The fields lazysift can write to Jira: the title, the rank (the order), the
+/// The fields lazyissue can write to Jira: the title, the rank (the order), the
 /// milestone (Fix Versions matching the pattern, with their paired versions), labels,
 /// new comments, the assignee, new issues (`create`: the issue allowlist doesn't apply
 /// to them, they have no key yet), and the status (one workflow transition; so far only
@@ -116,7 +119,7 @@ pub struct JiraWrites {
     pub fields: Vec<String>,
     /// Most writes in one session (dry runs count too).
     pub session_limit: usize,
-    /// More writes than this within a minute: lazysift asks before the next one.
+    /// More writes than this within a minute: lazyissue asks before the next one.
     pub per_minute: usize,
 }
 
@@ -160,7 +163,7 @@ pub struct Companion {
     pub set: String,
 }
 
-/// Which Jira fields lazysift's panels use.
+/// Which Jira fields lazyissue's panels use.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JiraFields {
@@ -182,7 +185,7 @@ pub struct JiraCreate {
     pub component: Option<String>,
 }
 
-/// What lazysift should open.
+/// What lazyissue should open.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
     GitHub { org: String, number: i64 },
@@ -202,16 +205,26 @@ pub struct Loaded {
 /// that has either file wins. `Ok(None)` if there is none.
 pub fn find(start: &Path) -> Result<Option<Loaded>> {
     for dir in start.ancestors() {
-        let files: Vec<PathBuf> = [SHARED_FILE, LOCAL_FILE]
+        // each file under its name, else under the former name
+        let files: Vec<PathBuf> = [(SHARED_FILE, OLD_SHARED_FILE), (LOCAL_FILE, OLD_LOCAL_FILE)]
             .iter()
-            .map(|n| dir.join(n))
-            .filter(|p| p.is_file())
+            .filter_map(|(new, old)| [dir.join(new), dir.join(old)].into_iter().find(|p| p.is_file()))
             .collect();
         if !files.is_empty() {
             return load(&files).map(Some);
         }
     }
     Ok(None)
+}
+
+/// The files still under the tool's former name, for a note to rename them.
+pub fn old_names(files: &[PathBuf]) -> Vec<String> {
+    files
+        .iter()
+        .filter_map(|f| f.file_name()?.to_str())
+        .filter(|n| *n == OLD_SHARED_FILE || *n == OLD_LOCAL_FILE)
+        .map(str::to_string)
+        .collect()
 }
 
 /// Read and merge the given files (later ones override earlier ones), then validate.
@@ -222,7 +235,7 @@ fn load(files: &[PathBuf]) -> Result<Loaded> {
         let table: toml::Table = toml::from_str(&text).with_context(|| format!("error in {}", f.display()))?;
         // Writes are personal: a committed file must never switch them on for the team.
         let writes = table.get("jira").and_then(|j| j.get("writes")).is_some();
-        if writes && f.file_name().is_some_and(|n| n == SHARED_FILE) {
+        if writes && f.file_name().is_some_and(|n| n == SHARED_FILE || n == OLD_SHARED_FILE) {
             bail!("{}: [jira.writes] belongs in {LOCAL_FILE} (personal, not committed)", f.display());
         }
         merge(&mut merged, table);
@@ -277,7 +290,7 @@ fn resolve(raw: RawConfig) -> Result<Target> {
             }
             j.scope = strip_order_by(&j.scope);
             if j.scope.is_empty() {
-                bail!("jira.scope is empty: it must limit which issues lazysift loads and edits");
+                bail!("jira.scope is empty: it must limit which issues lazyissue loads and edits");
             }
             if let Some(p) = &j.fields.milestone_pattern {
                 regex::Regex::new(p).with_context(|| "jira.fields.milestone_pattern is not a valid regex")?;
@@ -435,6 +448,28 @@ mod tests {
         for k in ["proj-1", "PROJ", "PROJ-", "PROJ-1/../x", "-1", "PROJ-1a", "PROJ 1"] {
             assert!(!is_issue_key(k), "{k}");
         }
+    }
+
+    /// Config files under the former names (lazysift) are still read and reported;
+    /// the new name wins when both are there.
+    #[test]
+    fn old_file_names_still_read() {
+        let d = std::env::temp_dir().join(format!("ls-oldnames-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join(OLD_SHARED_FILE), "[github]\norg = \"example-org\"\nproject = 2\n").unwrap();
+        let l = find(&d).unwrap().unwrap();
+        assert_eq!(l.target, Target::GitHub { org: "example-org".into(), number: 2 });
+        assert_eq!(old_names(&l.files), vec![OLD_SHARED_FILE.to_string()]);
+        std::fs::write(d.join(SHARED_FILE), "[github]\norg = \"other-org\"\nproject = 5\n").unwrap();
+        let l = find(&d).unwrap().unwrap();
+        assert_eq!(l.target, Target::GitHub { org: "other-org".into(), number: 5 });
+        assert!(old_names(&l.files).is_empty());
+        // writes stay out of the shared file under its old name too
+        std::fs::remove_file(d.join(SHARED_FILE)).unwrap();
+        std::fs::write(d.join(OLD_SHARED_FILE), "[github]\norg = \"o\"\nproject = 1\n[jira.writes]\n").unwrap();
+        assert!(find(&d).is_err());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn parse(text: &str) -> Result<Target> {

@@ -5388,7 +5388,7 @@ mod tests {
 
     /// Remote operations queued so far (drains the queue).
     /// Loads a real Jira scope (read-only: GET requests only) and renders it.
-    /// LS_LIVE_JIRA=<folder with a .lazysift.toml>; the token as for the app.
+    /// LS_LIVE_JIRA=<folder with a .lazyissue.toml>; the token as for the app.
     #[test]
     fn live_jira_load_and_render() {
         let Ok(dir) = std::env::var("LS_LIVE_JIRA") else { return };
@@ -5405,7 +5405,7 @@ mod tests {
             temp_item: "tmp:item:1".into(),
             temp_content: "tmp:content:1".into(),
             repo_id: repo.id.clone(),
-            title: "lazysift preview (never sent)".into(),
+            title: "lazyissue preview (never sent)".into(),
             body: "Some **text**".into(),
             milestone_id,
             issue_type_id,

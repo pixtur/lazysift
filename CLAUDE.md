@@ -1,6 +1,6 @@
-# lazysift: notes for Claude
+# lazyissue: notes for Claude
 
-lazysift is a keyboard-driven terminal UI (Rust, ratatui) for sorting and triaging
+lazyissue is a keyboard-driven terminal UI (Rust, ratatui) for sorting and triaging
 issues, in the spirit of lazygit. It started with GitHub Projects (v2) and is being made
 backend-agnostic so it can also work with Jira. The README is the user manual. Read it
 before changing behavior.
@@ -17,7 +17,7 @@ before changing behavior.
    GitHub setup into code, docs, tests, fixtures, commit messages or the CHANGELOG.
    Use placeholders: `PROJ`, `PROJ-123`, `Frontend`, `Backend`, `jira.example.com`,
    `example-org`. Real API responses never go into the repo unless they have been anonymized.
-3. **Writes to a remote service are dangerous.** lazysift edits shared trackers that
+3. **Writes to a remote service are dangerous.** lazyissue edits shared trackers that
    other people work in. See [Remote writes](#remote-writes).
 4. **Tests never touch the network.** They use fake data built in the test.
 5. User-visible changes get an entry under `## [Unreleased]` in `CHANGELOG.md` and,
@@ -70,8 +70,8 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/wiki.rs` | Jira wiki markup → markdown for the detail panel (`to_markdown`), markdown → wiki for comments (`to_wiki`) |
 | `src/people.rs` | Initials for the assignee column (`Last, First (…)`, clashes, aliases) |
 | `src/model.rs` | Data types: `Project`, `Item`, `SelectField`, `Milestone`, separators, UI state |
-| `src/cache.rs` | Files in `~/.cache/lazysift/` (project cache, separators, UI state) |
-| `src/config.rs` | `.lazysift.toml` / `.lazysift.local.toml`: upward lookup, merge, strict validation, `Target` |
+| `src/cache.rs` | Files in `~/.cache/lazyissue/` (project cache, separators, UI state) |
+| `src/config.rs` | `.lazyissue.toml` / `.lazyissue.local.toml`: upward lookup, merge, strict validation, `Target` |
 | `src/theme.rs` | Colors (Catppuccin Mocha) and icons |
 
 Data flow for an edit:
@@ -89,7 +89,7 @@ Larger features have a plan in `agentic/plans/`: decisions with reasons, stages 
 checkboxes, open questions. Read the plan before working on its feature. Update it as
 stages are finished or decisions change. Small changes need no plan.
 
-Ideas and the backlog live in the GitHub issues of this repository (sorted with lazysift
+Ideas and the backlog live in the GitHub issues of this repository (sorted with lazyissue
 itself, project `pixtur/1`). Plans link to them instead of keeping their own lists.
 
 - `agentic/plans/backend-agnostic-jira.md`: config file, `Backend` trait, Jira support.

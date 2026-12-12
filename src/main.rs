@@ -32,22 +32,22 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    // Former name: move ~/.cache/git-projector → ~/.cache/lazysift once.
+    // Former name: move ~/.cache/git-projector → ~/.cache/lazyissue once.
     cache::migrate();
     if args.iter().any(|a| a == "-V" || a == "--version") {
-        println!("lazysift {VERSION}");
+        println!("lazyissue {VERSION}");
         return Ok(());
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!("lazysift {VERSION}");
-        println!("usage: lazysift                         (config file; without one: pick or create a project)");
-        println!("       lazysift OWNER PROJECT_NUMBER     (a GitHub user or organization and project)");
-        println!("       lazysift OWNER                    (pick or create one of OWNER's projects)");
-        println!("       lazysift --init                   (pick or create a project, save it in a config file)");
-        println!("       lazysift --show-config            (print the config file in use and exit)");
+        println!("lazyissue {VERSION}");
+        println!("usage: lazyissue                         (config file; without one: pick or create a project)");
+        println!("       lazyissue OWNER PROJECT_NUMBER     (a GitHub user or organization and project)");
+        println!("       lazyissue OWNER                    (pick or create one of OWNER's projects)");
+        println!("       lazyissue --init                   (pick or create a project, save it in a config file)");
+        println!("       lazyissue --show-config            (print the config file in use and exit)");
         println!("config: {} and {} in this folder or above", config::SHARED_FILE, config::LOCAL_FILE);
         println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
-        println!("       Jira: $JIRA_TOKEN or ~/.config/lazysift/jira-token (personal access token)");
+        println!("       Jira: $JIRA_TOKEN or ~/.config/lazyissue/jira-token (personal access token)");
         println!("GP_NO_ICONS=1 disables Nerd Font icons");
         return Ok(());
     }
@@ -58,6 +58,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let init = args.iter().any(|a| a == "--init");
+    let old_names = loaded.as_ref().map(|l| config::old_names(&l.files)).unwrap_or_default();
     let number = match positional.get(1) {
         Some(n) => Some(n.parse::<i64>().map_err(|_| anyhow::anyhow!("not a project number: {n}"))?),
         None => None,
@@ -98,6 +99,12 @@ fn main() -> Result<()> {
     let cache_key = backend.cache_key();
     let mut app = App::new(backend, display, rt.handle().clone(), msg_tx, op_tx);
     app.sync_stopped = sync_stopped;
+    if !old_names.is_empty() {
+        app.info(format!(
+            "lazysift is now lazyissue: rename {} (the old names still work)",
+            old_names.iter().map(|n| format!("{n} → {}", n.replace(".lazysift", ".lazyissue"))).collect::<Vec<_>>().join(", ")
+        ));
+    }
     app.reload();
 
     let mut terminal = init_terminal();
@@ -119,10 +126,10 @@ fn main() -> Result<()> {
             .create(true)
             .append(true)
             .open(&path)
-            .and_then(|mut f| std::io::Write::write_fmt(&mut f, format_args!("--- lazysift {} crashed (unix time {secs})\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"))));
+            .and_then(|mut f| std::io::Write::write_fmt(&mut f, format_args!("--- lazyissue {} crashed (unix time {secs})\n{info}\n{bt}\n", env!("CARGO_PKG_VERSION"))));
         if ui {
             prev_hook(info);
-            eprintln!("\nlazysift crashed. Details: {}", path.display());
+            eprintln!("\nlazyissue crashed. Details: {}", path.display());
         }
     }));
     let res = run(&mut terminal, &mut app, &mut msg_rx);
@@ -134,7 +141,7 @@ fn main() -> Result<()> {
     res
 }
 
-/// `--show-config`: what lazysift would open, without connecting anywhere.
+/// `--show-config`: what lazyissue would open, without connecting anywhere.
 fn show_config(loaded: Option<&config::Loaded>) {
     let Some(l) = loaded else {
         println!(
@@ -156,7 +163,8 @@ fn show_config(loaded: Option<&config::Loaded>) {
     match &l.target {
         config::Target::GitHub { org, number } => {
             println!("backend:   github");
-            println!("project:   https://github.com/orgs/{org}/projects/{number}");
+            // offline: whether the owner is a user or an organization (URL) is unknown here
+            println!("project:   {org}, number {number}");
         }
         config::Target::Jira(j) => {
             let opt = |v: &Option<String>| v.clone().unwrap_or_else(|| "-".into());
@@ -216,7 +224,7 @@ fn run(terminal: &mut DefaultTerminal, app: &mut App, rx: &mut UnboundedReceiver
         }
         if std::mem::take(&mut app.compose_external) {
             let text = app.input_text().unwrap_or_default();
-            match run_editor(terminal, "lazysift-text.md", &text)? {
+            match run_editor(terminal, "lazyissue-text.md", &text)? {
                 Ok(t) => app.set_input_text(&t),
                 Err(e) => app.error(e),
             }
@@ -233,7 +241,7 @@ fn edit_external(terminal: &mut DefaultTerminal, app: &mut App, id: &str) -> Res
         return Ok(());
     };
     let original = format!("{}\n\n{}\n", it.title, it.body.replace("\r\n", "\n"));
-    let name = format!("lazysift-{}.md", it.number.unwrap_or(0));
+    let name = format!("lazyissue-{}.md", it.number.unwrap_or(0));
     match run_editor(terminal, &name, &original)? {
         Ok(edited) => app.finish_edit(id, &original, &edited),
         Err(e) => app.error(e),

@@ -1,14 +1,21 @@
 # Changelog
 
-All notable changes to lazysift. The format follows
+All notable changes to lazyissue. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Renamed from lazysift to lazyissue** (binary, config files, folders). Config files under
+  the old names (`.lazysift.toml`, `.lazysift.local.toml`) are still read, with a note to
+  rename them. The cache, data and config folders (journal, crash log, Jira token) move
+  to `lazyissue` on first start.
+
 ### Added
 
-- Config file: `.lazysift.toml` (shared) and `.lazysift.local.toml` (personal), found in the
+- Config file: `.lazyissue.toml` (shared) and `.lazyissue.local.toml` (personal), found in the
   current folder or above. Selects the project, so no arguments are needed.
   `--show-config` prints what was found.
 - **Jira (read-only):** a `[jira]` config shows a Jira Data Center project: issues of a JQL
@@ -57,12 +64,12 @@ All notable changes to lazysift. The format follows
   `Shift+Tab` turns a description line into an item.
 - Sidebar: labels no issue uses (e.g. a new repository's defaults) are named apart in the
   "show …" line ("show 10 unused…") instead of being counted as more.
-- First start: without a config file and without arguments, lazysift asks in the terminal:
+- First start: without a config file and without arguments, lazyissue asks in the terminal:
   it reads the repository's GitHub remote, checks the token's `project` scope, lists the
   repository's and the owner's projects, offers to create one (title, private or public,
-  confirmed; linked to the repository), and saves the choice in `.lazysift.toml` or
-  `.lazysift.local.toml` (never overwriting a file). `lazysift --init` asks again,
-  `lazysift OWNER` lists that owner's projects. The built-in default project is gone.
+  confirmed; linked to the repository), and saves the choice in `.lazyissue.toml` or
+  `.lazyissue.local.toml` (never overwriting a file). `lazyissue --init` asks again,
+  `lazyissue OWNER` lists that owner's projects. The built-in default project is gone.
   On a terminal, keys are bold and questions colored (`NO_COLOR` turns it off).
 - GitHub: projects owned by a user work, not only organization projects.
 - GitHub: the repositories linked to a project count as known repositories, so `n` works
@@ -93,7 +100,7 @@ All notable changes to lazysift. The format follows
 - Footer: the key hints no longer run under the write status, which now only says
   `writes LIVE` or `writes · dry run` (the hints show which writes are on).
 - Jira: new issues land in the section they were created in: with `status` on the write
-  allowlist, lazysift moves them there with one workflow transition (Jira starts them in
+  allowlist, lazyissue moves them there with one workflow transition (Jira starts them in
   the workflow's first status); otherwise the message says where they landed. The
   placeholder is replaced by the issue as Jira has it.
 - Jira: **creating issues** (`n`, `fields = ["create"]`). Type, component, milestone and
@@ -123,7 +130,7 @@ All notable changes to lazysift. The format follows
 - A selected row under the cursor is brighter than other selected rows (it used to lose
   its tint).
 - A crash restores the terminal, prints the message and logs it with a backtrace to
-  `~/.local/share/lazysift/crash.log`.
+  `~/.local/share/lazyissue/crash.log`.
 - Jira footer: a small spinner while the live refresh runs, instead of "loaded 4m ago"
   (the list is current anyway).
 - Jira: `issues = ["*"]` in `[jira.writes]` allows every issue inside the scope (each
@@ -132,7 +139,7 @@ All notable changes to lazysift. The format follows
   with the same guards as titles; an action on more than three issues asks first; undo
   works for moves and renames. In status sections, issues move only inside their section.
 - Jira: changing the **title** of allowlisted issues (`r`), off by default and only
-  possible from `.lazysift.local.toml` (`[jira.writes]`). Dry run by default; checks scope
+  possible from `.lazyissue.local.toml` (`[jira.writes]`). Dry run by default; checks scope
   and remote changes before sending, keeps a journal, sends only the title and verifies it;
   session limit and a per-minute limit that asks. Every other edit stays refused.
 - Jira: with Status *All*, the list is split into foldable sections, one per board column

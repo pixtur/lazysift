@@ -1,10 +1,10 @@
-# Plan: backend-agnostic lazysift, with Jira as the second backend
+# Plan: backend-agnostic lazyissue, with Jira as the second backend
 
 Status: **Stage 0 done**, accepted · **Stage 1 done** (title writes, tested live) · **Stage 2 done** (rank, tested live) · **Stage 3 built** (milestone + paired version, labels) · next: the user tests it, then Stage 4 · last updated 2026-12-11
 
 ## Goal
 
-Use lazysift with Jira as well as GitHub Projects. The first target is a self-hosted Jira
+Use lazyissue with Jira as well as GitHub Projects. The first target is a self-hosted Jira
 Data Center with a very large instance (100k+ issues). Only a small scope of it (a few
 hundred to a few thousand issues, one project, a few issue types and components)
 matters to the user. Board ranking (manual order) is the most important feature.
@@ -14,20 +14,20 @@ the git-ignored `CLAUDE.local.md`. This plan and everything in the repo use plac
 (`PROJ`, `Frontend`, `jira.example.com`). See rule 2 in `CLAUDE.md`.
 
 Open ideas and next steps live in the project's GitHub issues
-(<https://github.com/pixtur/lazysift/issues>); this plan keeps the decisions and what
-was built. Jira items there: [#11](https://github.com/pixtur/lazysift/issues/11), [#12](https://github.com/pixtur/lazysift/issues/12), [#13](https://github.com/pixtur/lazysift/issues/13), Sprint as
-milestone [#20](https://github.com/pixtur/lazysift/issues/20), label colors [#21](https://github.com/pixtur/lazysift/issues/21), Jira Cloud [#19](https://github.com/pixtur/lazysift/issues/19), links
-[#4](https://github.com/pixtur/lazysift/issues/4).
+(<https://github.com/pixtur/lazyissue/issues>); this plan keeps the decisions and what
+was built. Jira items there: [#11](https://github.com/pixtur/lazyissue/issues/11), [#12](https://github.com/pixtur/lazyissue/issues/12), [#13](https://github.com/pixtur/lazyissue/issues/13), Sprint as
+milestone [#20](https://github.com/pixtur/lazyissue/issues/20), label colors [#21](https://github.com/pixtur/lazyissue/issues/21), Jira Cloud [#19](https://github.com/pixtur/lazyissue/issues/19), links
+[#4](https://github.com/pixtur/lazyissue/issues/4).
 
 ## Decisions
 
 | Topic | Decision | Why |
 |---|---|---|
-| Configuration | `.lazysift.toml` (committed in the user's own project) plus `.lazysift.local.toml` (personal, git-ignored). Both are found by searching upward from the current folder. | Settings are shared with the team. Personal overrides and switches like `writes.enabled` stay private. |
-| Tokens | Never in a config file. Jira: env `JIRA_TOKEN`, otherwise `~/.config/lazysift/jira-token`. GitHub: unchanged. | Config files get committed. |
-| No config file | lazysift behaves exactly as today (GitHub, `ORG NUMBER` arguments). | No breaking change for existing users. |
-| Scope | One JQL query. It defines what is loaded **and** what may be edited. lazysift appends its own `ORDER BY Rank` (an `ORDER BY` in the config is removed). | Keeps lazysift away from the rest of a huge instance. |
-| Loaded fields | Only the fields lazysift uses (search parameter `fields=`). | Large instances have many custom fields. |
+| Configuration | `.lazyissue.toml` (committed in the user's own project) plus `.lazyissue.local.toml` (personal, git-ignored). Both are found by searching upward from the current folder. | Settings are shared with the team. Personal overrides and switches like `writes.enabled` stay private. |
+| Tokens | Never in a config file. Jira: env `JIRA_TOKEN`, otherwise `~/.config/lazyissue/jira-token`. GitHub: unchanged. | Config files get committed. |
+| No config file | lazyissue behaves exactly as today (GitHub, `ORG NUMBER` arguments). | No breaking change for existing users. |
+| Scope | One JQL query. It defines what is loaded **and** what may be edited. lazyissue appends its own `ORDER BY Rank` (an `ORDER BY` in the config is removed). | Keeps lazyissue away from the rest of a huge instance. |
+| Loaded fields | Only the fields lazyissue uses (search parameter `fields=`). | Large instances have many custom fields. |
 | Jira flavour | Data Center first: REST API v2, Bearer personal access token, text in wiki markup. Cloud (basic auth, ADF text) later, if needed. | That's the installation the work is for. |
 | Order | Jira **Rank**, via `PUT /rest/agile/1.0/issue/rank` with `rankAfterIssue` / `rankBeforeIssue`. | Same "place after X" operation as GitHub's project order. |
 | Milestone panel | Configurable field. Default for Jira: **Fix Version** (released = closed). Sprint can come later. An optional regex (`milestone_pattern`) limits which versions the panel shows. Other versions appear only in the detail panel. | The first target uses Fix Versions, with two naming schemes for the same cycle (release and planning increment). Other projects use sprints. |
@@ -40,7 +40,7 @@ milestone [#20](https://github.com/pixtur/lazysift/issues/20), label colors [#21
 | List columns | Configurable list: `[list] columns = ["status", "type", "priority", "key", "title", "assignee", "labels"]`. The default per backend matches today's GitHub list. | Teams care about different fields. |
 | Size | Not shown for Jira unless `fields.size` is set. | Estimates are often not maintained. |
 | Priority | An icon by Jira's priority order: the highest ones stand out (`‼`, `↑`), the middle one stays blank, the lowest are dimmed (`↓`). Optional icon per priority name in the config. | Most issues are "medium", and an icon on each would be noise. |
-| Assignee | Colored initials, like lazygit authors, without an arrow. Handles `Last, First (…)` display names. On a clash, a third letter (`MaZ` / `MiZ`). The color is derived from the initials, so two accounts of one person share it. Optional `[people]` alias table (usually in `.lazysift.local.toml`). | Company Jiras often have several accounts per person and similar names. |
+| Assignee | Colored initials, like lazygit authors, without an arrow. Handles `Last, First (…)` display names. On a clash, a third letter (`MaZ` / `MiZ`). The color is derived from the initials, so two accounts of one person share it. Optional `[people]` alias table (usually in `.lazyissue.local.toml`). | Company Jiras often have several accounts per person and similar names. |
 | Labels | One muted color for all labels. Later: highlight a configured few. | Jira labels have no colors, and there can be 100+. |
 | Icons | Unicode shapes and Nerd Font glyphs in subdued colors, never emoji. ASCII fallback with `GP_NO_ICONS=1`. | Emoji are double width and loud. |
 | Issue keys | When every issue in scope is from one project, the list shows only the number. The full key appears in the detail panel and when copying. | Saves width. |
@@ -49,7 +49,7 @@ milestone [#20](https://github.com/pixtur/lazysift/issues/20), label colors [#21
 ## General code, specific config
 
 Rule 6 in `CLAUDE.md`. Everything specific to one installation (column names, version
-schemes, people, colors per column) lives in that project's `.lazysift.toml`. lazysift
+schemes, people, colors per column) lives in that project's `.lazyissue.toml`. lazyissue
 contains only the mechanisms (roles, regex filter, regex rewrite, alias table) and
 defaults derived from Jira's metadata. Example with made-up names:
 
@@ -120,7 +120,7 @@ Notes from Stage 0:
 - `milestone` is the highest version matching `milestone_pattern`. An issue with two
   matching versions is filtered under the higher one only ("matches any" is not built).
 - Comments are not counted while loading (too heavy); they load when an issue is focused.
-- Live check: `LS_LIVE_JIRA=<folder with .lazysift.toml> cargo test --release live_jira -- --nocapture`.
+- Live check: `LS_LIVE_JIRA=<folder with .lazyissue.toml> cargo test --release live_jira -- --nocapture`.
   First target: ~900 issues in ~1.3 s, rustls TLS works.
 - `companion` is used by Stage 3 (milestone writes).
 
@@ -140,11 +140,11 @@ Accepted by the user on 2026-12-11. The open items moved to GitHub issues (2026-
       (per row, panel, headers; `[jira.board.icons]`) were dropped with the sections:
       the headers name the column, so the icons were noise. Moving issues across sections (= a status change) comes with Stage 5;
       until then, moves inside sections only once ranking (Stage 2) exists.
-- [ ] Searching comments on demand: [#14](https://github.com/pixtur/lazysift/issues/14).
+- [ ] Searching comments on demand: [#14](https://github.com/pixtur/lazyissue/issues/14).
 - [x] Detail panel: wrapped lines of list items (`1.`, `•`) continue indented under the
       item's text, not at the left margin (hanging indent).
-- [ ] Wiki → markdown, `{*}` shows as `{**}`: [#15](https://github.com/pixtur/lazysift/issues/15).
-- [ ] Image previews or a key for attachments: [#16](https://github.com/pixtur/lazysift/issues/16).
+- [ ] Wiki → markdown, `{*}` shows as `{**}`: [#15](https://github.com/pixtur/lazyissue/issues/15).
+- [ ] Image previews or a key for attachments: [#16](https://github.com/pixtur/lazyissue/issues/16).
 
 ### Incremental refresh (read-only, done 2026-12-11)
 
@@ -173,13 +173,13 @@ Accepted by the user on 2026-12-11. The open items moved to GitHub issues (2026-
 
 ### Stage 1: the first write, the title of one allowlisted issue
 
-- [x] Write guards: `[jira.writes]` (only in `.lazysift.local.toml`, an error in the shared
+- [x] Write guards: `[jira.writes]` (only in `.lazyissue.local.toml`, an error in the shared
       file): `enabled` (off), `dry_run` (on), allowlists `issues` and `fields` (only
       `title`), `session_limit` (5), `per_minute` (3, then the app asks y/n).
       The app allows only `r` on an allowlisted issue (checked before the local change)
       and refuses description changes. The backend checks again, then: loaded in this
       session, description unchanged, scope query `key = X AND (scope)`, `updated` and
-      title unchanged, journal (`~/.local/share/lazysift/jira-journal.jsonl`, fsync)
+      title unchanged, journal (`~/.local/share/lazyissue/jira-journal.jsonl`, fsync)
       before sending, dry run stops there.
 - [x] The sync worker (`app::sync_worker`, all backends) stops at the first error: later
       ops get `NOT_SENT` until a reload clears the flag.
@@ -214,7 +214,7 @@ Accepted by the user on 2026-12-11. The open items moved to GitHub issues (2026-
 - [x] `m` / `M` / `<` / `>` replace only versions matching `milestone_pattern`, and their
       paired versions (`companion`); the new milestone's pair is added; other versions stay
       (`jira::versions_after`, pure, tested with two made-up schemes). A version missing in
-      Jira refuses the change (lazysift never creates versions). The detail panel shows
+      Jira refuses the change (lazyissue never creates versions). The detail panel shows
       the paired version under *Versions*; the confirmation (over 3 issues) names them.
 - [x] The app turns a `Milestone` change into `Versions { milestone, to: full list }`
       (`Backend::versions_after`), so undo restores the exact list. `RemoteOp::SetVersions`
@@ -305,14 +305,14 @@ first status, often in a backlog column, so it left the section it was created i
       a load, and replaces the placeholder; the message names the section it landed in.
 - [x] Live read-only check: the transitions into the active columns exist (Backlog →
       To Do among them).
-- [ ] `d` / `x` and the status panel for existing issues: [#11](https://github.com/pixtur/lazysift/issues/11). Load transitions
+- [ ] `d` / `x` and the status panel for existing issues: [#11](https://github.com/pixtur/lazyissue/issues/11). Load transitions
       per issue (`/transitions`); never guess a transition id.
 - [ ] Transitions that need a screen or a required field (e.g. resolution): today they
-      fail with Jira's message; first refuse with a clear one: [#12](https://github.com/pixtur/lazysift/issues/12).
+      fail with Jira's message; first refuse with a clear one: [#12](https://github.com/pixtur/lazyissue/issues/12).
 
 ### Stage 6: descriptions (markdown → wiki markup)
 
-[#13](https://github.com/pixtur/lazysift/issues/13).
+[#13](https://github.com/pixtur/lazyissue/issues/13).
 
 ## Learned from the first target (read-only checks)
 

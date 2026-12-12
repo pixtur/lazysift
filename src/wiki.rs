@@ -1,7 +1,7 @@
-//! Jira wiki markup (Data Center / Server) ↔ the markdown subset lazysift renders.
-//! `to_markdown` for showing issues; `to_wiki` for comments lazysift sends.
+//! Jira wiki markup (Data Center / Server) ↔ the markdown subset lazyissue renders.
+//! `to_markdown` for showing issues; `to_wiki` for comments lazyissue sends.
 
-/// Convert markdown (as typed in lazysift's comment box) to Jira wiki markup: headings,
+/// Convert markdown (as typed in lazyissue's comment box) to Jira wiki markup: headings,
 /// lists, quotes, code, tables, bold / italic / strikethrough, inline code, links,
 /// mentions. Anything else stays as typed.
 pub fn to_wiki(md: &str) -> String {
@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(wiki("Größe **fett** — ok"), "Größe *fett* — ok");
     }
 
-    /// What lazysift sends comes back the same when the comment is shown again.
+    /// What lazyissue sends comes back the same when the comment is shown again.
     #[test]
     fn comment_round_trip() {
         for m in [

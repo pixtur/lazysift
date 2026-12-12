@@ -289,7 +289,7 @@ pub fn run(dir: &Path, owner: Option<String>) -> Result<Option<Target>> {
     let mut dlg = Dialog { input: stdin.lock(), out: std::io::stdout(), color };
     let (remote, root) = git_info(dir);
     let repo = remote.as_deref().and_then(parse_remote);
-    let head = format!("{} {}", dlg.paint("lazysift", Look::Strong), dlg.paint(crate::VERSION, Look::Dim));
+    let head = format!("{} {}", dlg.paint("lazyissue", Look::Strong), dlg.paint(crate::VERSION, Look::Dim));
     dlg.say(&format!("{head}: no config file ({SHARED_FILE} or {LOCAL_FILE}) here or above.\n"))?;
     let (owner, repo_name) = match (owner, &repo) {
         (Some(o), Some((ro, r))) if o.eq_ignore_ascii_case(ro) => (o, Some(r.clone())),

@@ -1,12 +1,12 @@
-# lazysift
+# lazyissue
 
 A fast, keyboard-driven terminal UI for **GitHub Projects (v2)**, in the spirit of
 lazygit. Built for triaging and ordering the [TiXL road map](https://github.com/orgs/tixl3d/projects/3),
 but it works with any organization project.
 
-*An independent project, inspired by [lazygit](https://github.com/jesseduffield/lazygit) (not affiliated). Formerly called git-projector.*
+*An independent project, inspired by [lazygit](https://github.com/jesseduffield/lazygit) (not affiliated). Formerly called lazysift, before that git-projector.*
 
-![lazysift: milestone, status, state and label filters on the left, the ordered issue list with named groups in the middle, issue details on the right](docs/screenshot-main.png)
+![lazyissue: milestone, status, state and label filters on the left, the ordered issue list with named groups in the middle, issue details on the right](docs/screenshot-main.png)
 
 Every edit appears instantly and is synced to GitHub in the background. Undo is
 always one key away.
@@ -41,14 +41,14 @@ always one key away.
 ### Download
 
 Ready-made binaries for **Windows**, **Linux** and **macOS** are on the
-[Releases page](https://github.com/pixtur/lazysift/releases). Each is a single file
+[Releases page](https://github.com/pixtur/lazyissue/releases). Each is a single file
 with no installation and no dependencies. Run it in a terminal (on Windows: *Windows Terminal*).
 
-- **Windows:** `lazysift-windows-x86_64.exe`. SmartScreen may warn about an unknown
+- **Windows:** `lazyissue-windows-x86_64.exe`. SmartScreen may warn about an unknown
   publisher (the file isn't code-signed): *More info → Run anyway*.
-- **macOS:** `chmod +x lazysift-macos-*`, then on first start allow it in
+- **macOS:** `chmod +x lazyissue-macos-*`, then on first start allow it in
   *System Settings → Privacy & Security* (it isn't notarized).
-- **Linux:** `chmod +x lazysift-linux-x86_64`.
+- **Linux:** `chmod +x lazyissue-linux-x86_64`.
 
 You also need a GitHub token (see [Authentication](#authentication)). The easiest way is the
 [GitHub CLI](https://cli.github.com/) with `gh auth login`.
@@ -59,8 +59,8 @@ Requires a Rust toolchain (edition 2024).
 
 ```sh
 cargo build --release
-./target/release/lazysift                # config file, or pick / create a project
-./target/release/lazysift OWNER NUMBER   # a user's or organization's project
+./target/release/lazyissue                # config file, or pick / create a project
+./target/release/lazyissue OWNER NUMBER   # a user's or organization's project
 ```
 
 `OWNER` and `NUMBER` come from the project URL: `https://github.com/orgs/OWNER/projects/NUMBER`
@@ -68,7 +68,7 @@ or `https://github.com/users/OWNER/projects/NUMBER`.
 
 ### First start
 
-Without a [config file](#config-file) and without arguments, lazysift asks before it
+Without a [config file](#config-file) and without arguments, lazyissue asks before it
 starts, in plain terminal questions:
 
 1. It reads the repository's `origin` remote (GitHub only); without one it asks for the
@@ -78,11 +78,11 @@ starts, in plain terminal questions:
    projects. Pick one by number, or `n` to **create a new project**: title (default: the
    repository name), private or public (default private), and a final yes. A new project
    is linked to the repository.
-4. It asks where to save the choice: `.lazysift.toml` (shared, commit it) or
-   `.lazysift.local.toml` (only this machine), in the repository root. An existing file is
-   never overwritten; lazysift prints the lines to add instead.
+4. It asks where to save the choice: `.lazyissue.toml` (shared, commit it) or
+   `.lazyissue.local.toml` (only this machine), in the repository root. An existing file is
+   never overwritten; lazyissue prints the lines to add instead.
 
-`lazysift --init` runs these questions again; `lazysift OWNER` asks only for one of that
+`lazyissue --init` runs these questions again; `lazyissue OWNER` asks only for one of that
 owner's projects.
 
 To have it on your `PATH`: `cargo install --path .`
@@ -106,21 +106,21 @@ repositories involved.
 
 ## Jira (read-only)
 
-lazysift can show a Jira **Data Center / Server** project. For now it is **read-only**:
+lazyissue can show a Jira **Data Center / Server** project. For now it is **read-only**:
 it sends only read requests, and every key that would change something says so instead.
 The exceptions are listed in [Writing to Jira](#writing-to-jira); you switch them on per issue and field.
 You can browse, filter, search, select, copy, open issues in the browser and use local
 [groups](#groups-local-separators).
 
 **Token.** In Jira, open your profile → *Personal Access Tokens* → *Create token*. Store it
-in `~/.config/lazysift/jira-token` (readable only by you), or set `$JIRA_TOKEN`:
+in `~/.config/lazyissue/jira-token` (readable only by you), or set `$JIRA_TOKEN`:
 
 ```sh
-read -rs T && printf %s "$T" > ~/.config/lazysift/jira-token && chmod 600 ~/.config/lazysift/jira-token
+read -rs T && printf %s "$T" > ~/.config/lazyissue/jira-token && chmod 600 ~/.config/lazyissue/jira-token
 ```
 
-**Config.** A `.lazysift.toml` in your project folder selects what to load. The `scope` is a
-JQL query, and lazysift never touches anything outside it:
+**Config.** A `.lazyissue.toml` in your project folder selects what to load. The `scope` is a
+JQL query, and lazyissue never touches anything outside it:
 
 ```toml
 [jira]
@@ -155,7 +155,7 @@ Bug = "󰃤"
   Without a board, the panel lists the statuses, and Jira's *Done* category counts as closed.
 - **Status sections:** with Status *All*, the list is split into one section per column, in
   the same order, each in rank order. `Space` / `Enter` or a click on a header folds and
-  unfolds it (muted and closed sections start folded; lazysift remembers your choice). While
+  unfolds it (muted and closed sections start folded; lazyissue remembers your choice). While
   searching, every section is open. Separators show inside the section of their issue.
 - **Milestones** are Fix Versions (released ones are dimmed). With `milestone_pattern`, only
   matching versions appear in the panel; the detail panel lists all of them. With
@@ -163,24 +163,24 @@ Bug = "󰃤"
 - **Priority:** the most common priority shows no symbol, higher ones `↑` / `‼`, lower ones `↓`.
 - **Assignee:** initials, colored per person, like authors in lazygit. Names like
   `Doe, Jane (ACME)` work, and two people with the same initials get `MaZ` / `MiZ`. Override
-  them in `.lazysift.local.toml`:
+  them in `.lazyissue.local.toml`:
 
   ```toml
   [people]
   "Doe, Jane (ACME)" = "JD"
   ```
 
-- `lazysift --show-config` prints what the config selects, without connecting.
+- `lazyissue --show-config` prints what the config selects, without connecting.
 
 List columns: `state`, `type`, `priority`, `key`, `title`, `assignee`, `labels`,
 `statusname`, `size`, `milestone`. `[list]` and `[people]` work for GitHub, too.
 
 ### Writing to Jira
 
-Opt-in. lazysift can change the **title**, the **rank** (the order), the **milestone**
+Opt-in. lazyissue can change the **title**, the **rank** (the order), the **milestone**
 (Fix Version), the **labels** and the **assignee** of issues you list by key, add
 **comments** to them, and **create** issues, and nothing else. It is off by default and can only be switched on in
-your personal `.lazysift.local.toml` (in `.lazysift.toml` it is an error, so a committed
+your personal `.lazyissue.local.toml` (in `.lazyissue.toml` it is an error, so a committed
 file never turns it on for the team):
 
 ```toml
@@ -190,7 +190,7 @@ issues  = ["PROJ-123"]   # allowlist: only these issues ("*": every issue in the
 fields  = ["title", "rank", "milestone", "labels", "comments", "assignee", "create", "status"]   # allowlist: what may change
 dry_run = true           # default: check and log, but don't send
 # session_limit = 5      # at most this many writes per session
-# per_minute = 3         # more than this per minute: lazysift asks (y/n)
+# per_minute = 3         # more than this per minute: lazyissue asks (y/n)
 ```
 
 Then `r` renames an allowlisted issue, and the move keys (`J`/`K`, `Ctrl+J`/`K`, group
@@ -203,16 +203,16 @@ than three issues asks first and names them.
 `m` / `M` / `<` / `>` set the milestone. Only Fix Versions that match `milestone_pattern`
 are replaced, together with their paired versions (`companion`); other versions stay. The
 new milestone's paired version is added, too: `2026.REL07.1` + `R26.07` becomes
-`2026.REL08.1` + `R26.08`. lazysift never creates versions: if one of the two doesn't exist
+`2026.REL08.1` + `R26.08`. lazyissue never creates versions: if one of the two doesn't exist
 in Jira, nothing changes. `t` adds and removes labels (existing ones). Both send only the
 values to add and remove, so values someone else set meanwhile stay.
 
-`c` adds a comment to the issue under the cursor. You type markdown; lazysift sends it
+`c` adds a comment to the issue under the cursor. You type markdown; lazyissue sends it
 as Jira wiki markup (bold, italic, code, lists, links, tables, `@name` mentions) and reads
-it back to verify. A comment can't be undone in lazysift (it is never deleted).
+it back to verify. A comment can't be undone in lazyissue (it is never deleted).
 
 `a` assigns the selected issues (popup: nobody, you, then everyone assigned in the
-project); `A` assigns them to you, or unassigns them if they are yours already. lazysift
+project); `A` assigns them to you, or unassigns them if they are yours already. lazyissue
 knows people from the scope (assignees, reporters); a name two people share is refused.
 
 `n` creates an issue below the cursor (with `create` on the field list; the issue list
@@ -225,22 +225,22 @@ doesn't apply, a new issue has no key yet). It gets:
 - the milestone (with its paired version) and the label of the active filters, you as
   reporter, the description as wiki markup.
 
-lazysift asks Jira's create screen first and refuses (nothing sent) when a required
+lazyissue asks Jira's create screen first and refuses (nothing sent) when a required
 field would be missing. Afterwards it checks that the issue is inside the scope and ranks
 it below the cursor (if `rank` is allowed). Jira gives a new issue its workflow's
 starting status, which may sit in another section (e.g. a backlog column). With
-`status` allowed, lazysift then moves it into the section it was created in, with one of
+`status` allowed, lazyissue then moves it into the section it was created in, with one of
 Jira's own transitions (the first status of that board column it can reach directly);
-otherwise it tells you where the issue landed. At most 3 issues at once. lazysift never
+otherwise it tells you where the issue landed. At most 3 issues at once. lazyissue never
 deletes issues: one created by mistake has to be closed or deleted in Jira.
 
-Before sending, lazysift checks again that the issue is still inside the `scope` and that
+Before sending, lazyissue checks again that the issue is still inside the `scope` and that
 nobody changed it in Jira since it was loaded. It writes the old and new value to a journal
-(`~/.local/share/lazysift/jira-journal.jsonl`), sends only that change, and reads it back
+(`~/.local/share/lazyissue/jira-journal.jsonl`), sends only that change, and reads it back
 to verify it. With `dry_run = true` it stops after the journal and shows what it would
 send. The footer shows the mode, e.g. `title, rank · dry run`, or `… · LIVE` in red.
 
-After a failed change, lazysift sends nothing more until it has reloaded (this applies to
+After a failed change, lazyissue sends nothing more until it has reloaded (this applies to
 GitHub, too): later changes build on the one that failed.
 
 ## Layout
@@ -259,7 +259,7 @@ GitHub, too): later changes build on the one that failed.
 that line (with a double rule), which then shows the values of the focused (or selected)
 issues, e.g. `▸State: Closed ══ 3`. A folded panel opens while it has focus (`▾`), so you
 can still filter; `-` or a click on the title unfolds it for good.
-A folded panel whose filter isn't its default (the first entry) shows its name in yellow. lazysift remembers folded
+A folded panel whose filter isn't its default (the first entry) shows its name in yellow. lazyissue remembers folded
 panels per project.
 
 - The list is focused at start. Pressing a panel's number again jumps back to the list.
@@ -305,7 +305,7 @@ like *quick fixes*, *UI*, *maybe*. They are numbered `1`, `2`, `3`… from the t
 above the first separator are group `0` ("no group").
 
 - **Local only.** Separators are never sent to GitHub. They are stored in
-  `~/.cache/lazysift/` and kept across restarts. Several open instances share them.
+  `~/.cache/lazyissue/` and kept across restarts. Several open instances share them.
 - A separator is attached to the issue **below** it. If that issue disappears from the
   list (filtered out, moved elsewhere), the separator moves to the next issue and stays
   in place.
@@ -352,7 +352,7 @@ description, where `Enter` is a new line and `Ctrl+Enter` (or `Alt+Enter`, `Ctrl
 creates. `Shift+Tab` (or `↑`) goes back. A pasted text of several lines is split: the first
 line becomes the title, the rest the description.
 
-lazysift inserts the new issue **below the cursor**. On a separator, it goes
+lazyissue inserts the new issue **below the cursor**. On a separator, it goes
 to the **top of that group**. It takes what you are looking at from the filters:
 
 - the **milestone** filter (e.g. *v4.5*);
@@ -538,7 +538,7 @@ Rename (`r`), separator names and milestone names: `Enter` saves, `Esc` cancels.
 
 ### Config file
 
-Instead of typing `OWNER NUMBER` each time, put a `.lazysift.toml` into the folder you work
+Instead of typing `OWNER NUMBER` each time, put a `.lazyissue.toml` into the folder you work
 in, for example the repository the project belongs to (the [first start](#first-start)
 writes it for you):
 
@@ -548,20 +548,20 @@ org = "example-org"   # user or organization
 project = 3
 ```
 
-lazysift looks for it in the current folder and its parent folders, like git does with
-`.git`. Next to it, an optional `.lazysift.local.toml` holds personal settings. It overrides
+lazyissue looks for it in the current folder and its parent folders, like git does with
+`.git`. Next to it, an optional `.lazyissue.local.toml` holds personal settings. It overrides
 the shared file and belongs in `.gitignore`. Tokens never go into either file.
 
 - Arguments on the command line take priority over the config file.
 - A misspelled setting is reported as an error, not ignored.
-- `lazysift --show-config` prints which files were found and what they select, without
+- `lazyissue --show-config` prints which files were found and what they select, without
   connecting to anything.
 
 For Jira, see [Jira (read-only)](#jira-read-only).
 
 ### Cache
 
-Everything else lives in `~/.cache/lazysift/` (or `$XDG_CACHE_HOME/lazysift/`):
+Everything else lives in `~/.cache/lazyissue/` (or `$XDG_CACHE_HOME/lazyissue/`):
 
 | File | Content |
 |---|---|
@@ -569,7 +569,10 @@ Everything else lives in `~/.cache/lazysift/` (or `$XDG_CACHE_HOME/lazysift/`):
 | `ORG-NUMBER-separators.json` | Your groups. Delete it to remove all separators. |
 | `ORG-NUMBER-state.json` | Last filters and focused issue |
 
-Files from the former `~/.cache/git-projector/` folder are moved here automatically on first start.
+Files from the former names' folders (`lazysift`, `git-projector`) are moved here on first
+start, and so are the data (`~/.local/share/`) and config (`~/.config/`) folders, Jira token
+included. Config files under the former names (`.lazysift.toml`, `.lazysift.local.toml`)
+are still read; lazyissue suggests renaming them.
 
 Environment variables:
 
@@ -607,7 +610,7 @@ Environment variables:
 
 ## Releases
 
-The version lives in `Cargo.toml` (shown in the app and by `lazysift --version`); changes
+The version lives in `Cargo.toml` (shown in the app and by `lazyissue --version`); changes
 are collected in [CHANGELOG.md](CHANGELOG.md) under *Unreleased*. To release:
 
 1. In `CHANGELOG.md`, rename `## [Unreleased]` to `## [0.2.0] - YYYY-MM-DD` and add a

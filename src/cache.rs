@@ -1,20 +1,29 @@
 use crate::model::{Project, SeparatorFile, UiState};
 use std::path::PathBuf;
 
-const APP_DIR: &str = "lazysift";
-/// Cache folder of the tool's former name.
-const OLD_APP_DIR: &str = "git-projector";
+/// The folder name under the cache, data and config folders.
+pub const APP_DIR: &str = "lazyissue";
+/// Folders of the tool's former names: lazysift (cache, data, config), git-projector (cache).
+const OLD_APP_DIR: &str = "lazysift";
+const OLDER_APP_DIR: &str = "git-projector";
 
 fn dir() -> Option<PathBuf> {
     Some(dirs::cache_dir()?.join(APP_DIR))
 }
 
-/// Move files from the old cache folder (git-projector) to the new one. Renames the
-/// folder if the new one doesn't exist yet; otherwise copies files that are missing
-/// there (never overwrites). Returns how many files were moved/copied.
+/// Move files from the folders of the former names to the new ones: cache, data (journal,
+/// crash log) and config (Jira token and other personal files; moved, never read).
+/// Renames a folder if the new one doesn't exist yet; otherwise copies files that are
+/// missing there (never overwrites). Returns how many files were moved/copied.
 pub fn migrate() -> usize {
-    let Some(base) = dirs::cache_dir() else { return 0 };
-    migrate_in(&base.join(OLD_APP_DIR), &base.join(APP_DIR))
+    let mut n = 0;
+    for base in [dirs::cache_dir(), dirs::data_dir(), dirs::config_dir()].into_iter().flatten() {
+        n += migrate_in(&base.join(OLD_APP_DIR), &base.join(APP_DIR));
+    }
+    if let Some(base) = dirs::cache_dir() {
+        n += migrate_in(&base.join(OLDER_APP_DIR), &base.join(APP_DIR));
+    }
+    n
 }
 
 fn migrate_in(old: &std::path::Path, new: &std::path::Path) -> usize {
@@ -126,5 +135,5 @@ pub fn save_state(key: &str, s: &UiState) {
 
 /// Where a crash (panic) is logged, with a backtrace.
 pub fn crash_log_path() -> std::path::PathBuf {
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("lazysift").join("crash.log")
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(APP_DIR).join("crash.log")
 }

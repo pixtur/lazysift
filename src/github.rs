@@ -128,7 +128,7 @@ impl Client {
             .http
             .patch(format!("https://api.github.com/{path}"))
             .bearer_auth(&self.token)
-            .header("User-Agent", "lazysift")
+            .header("User-Agent", "lazyissue")
             .header("Accept", "application/vnd.github+json")
             .json(&body)
             .send()
@@ -151,7 +151,7 @@ impl Client {
             .http
             .post(format!("https://api.github.com/repos/{repo}/milestones"))
             .bearer_auth(&self.token)
-            .header("User-Agent", "lazysift")
+            .header("User-Agent", "lazyissue")
             .header("Accept", "application/vnd.github+json")
             .json(&body)
             .send()
@@ -175,7 +175,7 @@ impl Client {
             .http
             .post("https://api.github.com/graphql")
             .bearer_auth(&self.token)
-            .header("User-Agent", "lazysift")
+            .header("User-Agent", "lazyissue")
             .json(&json!({ "query": query, "variables": variables }))
             .send()
             .await?;
@@ -197,7 +197,7 @@ impl Client {
             .http
             .get("https://api.github.com/user")
             .bearer_auth(&self.token)
-            .header("User-Agent", "lazysift")
+            .header("User-Agent", "lazyissue")
             .send()
             .await?;
         if !resp.status().is_success() {

@@ -23,12 +23,12 @@ use std::io::Write as _;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-pub const READ_ONLY: &str = "Jira is read-only in this version of lazysift";
+pub const READ_ONLY: &str = "Jira is read-only in this version of lazyissue";
 pub const LIMITED: &str = "Jira: only the allowlisted fields of allowlisted issues can be changed";
 /// Name of the status panel entry for statuses the board doesn't show.
 pub const OFF_BOARD: &str = "Off board";
 
-/// The token: `$JIRA_TOKEN`, otherwise `~/.config/lazysift/jira-token`.
+/// The token: `$JIRA_TOKEN`, otherwise `~/.config/lazyissue/jira-token`.
 pub fn get_token() -> Result<String> {
     if let Ok(t) = std::env::var("JIRA_TOKEN") {
         if !t.trim().is_empty() {
@@ -37,7 +37,7 @@ pub fn get_token() -> Result<String> {
     }
     let path = dirs::config_dir()
         .ok_or_else(|| anyhow!("no config folder"))?
-        .join("lazysift")
+        .join(crate::cache::APP_DIR)
         .join("jira-token");
     let t = std::fs::read_to_string(&path)
         .with_context(|| format!("no Jira token: set $JIRA_TOKEN or put it into {}", path.display()))?;
@@ -405,7 +405,7 @@ fn summary_body(summary: &str) -> Value {
     serde_json::json!({ "fields": { "summary": summary } })
 }
 
-/// What lazysift loaded of an issue: the base for "changed in Jira since loading?".
+/// What lazyissue loaded of an issue: the base for "changed in Jira since loading?".
 #[derive(Clone, Debug, PartialEq)]
 struct Loaded {
     updated: String,
@@ -436,7 +436,7 @@ impl Loaded {
 /// `milestone_pattern` (all, without a pattern) are replaced, and so are their paired
 /// versions (`companion`); `to` and its paired version are added; other versions stay.
 /// `known`: the project's version names. A version that doesn't exist is an error:
-/// lazysift never creates versions.
+/// lazyissue never creates versions.
 pub fn versions_after(cfg: &JiraConfig, known: &[String], current: &[String], to: Option<&str>) -> Result<Vec<String>, String> {
     let pattern = cfg.fields.milestone_pattern.as_deref().and_then(|p| regex::Regex::new(p).ok());
     let is_milestone = |v: &str| pattern.as_ref().is_none_or(|r| r.is_match(v));
@@ -455,7 +455,7 @@ pub fn versions_after(cfg: &JiraConfig, known: &[String], current: &[String], to
     let mut out: Vec<String> = current.iter().filter(|v| !removed.contains(v) && !gone.contains(v)).cloned().collect();
     for v in to.map(String::from).into_iter().chain(to.and_then(companion)) {
         if !known.contains(&v) {
-            return Err(format!("version {v} doesn't exist in Jira (lazysift doesn't create versions)"));
+            return Err(format!("version {v} doesn't exist in Jira (lazyissue doesn't create versions)"));
         }
         if !out.contains(&v) {
             out.push(v);
@@ -464,7 +464,7 @@ pub fn versions_after(cfg: &JiraConfig, known: &[String], current: &[String], to
     Ok(out)
 }
 
-/// The list fields lazysift can write: Fix Versions (by name) and labels.
+/// The list fields lazyissue can write: Fix Versions (by name) and labels.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum ListField {
     Versions,
@@ -547,7 +547,7 @@ fn to_second(updated: &str) -> String {
 }
 
 /// The issue as Jira has it now (`fields` of `GET /issue`) must have the title and
-/// `updated` it had when it was loaded (or last written by lazysift), to the second.
+/// `updated` it had when it was loaded (or last written by lazyissue), to the second.
 fn unchanged(key: &str, before: &Loaded, fields: &Value) -> Result<()> {
     let updated = str_of(&fields["updated"]).unwrap_or_default();
     if to_second(&updated) != to_second(&before.updated) || str_of(&fields["summary"]).unwrap_or_default() != before.summary {
@@ -558,7 +558,7 @@ fn unchanged(key: &str, before: &Loaded, fields: &Value) -> Result<()> {
 
 /// The local journal: every write, with old and new value, before it is sent.
 pub fn journal_path() -> std::path::PathBuf {
-    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("lazysift").join("jira-journal.jsonl")
+    dirs::data_dir().unwrap_or_else(std::env::temp_dir).join(crate::cache::APP_DIR).join("jira-journal.jsonl")
 }
 
 fn journal(path: &std::path::Path, entry: Value) -> Result<()> {
@@ -603,7 +603,7 @@ struct Meta {
     versions: Vec<(String, Value)>,
 }
 
-/// Issue fields lazysift loads.
+/// Issue fields lazyissue loads.
 fn issue_fields(cfg: &JiraConfig, rank: Option<u64>) -> String {
     let mut fields = ["summary", "status", "issuetype", "fixVersions", "labels", "assignee", "reporter", "priority", "updated", "created", "description", "components"].join(",");
     if let Some(size) = &cfg.fields.size {
@@ -637,7 +637,7 @@ impl Jira {
             writes: AtomicUsize::new(0),
             // tests never write the user's journal
             journal: if cfg!(test) {
-                std::env::temp_dir().join(format!("lazysift-test-journal-{}.jsonl", std::process::id()))
+                std::env::temp_dir().join(format!("lazyissue-test-journal-{}.jsonl", std::process::id()))
             } else {
                 journal_path()
             },
@@ -659,7 +659,7 @@ impl Jira {
             return Err(format!("Jira: {key} is not on the write allowlist (jira.writes.issues)"));
         }
         if self.writes.load(Ordering::SeqCst) >= w.session_limit {
-            return Err(format!("Jira: write limit of this session reached ({}); restart lazysift to continue", w.session_limit));
+            return Err(format!("Jira: write limit of this session reached ({}); restart lazyissue to continue", w.session_limit));
         }
         Ok(())
     }
@@ -846,7 +846,7 @@ impl Jira {
         };
         let wiki = crate::wiki::to_wiki(body);
         if wiki.chars().count() > 30000 {
-            bail!("the description is too long for lazysift (over 30000 characters); nothing sent");
+            bail!("the description is too long for lazyissue (over 30000 characters); nothing sent");
         }
         let reporter = self.me.lock().unwrap().clone();
         let fields = create_fields(project, &type_id, summary, reporter.as_deref(), &wiki, component.as_deref(), &versions, label_ids);
@@ -858,7 +858,7 @@ impl Jira {
         Ok(NewIssue { project: project.clone(), summary: summary.to_string(), type_name, versions, fields })
     }
 
-    /// Tests (live, read-only): the transition lazysift would use to move `key` into
+    /// Tests (live, read-only): the transition lazyissue would use to move `key` into
     /// `section` (Jira is only asked which transitions exist).
     #[cfg(test)]
     pub fn preview_transition(&self, key: &str, section: &str) -> Result<Option<(String, String)>> {
@@ -919,7 +919,7 @@ impl Jira {
             .await?;
         if in_scope(&key, &search).is_err() {
             let _ = journal(&self.journal, entry(Some(&key), "created, but outside the scope"));
-            bail!("{key} was created, but it isn't inside the scope, so lazysift won't show it; check [jira.create]");
+            bail!("{key} was created, but it isn't inside the scope, so lazyissue won't show it; check [jira.create]");
         }
         let _ = journal(&self.journal, entry(Some(&key), "verified"));
         let updated = str_of(&v["fields"]["updated"]).unwrap_or_default();
@@ -1143,7 +1143,7 @@ impl Jira {
             ListField::Versions => {
                 let known = self.known_versions();
                 if let Some(v) = add.iter().find(|v| !known.contains(v)) {
-                    bail!("version {v} doesn't exist in Jira (lazysift doesn't create versions); nothing sent");
+                    bail!("version {v} doesn't exist in Jira (lazyissue doesn't create versions); nothing sent");
                 }
             }
             ListField::Labels => {
@@ -1498,7 +1498,7 @@ fn str_of(v: &Value) -> Option<String> {
     v.as_str().map(String::from)
 }
 
-/// Turn Jira's answers into the lazysift model. Pure: no network, so it is tested
+/// Turn Jira's answers into the lazyissue model. Pure: no network, so it is tested
 /// with made-up projects.
 pub fn build_project(cfg: &JiraConfig, inp: &Inputs) -> Project {
     let mut warnings = Vec::new();
