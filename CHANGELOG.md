@@ -49,6 +49,8 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- Sidebar: labels no issue uses (e.g. a new repository's defaults) are named apart in the
+  "show …" line ("show 10 unused…") instead of being counted as more.
 - First start: without a config file and without arguments, lazysift asks in the terminal:
   it reads the repository's GitHub remote, checks the token's `project` scope, lists the
   repository's and the owner's projects, offers to create one (title, private or public,

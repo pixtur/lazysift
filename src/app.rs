@@ -1378,21 +1378,26 @@ impl App {
                     }
                     k
                 };
-                let mut hidden = 0;
+                // hidden: (used by some issue, used by none: e.g. a repository's defaults)
+                let (mut hidden, mut unused) = (0, 0);
                 for (k, l) in labels.iter().enumerate() {
                     let used = count.get(l.name.as_str()).is_some_and(|&n| n > 0);
                     if expanded || (k < LABELS_SHOWN && used) || keep.contains(&l.name) {
                         v.push(e(&l.name, Filt::Is(l.name.clone()), theme::label_color(&l.color), ic.tag));
-                    } else {
+                    } else if used {
                         hidden += 1;
+                    } else {
+                        unused += 1;
                     }
                 }
-                if hidden > 0 {
-                    v.push(Entry {
-                        dim: true,
-                        more: true,
-                        ..e(&format!("show {hidden} more…"), Filt::Any, theme::OVERLAY0, ic.all)
-                    });
+                let more = match (hidden, unused) {
+                    (0, 0) => None,
+                    (h, 0) => Some(format!("show {h} more…")),
+                    (0, u) => Some(format!("show {u} unused…")),
+                    (h, u) => Some(format!("show {h} more, {u} unused…")),
+                };
+                if let Some(more) = more {
+                    v.push(Entry { dim: true, more: true, ..e(&more, Filt::Any, theme::OVERLAY0, ic.all) });
                 }
                 v
             }
@@ -6592,6 +6597,26 @@ mod tests {
         assert_eq!(a.filter_of(Focus::Labels), Filt::Any, "opening keeps the filter");
         // the whole list is alphabetical (case ignored, numbers by value), after All / No labels
         assert_eq!(shown(&a), "All,No labels,L0,L1,L2,L3,L4,L5,L6,L7,L8,L9,L10,rare");
+    }
+
+    /// Labels no issue uses (a new repository's defaults) are named as unused in the
+    /// "show …" line, not counted as more of the same.
+    #[test]
+    fn unused_labels_named_in_the_more_line() {
+        let (mut a, _rt) = app(&["A"]);
+        let def = |n: &str| crate::model::LabelDef { id: n.into(), name: n.into(), color: "888888".into() };
+        {
+            let p = a.project.as_mut().unwrap();
+            p.repos[0].labels = vec![def("Design"), def("bug"), def("wontfix")];
+            p.items[0].labels.push(Label { name: "Design".into(), color: "888888".into() });
+        }
+        a.focus = Focus::List;
+        let shown = |a: &App| a.entries(Focus::Labels).iter().map(|e| e.label.clone()).collect::<Vec<_>>().join(",");
+        // the focused issue's labels are always shown; move off it
+        a.project.as_mut().unwrap().items[0].labels.clear();
+        assert_eq!(shown(&a), "All,No labels,show 3 unused…");
+        a.project.as_mut().unwrap().items[0].labels.push(Label { name: "Design".into(), color: "888888".into() });
+        assert_eq!(shown(&a), "All,No labels,Design,show 2 unused…");
     }
 
     /// The viewer's own initials are bold in the assignee column.
