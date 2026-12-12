@@ -13,6 +13,12 @@ Real values of the user's installation (project key, components, host) are kept 
 the git-ignored `CLAUDE.local.md`. This plan and everything in the repo use placeholders
 (`PROJ`, `Frontend`, `jira.example.com`). See rule 2 in `CLAUDE.md`.
 
+Open ideas and next steps live in the project's GitHub issues
+(<https://github.com/pixtur/lazysift/issues>); this plan keeps the decisions and what
+was built. Jira items there: [#11](https://github.com/pixtur/lazysift/issues/11), [#12](https://github.com/pixtur/lazysift/issues/12), [#13](https://github.com/pixtur/lazysift/issues/13), Sprint as
+milestone [#20](https://github.com/pixtur/lazysift/issues/20), label colors [#21](https://github.com/pixtur/lazysift/issues/21), Jira Cloud [#19](https://github.com/pixtur/lazysift/issues/19), links
+[#4](https://github.com/pixtur/lazysift/issues/4).
+
 ## Decisions
 
 | Topic | Decision | Why |
@@ -120,7 +126,7 @@ Notes from Stage 0:
 
 ### Read-only follow-ups (from the user's first use)
 
-Accepted by the user on 2026-12-11. The open items below are parked for later.
+Accepted by the user on 2026-12-11. The open items moved to GitHub issues (2026-12-12).
 
 - [x] Comment count from the loaded comments; single counts in the milestone panel;
       "No milestone" / "No version"; search covers
@@ -134,15 +140,11 @@ Accepted by the user on 2026-12-11. The open items below are parked for later.
       (per row, panel, headers; `[jira.board.icons]`) were dropped with the sections:
       the headers name the column, so the icons were noise. Moving issues across sections (= a status change) comes with Stage 5;
       until then, moves inside sections only once ranking (Stage 2) exists.
-- [ ] **Searching comments:** while searching, offer an action "Download and search
-      comments for N issues" (the issues currently matching the other filters). Not
-      downloaded by default.
+- [ ] Searching comments on demand: [#14](https://github.com/pixtur/lazysift/issues/14).
 - [x] Detail panel: wrapped lines of list items (`1.`, `•`) continue indented under the
       item's text, not at the left margin (hanging indent).
-- [ ] Wiki → markdown: Jira's `{*}` (a bold marker next to other characters, e.g.
-      `*Expected behaviour{*}:*`) shows up as `{**}`; should become plain bold.
-- [ ] Later, if wanted: image previews (kitty graphics / Sixel, block fallback), or first a
-      key that opens an issue's attachments.
+- [ ] Wiki → markdown, `{*}` shows as `{**}`: [#15](https://github.com/pixtur/lazysift/issues/15).
+- [ ] Image previews or a key for attachments: [#16](https://github.com/pixtur/lazysift/issues/16).
 
 ### Incremental refresh (read-only, done 2026-12-11)
 
@@ -303,14 +305,14 @@ first status, often in a backlog column, so it left the section it was created i
       a load, and replaces the placeholder; the message names the section it landed in.
 - [x] Live read-only check: the transitions into the active columns exist (Backlog →
       To Do among them).
-- [ ] Transitions with a screen (required fields, e.g. resolution) fail with Jira's
-      message; nothing fills them in yet.
-- [ ] Next: `d` / `x` and the status panel for existing issues.
-
-- [ ] Load transitions per issue (`/transitions`). Never guess a transition id.
-- [ ] Handle transitions that need a screen or a required field: refuse with a message.
+- [ ] `d` / `x` and the status panel for existing issues: [#11](https://github.com/pixtur/lazysift/issues/11). Load transitions
+      per issue (`/transitions`); never guess a transition id.
+- [ ] Transitions that need a screen or a required field (e.g. resolution): today they
+      fail with Jira's message; first refuse with a clear one: [#12](https://github.com/pixtur/lazysift/issues/12).
 
 ### Stage 6: descriptions (markdown → wiki markup)
+
+[#13](https://github.com/pixtur/lazysift/issues/13).
 
 ## Learned from the first target (read-only checks)
 

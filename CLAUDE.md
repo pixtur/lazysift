@@ -89,6 +89,9 @@ Larger features have a plan in `agentic/plans/`: decisions with reasons, stages 
 checkboxes, open questions. Read the plan before working on its feature. Update it as
 stages are finished or decisions change. Small changes need no plan.
 
+Ideas and the backlog live in the GitHub issues of this repository (sorted with lazysift
+itself, project `pixtur/1`). Plans link to them instead of keeping their own lists.
+
 - `agentic/plans/backend-agnostic-jira.md`: config file, `Backend` trait, Jira support.
 - `agentic/plans/github-setup.md`: starting without a config, picking or creating a GitHub project.
 

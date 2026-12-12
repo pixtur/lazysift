@@ -28,11 +28,13 @@ by the user (2026-12-12) so lazysift can organize its own ideas.
       not yet tried live.
 - [x] `main.rs`: when to run it; the hard-coded default is gone.
 - [x] README, CHANGELOG.
-- [ ] Tried by the user on this repository.
+- [x] Tried by the user on this repository (2026-12-12): project created and linked;
+      new issues in the empty project needed the linked repositories (fixed).
 
-Later (separate step, after trying it): a config wizard that suggests defaults from the
-tracker's metadata and writes them out explicitly.
+Later: a config wizard that suggests defaults from the tracker's metadata and writes them
+out explicitly: [#10](https://github.com/pixtur/lazysift/issues/10).
 
 ## Open questions
 
-- Fine-grained tokens report no scopes: the check is skipped, errors come from GitHub.
+- Fine-grained tokens report no scopes: the check is skipped, errors come from GitHub:
+  [#22](https://github.com/pixtur/lazysift/issues/22).
