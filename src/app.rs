@@ -398,6 +398,11 @@ impl TextInput {
         self.chars.insert(self.cursor, '\n');
         self.cursor += 1;
     }
+    /// Replace the line `ls..le` (cursor at its end).
+    fn set_line(&mut self, ls: usize, le: usize, text: &str) {
+        self.chars.splice(ls..le, text.chars());
+        self.cursor = ls + text.chars().count();
+    }
     pub fn insert(&mut self, text: &str) {
         for c in text.chars() {
             self.chars.insert(self.cursor, c);
@@ -410,6 +415,22 @@ impl TextInput {
         let r = self.visual_row(&rows);
         if last { r + 1 >= rows.len() } else { r == 0 }
     }
+}
+
+/// Which lines of a new-issue list are descriptions: indented deeper than the first
+/// line (a line of only spaces counts by its spaces: a fresh description line).
+pub fn issue_list_desc_lines(title: &str) -> Vec<bool> {
+    let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
+    let base = title.lines().next().map_or(0, indent);
+    title.lines().enumerate().map(|(i, l)| i > 0 && indent(l) > base).collect()
+}
+
+/// Lines without their common indentation, blank lines at both ends dropped.
+fn dedent(lines: &[&str]) -> String {
+    let indent = |l: &str| l.chars().take_while(|c| c.is_whitespace()).count();
+    let min = lines.iter().filter(|l| !l.trim().is_empty()).map(|l| indent(l)).min().unwrap_or(0);
+    let body: Vec<String> = lines.iter().map(|l| l.chars().skip(min.min(indent(l))).collect::<String>().trim_end().to_string()).collect();
+    body.join("\n").trim_matches('\n').to_string()
 }
 
 /// A new-issue title starting with `- ` (or `* `): a list, one issue per line.
@@ -1817,15 +1838,25 @@ impl App {
         self.info("Creating issue… (e to add a description)");
     }
 
-    /// What the new-issue box creates: Ok(titles) = a title starting with `- ` is a
-    /// list, one issue per line (no description); Err((title, body)) = one issue.
-    pub fn new_issue_plan(title: &str, body: &str) -> Result<Vec<String>, (String, String)> {
+    /// What the new-issue box creates: Ok((title, description) per issue) = a title
+    /// starting with `- ` is a list: each item line is an issue, the indented lines under
+    /// it its description (markdown, indentation kept relative). Err((title, body)) =
+    /// one issue.
+    pub fn new_issue_plan(title: &str, body: &str) -> Result<Vec<(String, String)>, (String, String)> {
         fn bullet(l: &str) -> Option<&str> {
             l.strip_prefix("- ").or_else(|| l.strip_prefix("* ")).or_else(|| (l == "-" || l == "*").then_some("")).map(str::trim)
         }
         if is_issue_list(title) {
-            let lines = title.lines().map(str::trim).filter(|l| !l.is_empty());
-            Ok(lines.map(|l| bullet(l).unwrap_or(l).to_string()).filter(|t| !t.is_empty()).collect())
+            let desc = issue_list_desc_lines(title);
+            let mut items: Vec<(String, Vec<&str>)> = Vec::new();
+            for (l, &is_desc) in title.lines().zip(&desc) {
+                match items.last_mut() {
+                    Some(last) if is_desc || (l.trim().is_empty() && !last.1.is_empty()) => last.1.push(l),
+                    _ if l.trim().is_empty() => {}
+                    _ => items.push((bullet(l.trim()).unwrap_or(l.trim()).to_string(), Vec::new())),
+                }
+            }
+            Ok(items.into_iter().filter(|(t, _)| !t.is_empty()).map(|(t, d)| (t, dedent(&d))).collect())
         } else {
             let title = title.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ");
             Err((title, body.trim().to_string()))
@@ -1836,6 +1867,7 @@ impl App {
     fn create_refused(&mut self, title: &str, body: &str) -> Option<String> {
         self.read_only?;
         let n = Self::new_issue_plan(title, body).map_or(1, |t| t.len());
+        // (each new issue is one write; a description goes with it)
         if n > CONFIRM_OVER {
             return Some(format!("Create at most {CONFIRM_OVER} issues at once here ({n} given)"));
         }
@@ -1846,13 +1878,13 @@ impl App {
 
     fn submit_new_issues(&mut self, title: &str, body: &str) {
         match Self::new_issue_plan(title, body) {
-            Ok(titles) if titles.is_empty() => {}
-            Ok(titles) => {
-                for t in &titles {
+            Ok(items) if items.is_empty() => {}
+            Ok(items) => {
+                for (t, body) in &items {
                     // each new issue gets focused, so the next one goes right below it
-                    self.create_issue(t, "");
+                    self.create_issue(t, body);
                 }
-                self.info(format!("Creating {} issues…", titles.len()));
+                self.info(format!("Creating {} issues…", items.len()));
             }
             Err((title, body)) => self.create_issue(&title, &body),
         }
@@ -3587,13 +3619,40 @@ impl App {
             KeyCode::Enter if ctrl || alt => self.submit_input(),
             KeyCode::Char('s') if ctrl => self.submit_input(),
             KeyCode::Enter if ip.in_body => ip.body.newline(),
+            // a list: Enter = next item / next description line; an empty description
+            // line becomes an item; Tab / Shift+Tab turn an item into a description
+            // line of the item above and back
             KeyCode::Enter if list => {
-                // the next item, unless this one is still empty
-                let ls = ip.input.line_start(ip.input.cursor);
-                let line: String = ip.input.chars[ls..ip.input.line_end(ip.input.cursor)].iter().collect();
-                if !matches!(line.trim(), "-" | "*" | "") {
-                    ip.input.cursor = ip.input.line_end(ip.input.cursor);
-                    ip.input.insert("\n- ");
+                let inp = &mut ip.input;
+                let (ls, le) = (inp.line_start(inp.cursor), inp.line_end(inp.cursor));
+                let line: String = inp.chars[ls..le].iter().collect();
+                let row = inp.chars[..ls].iter().filter(|&&c| c == '\n').count();
+                let is_desc = issue_list_desc_lines(&inp.text()).get(row).copied().unwrap_or(false);
+                let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+                if is_desc && line.trim().is_empty() {
+                    inp.set_line(ls, le, "- ");
+                } else if is_desc || shift {
+                    let lead: String = if is_desc { line.chars().take_while(|c| c.is_whitespace()).collect() } else { "  ".into() };
+                    inp.cursor = le;
+                    inp.insert(&format!("\n{lead}"));
+                } else if !matches!(line.trim(), "-" | "*" | "") {
+                    inp.cursor = le;
+                    inp.insert("\n- ");
+                }
+            }
+            KeyCode::Tab | KeyCode::BackTab if list => {
+                let inp = &mut ip.input;
+                let (ls, le) = (inp.line_start(inp.cursor), inp.line_end(inp.cursor));
+                let line: String = inp.chars[ls..le].iter().collect();
+                let row = inp.chars[..ls].iter().filter(|&&c| c == '\n').count();
+                let is_desc = issue_list_desc_lines(&inp.text()).get(row).copied().unwrap_or(false);
+                let t = line.trim_start();
+                if k.code == KeyCode::Tab && !is_desc && row > 0 {
+                    let rest = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(if matches!(t, "-" | "*") { "" } else { t });
+                    inp.set_line(ls, le, &format!("  {rest}"));
+                } else if k.code == KeyCode::BackTab && is_desc {
+                    let rest = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).unwrap_or(t);
+                    inp.set_line(ls, le, &format!("- {rest}"));
                 }
             }
             KeyCode::Enter => self.submit_input(),
@@ -7046,7 +7105,8 @@ mod tests {
         sent_ops();
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
         a.on_paste("- First\r\n- Second\n\n* Third\n");
-        assert_eq!(App::new_issue_plan(&a.input_text().unwrap(), ""), Ok(vec!["First".into(), "Second".into(), "Third".into()]));
+        let titles: Vec<String> = App::new_issue_plan(&a.input_text().unwrap(), "").unwrap().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(titles, ["First", "Second", "Third"]);
         a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         let titles: Vec<String> = a.rows().iter().map(|&r| match r {
             RowRef::Item(i) => a.item(i).title.clone(),
@@ -7108,18 +7168,98 @@ mod tests {
         }
         a.on_key(KeyEvent::from(KeyCode::Enter));
         a.on_key(KeyEvent::from(KeyCode::Enter)); // empty item: nothing
-        a.on_key(KeyEvent::from(KeyCode::Tab)); // no description in a list
         for c in "two".chars() {
             a.on_key(KeyEvent::from(KeyCode::Char(c)));
         }
         let ip = a.input.as_ref().unwrap();
         assert_eq!(ip.input.text(), "- one\n- two");
         assert!(!ip.in_body);
-        assert_eq!(App::new_issue_plan(&ip.input.text(), "ignored"), Ok(vec!["one".into(), "two".into()]));
+        assert_eq!(App::new_issue_plan(&ip.input.text(), "ignored"), Ok(vec![("one".into(), String::new()), ("two".into(), String::new())]));
         a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
         assert_eq!(sent_ops().len(), 2);
         assert_eq!(App::new_issue_plan("Crash", " Steps "), Err(("Crash".into(), "Steps".into())));
-        assert_eq!(App::new_issue_plan("- just one", ""), Ok(vec!["just one".into()]));
+        assert_eq!(App::new_issue_plan("- just one", ""), Ok(vec![("just one".into(), String::new())]));
+    }
+
+    /// A pasted list: indented lines under an item are its description (markdown,
+    /// sub-items and blank lines inside kept); unindented lines are items.
+    #[test]
+    fn new_issue_list_with_descriptions() {
+        let text = "- My issue title\n  This starts the description.\n\n  Steps:\n  - first\n    - nested\n- Another title\n\n- Third\n\tTabbed text\n";
+        let plan = App::new_issue_plan(text, "").unwrap();
+        assert_eq!(
+            plan,
+            vec![
+                ("My issue title".to_string(), "This starts the description.\n\nSteps:\n- first\n  - nested".to_string()),
+                ("Another title".to_string(), String::new()),
+                ("Third".to_string(), "Tabbed text".to_string()),
+            ]
+        );
+        // each issue gets its own description
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        sent_ops();
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste(text);
+        a.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        let ops = sent_ops();
+        assert_eq!(ops.len(), 3);
+        assert!(ops[0].contains("body: \"This starts the description.\\n\\nSteps:"), "{}", ops[0]);
+        assert!(ops[1].contains("body: \"\""), "{}", ops[1]);
+    }
+
+    /// The hint under the new-issue box drops its least important parts in a narrow
+    /// box instead of running over the corner; the count stays.
+    #[test]
+    fn new_issue_hint_fits_the_box() {
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- one\n  about one\n- two");
+        for w in [70u16, 120] {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            let line = (0..30u16)
+                .map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>())
+                .find(|l| l.contains("create 2 issues, 1 with description"))
+                .unwrap_or_else(|| panic!("hint at width {w}"));
+            assert!(line.contains('╰') && line.contains('╯'), "corners kept at width {w}: {line}");
+        }
+    }
+
+    /// Typing a list: Enter adds items; Tab turns a fresh item into a description line;
+    /// Enter continues the description, Enter on an empty description line goes back to
+    /// an item; Shift+Tab turns a description line into an item.
+    #[test]
+    fn new_issue_list_typing_descriptions() {
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        let typ = |a: &mut App, s: &str| s.chars().for_each(|c| a.on_key(KeyEvent::from(KeyCode::Char(c))));
+        let key = |a: &mut App, k: KeyCode| a.on_key(KeyEvent::from(k));
+        typ(&mut a, "- One");
+        key(&mut a, KeyCode::Tab); // first line: stays an item
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Tab);
+        typ(&mut a, "desc a");
+        key(&mut a, KeyCode::Enter);
+        typ(&mut a, "desc b");
+        key(&mut a, KeyCode::Enter);
+        key(&mut a, KeyCode::Enter); // empty description line → item
+        typ(&mut a, "Two");
+        key(&mut a, KeyCode::Enter);
+        typ(&mut a, "x");
+        key(&mut a, KeyCode::Tab);
+        key(&mut a, KeyCode::BackTab); // and back
+        let text = a.input_text().unwrap();
+        assert_eq!(text, "- One\n  desc a\n  desc b\n- Two\n- x");
+        let plan = App::new_issue_plan(&text, "").unwrap();
+        assert_eq!(plan[0], ("One".to_string(), "desc a\ndesc b".to_string()));
+        assert_eq!(plan.len(), 3);
+        // Shift+Enter (extended keyboard) on an item: a description line right away
+        a.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        assert!(a.input_text().unwrap().ends_with("- x\n  "));
     }
 
     #[test]
@@ -7209,12 +7349,20 @@ mod tests {
         a.input = None;
         a.on_key(KeyEvent::from(KeyCode::Char('n')));
         a.on_paste("- one\n- two");
-        assert_eq!(style_of(&mut a, "- two"), (TEXT, false));
+        assert_eq!(style_of(&mut a, "- two"), (TEXT, true));
         let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
         term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(!screen.contains("Description  (markdown") && screen.contains("create 2 issues"), "list mode");
         assert!(screen.contains(" New issues "), "plural title");
+        // description lines are dimmed
+        a.input = None;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- one\n  more about one\n- two");
+        a.on_key(KeyEvent::from(KeyCode::Home));
+        let (desc, _) = style_of(&mut a, "more about");
+        assert_ne!(desc, TEXT, "description lines dimmed");
+        assert_eq!(style_of(&mut a, "- one"), (TEXT, true), "titles bold");
     }
 
     #[test]

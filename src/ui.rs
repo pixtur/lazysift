@@ -2090,6 +2090,18 @@ fn input_rows(inp: &crate::app::TextInput, width: usize, view: usize, focused: b
         .collect()
 }
 
+/// Description lines in a new-issue list: a step below the bold titles.
+const DESC_COLOR: Color = Color::Rgb(0x8a, 0x8f, 0xa8);
+
+/// For each row `input_rows` shows: the logical line (index) it belongs to.
+fn input_row_lines(inp: &crate::app::TextInput, width: usize, view: usize, focused: bool) -> Vec<usize> {
+    let rows = wrap_rows(&inp.chars, width);
+    let cursor = inp.cursor;
+    let cur_row = rows.iter().position(|&(s, e, last)| s <= cursor && (cursor < e || (cursor == e && last))).unwrap_or(0);
+    let top = if focused { cur_row.saturating_sub(view.saturating_sub(1)) } else { 0 };
+    rows.iter().skip(top).take(view).map(|&(s, _, _)| inp.chars[..s].iter().filter(|&&c| c == '\n').count()).collect()
+}
+
 /// The new-issue box: the title, a rule, the description (gone while the title is a
 /// `- ` list: one issue per line).
 fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
@@ -2114,7 +2126,21 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
     let mut lines = if title.is_empty() {
         vec![placeholder("Title  (start with - for several issues, one per line)", !ip.in_body)]
     } else {
-        input_rows(&ip.input, width, title_rows, !ip.in_body, if list { fg(TEXT) } else { fg(TEXT).bold() })
+        let style = fg(TEXT).bold();
+        let mut rows = input_rows(&ip.input, width, title_rows, !ip.in_body, style);
+        if list {
+            // description lines dimmed (their wrapped rows too)
+            let desc = crate::app::issue_list_desc_lines(&title);
+            let starts = input_row_lines(&ip.input, width, title_rows, !ip.in_body);
+            for (row, line) in rows.iter_mut().zip(starts) {
+                if desc.get(line).copied().unwrap_or(false) {
+                    for s in row.spans.iter_mut().filter(|s| s.style.bg.is_none()) {
+                        s.style = fg(DESC_COLOR);
+                    }
+                }
+            }
+        }
+        rows
     };
     if !list {
         lines.push(Line::styled(format!(" {}", "─".repeat(width)), fg(SURFACE1)));
@@ -2125,15 +2151,35 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
         }
     }
     let create = if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) { "ctrl-enter" } else { "alt-enter / ctrl-s" };
-    let hint = match crate::app::App::new_issue_plan(&title, &ip.body.text()) {
+    // hint parts by importance (1 = always); the least important go first when the box
+    // is too narrow
+    let parts: Vec<(u8, String)> = match crate::app::App::new_issue_plan(&title, &ip.body.text()) {
         Ok(t) => {
             let n = t.len();
-            let set_aside = if ip.body.chars.is_empty() { "" } else { " · description set aside" };
-            format!("{create} create {n} issue{} · enter next · esc{set_aside}", if n == 1 { "" } else { "s" })
+            let with = t.iter().filter(|(_, d)| !d.is_empty()).count();
+            let with = if with == 0 { String::new() } else { format!(", {with} with description") };
+            let mut v = vec![
+                (1, format!("{create} create {n} issue{}{with}", if n == 1 { "" } else { "s" })),
+                (3, "enter next".into()),
+                (4, "tab description".into()),
+                (2, "esc".into()),
+            ];
+            if !ip.body.chars.is_empty() {
+                v.push((5, "description below set aside".into()));
+            }
+            v
         }
-        Err(_) if ip.in_body => format!("{create} create · enter new line · shift-tab title · esc"),
-        Err(_) => "enter create · tab description · esc".into(),
+        Err(_) if ip.in_body => vec![(1, format!("{create} create")), (3, "enter new line".into()), (4, "shift-tab title".into()), (2, "esc".into())],
+        Err(_) => vec![(1, "enter create".into()), (3, "tab description".into()), (2, "esc".into())],
     };
+    let room = (w as usize).saturating_sub(6);
+    let mut parts = parts;
+    let joined = |p: &[(u8, String)]| p.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>().join(" · ");
+    while joined(&parts).width() > room && parts.len() > 1 {
+        let worst = parts.iter().enumerate().max_by_key(|(_, (k, _))| *k).map(|(i, _)| i).unwrap();
+        parts.remove(worst);
+    }
+    let hint = joined(&parts);
     // several issues: "New issues"
     let several = crate::app::App::new_issue_plan(&title, "").is_ok_and(|t| t.len() > 1);
     let head = match ip.title.strip_prefix("New issue") {

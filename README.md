@@ -361,10 +361,22 @@ to the **top of that group**. It takes what you are looking at from the filters:
 - a **label** filter, as its label;
 - the **repository** of the issue next to it.
 
-**Several at once:** start the title with `- ` (or paste a list). The description
+**Several at once:** start the title with `- ` (or paste a list). The description area
 disappears, `Enter` starts the next `- ` line, and `Ctrl+Enter` (or `Alt+Enter`, `Ctrl+S`)
-creates **one issue per line**, in that order. The hint below the box says e.g.
-*create 3 issues*.
+creates **one issue per item**, in that order. Indented lines under an item are its
+**description** (markdown, dimmed in the box):
+
+```
+- My issue title
+  This starts the description.
+  - a sub-item stays in the description
+- Another issue title, without description
+```
+
+Typing: `Tab` turns a new `- ` line into a description line of the item above, `Enter`
+continues the description, `Enter` on an empty description line goes back to a `- ` item,
+`Shift+Tab` turns a description line into an item. The hint says e.g. *create 3 issues,
+1 with description*.
 
 The issue appears at once (`#…`) and gets its number when GitHub has created it. You
 can edit it right away. Add a description with `e`.
