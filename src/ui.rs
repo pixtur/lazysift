@@ -200,7 +200,11 @@ fn draw_sidebar(f: &mut Frame, area: Rect, app: &mut App) {
             Span::styled("lazyissue", fg(BLUE).bold()),
             Span::styled(format!(" {}", crate::VERSION), fg(SURFACE1)),
         ]),
-        Line::styled(format!("  {}", trunc(&title, area.width as usize - 2)), fg(SUBTEXT)),
+        // under the name: as far in as the icon (an emoji is two columns wide) and a space
+        Line::styled(
+            format!("{}{}", " ".repeat(ic.app.width() + 1), trunc(&title, (area.width as usize).saturating_sub(ic.app.width() + 1))),
+            fg(SUBTEXT),
+        ),
     ];
     let entries: Vec<(Focus, Vec<Entry>)> = SIDEBAR.iter().map(|&f| (f, app.entries(f))).collect();
     let mut cons = vec![Constraint::Length(3)];

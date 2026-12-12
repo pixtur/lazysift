@@ -6678,6 +6678,27 @@ mod tests {
         assert_eq!(shown(&a), "All,No labels,Design,show 2 unused…");
     }
 
+    /// The sidebar header: the project title starts under the name, whatever the icon's
+    /// width (the cat emoji takes two columns).
+    #[test]
+    fn header_title_under_the_name() {
+        let (mut a, _rt) = app(&["A"]);
+        a.project.as_mut().unwrap().title = "Roadmap".into();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut a)).unwrap();
+        let buf = term.backend().buffer().clone();
+        // columns, counted by cells (a wide icon fills two)
+        let col = |y: u16, word: &str| -> Option<u16> {
+            let first = word.chars().next().unwrap().to_string();
+            (0..120u16).find(|&x| {
+                buf[(x, y)].symbol() == first
+                    && word.chars().enumerate().all(|(k, c)| x + (k as u16) < 120 && buf[(x + k as u16, y)].symbol() == c.to_string())
+            })
+        };
+        let y = (0..20u16).find(|&y| col(y, "lazyissue").is_some()).expect("name");
+        assert_eq!(col(y + 1, "Roadmap"), col(y, "lazyissue"));
+    }
+
     /// The viewer's own initials are bold in the assignee column.
     #[test]
     fn own_assignee_is_bold() {

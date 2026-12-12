@@ -12,6 +12,8 @@ All notable changes to lazyissue. The format follows
   the old names (`.lazysift.toml`, `.lazysift.local.toml`) are still read, with a note to
   rename them. The cache, data and config folders (journal, crash log, Jira token) move
   to `lazyissue` on first start (not with `--help`, `--version` or `--show-config`).
+- The app icon is a grumpy cat (😾) instead of GitHub's logo, which looked odd in front of a
+  Jira project. Without Nerd Font icons (`GP_NO_ICONS=1`) it stays `#`.
 
 ### Added
 

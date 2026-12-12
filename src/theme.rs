@@ -102,7 +102,7 @@ pub struct Icons {
 }
 
 const NERD: Icons = Icons {
-    app: "\u{f09b}",
+    app: "😾",
     open: "\u{f41b}",
     closed: "\u{f41d}",
     pr: "\u{f407}",
