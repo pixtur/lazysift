@@ -6,6 +6,7 @@ mod github;
 mod jira;
 mod model;
 mod people;
+mod setup;
 mod theme;
 mod wiki;
 mod ui;
@@ -39,7 +40,10 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("lazysift {VERSION}");
-        println!("usage: lazysift [ORG] [PROJECT_NUMBER]   (default: config file, else tixl3d 3)");
+        println!("usage: lazysift                         (config file; without one: pick or create a project)");
+        println!("       lazysift OWNER PROJECT_NUMBER     (a GitHub user or organization and project)");
+        println!("       lazysift OWNER                    (pick or create one of OWNER's projects)");
+        println!("       lazysift --init                   (pick or create a project, save it in a config file)");
         println!("       lazysift --show-config            (print the config file in use and exit)");
         println!("config: {} and {} in this folder or above", config::SHARED_FILE, config::LOCAL_FILE);
         println!("token: $GITHUB_TOKEN / $GH_TOKEN or `gh auth token` (needs read:project, project scopes)");
@@ -53,16 +57,24 @@ fn main() -> Result<()> {
         show_config(loaded.as_ref());
         return Ok(());
     }
-    let display = loaded.as_ref().map(|l| l.display.clone()).unwrap_or_default();
-    let target = if !positional.is_empty() {
-        // Arguments win over a config file.
-        let org = positional[0].clone();
-        let number: i64 = positional.get(1).and_then(|s| s.parse().ok()).unwrap_or(3);
-        config::Target::GitHub { org, number }
-    } else {
-        match loaded {
-            Some(l) => l.target,
-            None => config::Target::GitHub { org: "tixl3d".into(), number: 3 },
+    let init = args.iter().any(|a| a == "--init");
+    let number = match positional.get(1) {
+        Some(n) => Some(n.parse::<i64>().map_err(|_| anyhow::anyhow!("not a project number: {n}"))?),
+        None => None,
+    };
+    // Arguments win over a config file; without either (or with --init, or an owner
+    // alone) a short dialog picks or creates a project.
+    let (target, display) = match (positional.first(), number, loaded) {
+        (Some(org), Some(number), l) if !init => {
+            (config::Target::GitHub { org: org.to_string(), number }, l.map(|l| l.display).unwrap_or_default())
+        }
+        (None, _, Some(l)) if !init => (l.target, l.display),
+        (owner, _, _) => {
+            let dir = std::env::current_dir()?;
+            let Some(target) = setup::run(&dir, owner.map(|o| o.to_string()))? else { return Ok(()) };
+            // the display settings of a config file (also one just written)
+            let display = config::find(&dir).ok().flatten().map(|l| l.display).unwrap_or_default();
+            (target, display)
         }
     };
 

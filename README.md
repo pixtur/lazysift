@@ -59,14 +59,31 @@ Requires a Rust toolchain (edition 2024).
 
 ```sh
 cargo build --release
-./target/release/lazysift              # tixl3d, project 3
-./target/release/lazysift ORG NUMBER   # any organization project
+./target/release/lazysift                # config file, or pick / create a project
+./target/release/lazysift OWNER NUMBER   # a user's or organization's project
 ```
 
-To skip the arguments, use a [config file](#config-file).
+`OWNER` and `NUMBER` come from the project URL: `https://github.com/orgs/OWNER/projects/NUMBER`
+or `https://github.com/users/OWNER/projects/NUMBER`.
 
-`ORG` and `NUMBER` come from the project URL:
-`https://github.com/orgs/ORG/projects/NUMBER`.
+### First start
+
+Without a [config file](#config-file) and without arguments, lazysift asks before it
+starts, in plain terminal questions:
+
+1. It reads the repository's `origin` remote (GitHub only); without one it asks for the
+   owner (a user or an organization).
+2. It checks the token: without the `project` scope it says how to add it.
+3. It lists the projects linked to the repository first, then the owner's other open
+   projects. Pick one by number, or `n` to **create a new project**: title (default: the
+   repository name), private or public (default private), and a final yes. A new project
+   is linked to the repository.
+4. It asks where to save the choice: `.lazysift.toml` (shared, commit it) or
+   `.lazysift.local.toml` (only this machine), in the repository root. An existing file is
+   never overwritten; lazysift prints the lines to add instead.
+
+`lazysift --init` runs these questions again; `lazysift OWNER` asks only for one of that
+owner's projects.
 
 To have it on your `PATH`: `cargo install --path .`
 
@@ -509,12 +526,13 @@ Rename (`r`), separator names and milestone names: `Enter` saves, `Esc` cancels.
 
 ### Config file
 
-Instead of typing `ORG NUMBER` each time, put a `.lazysift.toml` into the folder you work
-in, for example the repository the project belongs to:
+Instead of typing `OWNER NUMBER` each time, put a `.lazysift.toml` into the folder you work
+in, for example the repository the project belongs to (the [first start](#first-start)
+writes it for you):
 
 ```toml
 [github]
-org = "example-org"
+org = "example-org"   # user or organization
 project = 3
 ```
 

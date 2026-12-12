@@ -45,14 +45,14 @@ fn nodes<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
 
 const META_QUERY: &str = r#"
 query($org:String!,$num:Int!){ viewer{ login }
-  organization(login:$org){ projectV2(number:$num){ id title
+  repositoryOwner(login:$org){ ... on ProjectV2Owner{ projectV2(number:$num){ id title
     fields(first:50){ nodes{ __typename
       ... on ProjectV2FieldCommon{ id name }
-      ... on ProjectV2SingleSelectField{ options{ id name } } } } } } }"#;
+      ... on ProjectV2SingleSelectField{ options{ id name } } } } } } } }"#;
 
 const ITEMS_QUERY: &str = r#"
 query($org:String!,$num:Int!,$after:String){
-  organization(login:$org){ projectV2(number:$num){
+  repositoryOwner(login:$org){ ... on ProjectV2Owner{ projectV2(number:$num){
     items(first:100, after:$after){ pageInfo{ hasNextPage endCursor }
       nodes{ id type
         fieldValues(first:30){ nodes{ ... on ProjectV2ItemFieldSingleSelectValue{
@@ -67,7 +67,36 @@ query($org:String!,$num:Int!,$after:String){
             labels(first:30){nodes{name color}} assignees(first:10){nodes{login}}
             comments{totalCount} }
           ... on DraftIssue{ id title body updatedAt createdAt }
-        } } } } } }"#;
+        } } } } } } }"#;
+
+const SETUP_QUERY: &str = r#"
+query($owner:String!,$name:String!,$withRepo:Boolean!){
+  repositoryOwner(login:$owner){ id login
+    ... on ProjectV2Owner{ projectsV2(first:50){ nodes{ number title closed public } } } }
+  repository(owner:$owner,name:$name) @include(if:$withRepo){ id
+    projectsV2(first:50){ nodes{ number title closed public
+      owner{ ... on Organization{ login } ... on User{ login } } } } } }"#;
+
+/// The setup dialog's data from a `SETUP_QUERY` answer.
+fn setup_info_from(d: &Value, owner: &str) -> crate::setup::SetupInfo {
+    use crate::setup::ProjectInfo;
+    let info = |p: &Value, owner: &str| ProjectInfo {
+        owner: p["owner"]["login"].as_str().unwrap_or(owner).to_string(),
+        number: p["number"].as_i64().unwrap_or(0),
+        title: s(p, "title").unwrap_or_default(),
+        public: p["public"].as_bool().unwrap_or(false),
+        closed: p["closed"].as_bool().unwrap_or(false),
+        linked: false,
+    };
+    let login = d["repositoryOwner"]["login"].as_str().unwrap_or(owner);
+    let linked = nodes(&d["repository"], "projectsV2").map(|p| info(p, login)).collect();
+    let owned = nodes(&d["repositoryOwner"], "projectsV2").map(|p| info(p, login)).collect();
+    crate::setup::SetupInfo {
+        owner_id: s(&d["repositoryOwner"], "id").unwrap_or_default(),
+        repo_id: s(&d["repository"], "id"),
+        projects: crate::setup::order_projects(linked, owned),
+    }
+}
 
 const REPO_QUERY: &str = r#"
 query($owner:String!,$name:String!){ repository(owner:$owner,name:$name){ id
@@ -161,11 +190,60 @@ impl Client {
         v.get("data").cloned().ok_or_else(|| anyhow!("no data in response"))
     }
 
+    /// The token's scopes (`X-OAuth-Scopes`); None for tokens that don't report them.
+    pub async fn scopes(&self) -> Result<Option<String>> {
+        let resp = self
+            .http
+            .get("https://api.github.com/user")
+            .bearer_auth(&self.token)
+            .header("User-Agent", "lazysift")
+            .send()
+            .await?;
+        if !resp.status().is_success() {
+            bail!("GitHub HTTP {}: is the token valid?", resp.status());
+        }
+        Ok(resp.headers().get("x-oauth-scopes").and_then(|h| h.to_str().ok()).map(str::to_string))
+    }
+
+    /// The owner's projects and those linked to the repository (setup dialog).
+    pub async fn setup_info(&self, owner: &str, repo: Option<&str>) -> Result<crate::setup::SetupInfo> {
+        let d = self
+            .graphql(SETUP_QUERY, json!({"owner": owner, "name": repo.unwrap_or(""), "withRepo": repo.is_some()}))
+            .await?;
+        if d["repositoryOwner"].is_null() {
+            bail!("no GitHub user or organization {owner}");
+        }
+        Ok(setup_info_from(&d, owner))
+    }
+
+    /// Create a project (linked to the repository when given); public only when asked.
+    /// Returns its number.
+    pub async fn create_project(&self, owner_id: &str, repo_id: Option<&str>, title: &str, public: bool) -> Result<i64> {
+        let d = self
+            .graphql(
+                "mutation($owner:ID!,$title:String!,$repo:ID){ createProjectV2(input:{ownerId:$owner,title:$title,repositoryId:$repo}){ projectV2{ id number } } }",
+                json!({"owner": owner_id, "title": title, "repo": repo_id}),
+            )
+            .await?;
+        let p = &d["createProjectV2"]["projectV2"];
+        let number = p["number"].as_i64().ok_or_else(|| anyhow!("GitHub did not return the new project"))?;
+        if public {
+            self.graphql(
+                "mutation($id:ID!){ updateProjectV2(input:{projectId:$id, public:true}){ projectV2{ id } } }",
+                json!({"id": s(p, "id").unwrap_or_default()}),
+            )
+            .await
+            .context("the project was created, but making it public failed")?;
+        }
+        Ok(number)
+    }
+
     pub async fn load_project(&self, org: &str, num: i64) -> Result<Project> {
         let meta = self
             .graphql(META_QUERY, json!({"org": org, "num": num}))
             .await?;
-        let p = &meta["organization"]["projectV2"];
+        // organizations and users alike (both are a ProjectV2Owner)
+        let p = &meta["repositoryOwner"]["projectV2"];
         if p.is_null() {
             bail!("project {org}/{num} not found");
         }
@@ -204,7 +282,7 @@ impl Client {
                 let d = self
                     .graphql(ITEMS_QUERY, json!({"org": org, "num": num, "after": after}))
                     .await?;
-                let conn = &d["organization"]["projectV2"]["items"];
+                let conn = &d["repositoryOwner"]["projectV2"]["items"];
                 for n in conn["nodes"].as_array().into_iter().flatten() {
                     items.push(parse_item(n));
                 }
@@ -511,5 +589,32 @@ impl Backend for GitHub {
     }
     fn execute<'a>(&'a self, op: &'a RemoteOp) -> BoxFut<'a, ()> {
         Box::pin(self.client.execute(op))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A made-up setup answer: the repository's linked project first, the owner's own
+    /// after it, closed ones left out; a user works like an organization.
+    #[test]
+    fn setup_info_from_answer() {
+        let d = json!({
+            "repositoryOwner": { "id": "U_1", "login": "someone", "projectsV2": { "nodes": [
+                { "number": 1, "title": "Ideas", "closed": false, "public": true },
+                { "number": 2, "title": "Old", "closed": true, "public": false },
+                { "number": 3, "title": "Tool board", "closed": false, "public": false } ] } },
+            "repository": { "id": "R_1", "projectsV2": { "nodes": [
+                { "number": 3, "title": "Tool board", "closed": false, "public": false, "owner": { "login": "someone" } } ] } }
+        });
+        let i = setup_info_from(&d, "someone");
+        assert_eq!((i.owner_id.as_str(), i.repo_id.as_deref()), ("U_1", Some("R_1")));
+        let got: Vec<(i64, bool, bool)> = i.projects.iter().map(|p| (p.number, p.linked, p.public)).collect();
+        assert_eq!(got, vec![(3, true, false), (1, false, true)]);
+        // no repository asked for
+        let d = json!({ "repositoryOwner": { "id": "O_1", "login": "example-org", "projectsV2": { "nodes": [] } } });
+        let i = setup_info_from(&d, "example-org");
+        assert!(i.repo_id.is_none() && i.projects.is_empty());
     }
 }

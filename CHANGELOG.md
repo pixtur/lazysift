@@ -49,6 +49,14 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- First start: without a config file and without arguments, lazysift asks in the terminal:
+  it reads the repository's GitHub remote, checks the token's `project` scope, lists the
+  repository's and the owner's projects, offers to create one (title, private or public,
+  confirmed; linked to the repository), and saves the choice in `.lazysift.toml` or
+  `.lazysift.local.toml` (never overwriting a file). `lazysift --init` asks again,
+  `lazysift OWNER` lists that owner's projects. The built-in default project is gone.
+  On a terminal, keys are bold and questions colored (`NO_COLOR` turns it off).
+- GitHub: projects owned by a user work, not only organization projects.
 - New issue box: the title and the description are separate areas with a line between
   them and placeholder texts. `Tab`/`Shift+Tab` (or `↑`/`↓`) move between them; in the
   description `Enter` is a new line and `Ctrl+Enter` (`Alt+Enter`, `Ctrl+S`) creates.

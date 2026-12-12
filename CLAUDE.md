@@ -64,7 +64,8 @@ Before calling a change finished, it must build without warnings and all tests m
 | `src/app.rs` | `App` state, key handling, filters, ordering, groups, undo. `apply_change` applies a `Change` to the local model |
 | `src/ui.rs` | Rendering: sidebar, list, detail, popups, editor, animations, markdown |
 | `src/backend.rs` | `Backend` trait (`load`, `comments`, `create_issue`, `create_milestone`, `execute`, `name`, `cache_key`, `read_only`), `RemoteOp`, `Created`. The app only knows `Arc<dyn Backend>` |
-| `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (org + project number) |
+| `src/github.rs` | GitHub GraphQL/REST `Client` and the `GitHub` backend (owner + project number; users and organizations) |
+| `src/setup.rs` | First start without a config: terminal dialog to pick or create a GitHub project and save it in a config file |
 | `src/jira.rs` | Jira Data Center backend: `Client` (GETs plus three writes: `put_issue` for one field, `put_rank`, `post_comment`), `build_project` (pure mapping, tested with made-up projects), `versions_after` (milestone + paired version), the guarded writes (`write_title`, `write_rank`, `write_list` for Fix Versions and labels, `write_comment`) and their journal. Every other write returns an error |
 | `src/wiki.rs` | Jira wiki markup → markdown for the detail panel (`to_markdown`), markdown → wiki for comments (`to_wiki`) |
 | `src/people.rs` | Initials for the assignee column (`Last, First (…)`, clashes, aliases) |
@@ -89,6 +90,7 @@ checkboxes, open questions. Read the plan before working on its feature. Update 
 stages are finished or decisions change. Small changes need no plan.
 
 - `agentic/plans/backend-agnostic-jira.md`: config file, `Backend` trait, Jira support.
+- `agentic/plans/github-setup.md`: starting without a config, picking or creating a GitHub project.
 
 ## Remote writes
 
