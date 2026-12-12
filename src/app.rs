@@ -6843,6 +6843,24 @@ mod tests {
         assert_eq!(shown(&a), "All,No labels,Design,show 2 unused…");
     }
 
+    /// On a group header the detail panel has nothing to show: a cat washes itself.
+    #[test]
+    fn idle_cat_on_a_group_header() {
+        let (mut a, _rt) = app(&["A", "B"]);
+        sep(&mut a, 1, Some("A"), "Group");
+        a.focus = Focus::List;
+        let screen = |a: &mut App| {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..30u16).map(|y| (0..140u16).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        a.list_cursor = a.rows().iter().position(|r| matches!(r, RowRef::Sep(_))).unwrap();
+        assert!(screen(&mut a).contains("*lick*"));
+        focus(&mut a, "A");
+        assert!(!screen(&mut a).contains("*lick*"));
+    }
+
     /// The sidebar header: the project title starts under the name, whatever the icon's
     /// width (the cat emoji takes two columns).
     #[test]

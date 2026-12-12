@@ -1381,6 +1381,30 @@ pub fn hang_wrap(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> 
     out
 }
 
+/// Nothing to show (cursor on a group header): a cat, washing itself. Hidden when
+/// the panel is too small.
+const IDLE_CAT: [&str; 7] = [
+    r"  /\_/\  ",
+    r" ( -.- ) ",
+    r"  \ ~°)  ",
+    r"  /   \  ",
+    r" (  |  ) ",
+    r"  ^^ ^^  ",
+    "",
+];
+
+fn draw_idle_cat(f: &mut Frame, area: Rect) {
+    let caption = "*lick* *lick*";
+    let h = IDLE_CAT.len() as u16 + 1;
+    if area.height < h + 6 || area.width < caption.width() as u16 + 2 {
+        return;
+    }
+    let mut lines: Vec<Line> = IDLE_CAT.iter().map(|l| Line::styled(*l, fg(OVERLAY0))).collect();
+    lines.push(Line::styled(caption, fg(SURFACE1).italic()));
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    f.render_widget(Paragraph::new(lines).alignment(Alignment::Center), Rect { y, height: h, ..area });
+}
+
 fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
     let ic = icons();
     let focused = app.focus == Focus::Detail;
@@ -1401,7 +1425,7 @@ fn draw_detail(f: &mut Frame, area: Rect, app: &App) {
         ])),
         Rect { height: 1, ..area },
     );
-    let Some(it) = app.focused() else { return };
+    let Some(it) = app.focused() else { return draw_idle_cat(f, area) };
     let inner = Rect { y: area.y + 2, height: area.height.saturating_sub(2), ..area };
 
     let (icon, icol) = item_icon(it);

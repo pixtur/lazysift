@@ -21,6 +21,7 @@ All notable changes to lazyissue. The format follows
   issue into another board column and `d` into the done column, each with one of Jira's
   own transitions. Transitions that require a field (e.g. a resolution) are refused with
   its name; nothing is sent. `x` explains that not planned needs a resolution.
+- The detail panel shows a cat washing itself when the cursor is on a group header.
 - Config file: `.lazyissue.toml` (shared) and `.lazyissue.local.toml` (personal), found in the
   current folder or above. Selects the project, so no arguments are needed.
   `--show-config` prints what was found.
