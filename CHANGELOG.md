@@ -49,6 +49,8 @@ All notable changes to lazysift. The format follows
   (`▸State: Closed`); a folded panel opens while focused and is remembered per project.
   Labels moved to the bottom (now `5`, Type `4`) and gets the remaining height. Panel
   numbers look like keycaps.
+- New issue box: a `- ` list may grow to the screen's height; its wrapped rows hang under
+  the text (a description's 2 columns deeper), so they don't look like line breaks.
 - New issue box: in a `- ` list, indented lines under an item are its description, so a
   pasted list creates several issues with descriptions at once. Typing: `Tab` turns a new
   item into a description line, `Enter` on an empty description line goes back to an item,

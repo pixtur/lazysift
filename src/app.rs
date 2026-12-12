@@ -7228,6 +7228,41 @@ mod tests {
         }
     }
 
+    /// A list in the new-issue box: wrapped rows hang under their text (a real line
+    /// break looks different), and a long list may use the screen's height.
+    #[test]
+    fn new_issue_list_wraps_with_hanging_indent_and_grows() {
+        let screen = |a: &mut App, w: u16, h: u16| -> Vec<String> {
+            let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+            term.draw(|f| crate::ui::draw(f, a)).unwrap();
+            let buf = term.backend().buffer().clone();
+            (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect()
+        };
+        let (mut a, _rt) = app(&["A"]);
+        a.focus = Focus::List;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste("- A title that is long enough to wrap in a narrow box here\n  alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu");
+        a.on_key(KeyEvent::from(KeyCode::Home));
+        let rows = screen(&mut a, 50, 30);
+        let inner = |r: &String| r.split('│').nth(1).map(str::to_string);
+        let body: Vec<String> = rows.iter().filter_map(inner).collect();
+        let at = |w: &str| body.iter().position(|r| r.contains(w)).unwrap_or_else(|| panic!("{w}: {body:#?}"));
+        // the title's 2nd row starts under its text (pad 1 + "- " 2); the description's
+        // 2nd row 2 deeper than the description (pad 1 + indent 2 + 2), unlike a line break
+        let t2 = &body[at("A title") + 1];
+        assert!(t2.starts_with("   ") && !t2.starts_with("    "), "{body:#?}");
+        let d1 = at("alpha");
+        let d2 = &body[d1 + 1];
+        assert!(body[d1].starts_with("   alpha"), "{body:#?}");
+        assert!(d2.starts_with("     ") && !d2.starts_with("      "), "{body:#?}");
+        // a long list: more than 12 rows on a tall screen
+        a.input = None;
+        a.on_key(KeyEvent::from(KeyCode::Char('n')));
+        a.on_paste(&(1..=20).map(|i| format!("- item {i}")).collect::<Vec<_>>().join("\n"));
+        let rows = screen(&mut a, 100, 40);
+        assert!(rows.iter().any(|r| r.contains("item 1 ")) && rows.iter().any(|r| r.contains("item 20")), "all 20 shown: {rows:#?}");
+    }
+
     /// Typing a list: Enter adds items; Tab turns a fresh item into a description line;
     /// Enter continues the description, Enter on an empty description line goes back to
     /// an item; Shift+Tab turns a description line into an item.

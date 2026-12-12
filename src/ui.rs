@@ -2060,7 +2060,8 @@ fn sync_mark(app: &App) -> String {
 
 /// Rows of a text input wrapped to `width`, scrolled so the cursor (shown only when
 /// `focused`) stays inside `view` rows.
-fn input_rows(inp: &crate::app::TextInput, width: usize, view: usize, focused: bool, style: Style) -> Vec<Line<'static>> {
+/// `hangs`: per logical line, how far its wrapped rows are indented (empty: none).
+fn input_rows(inp: &crate::app::TextInput, width: usize, view: usize, focused: bool, style: Style, hangs: &[usize]) -> Vec<Line<'static>> {
     let cursor_style = Style::default().bg(LAVENDER).fg(BASE);
     let chars = &inp.chars;
     let cursor = inp.cursor;
@@ -2074,6 +2075,14 @@ fn input_rows(inp: &crate::app::TextInput, width: usize, view: usize, focused: b
         .take(view)
         .map(|(row, &(s, e, _))| {
             let mut spans = vec![Span::raw(" ")];
+            // a wrapped row (not the start of a line): under the line's text
+            if s > 0 && chars[s - 1] != '\n' {
+                let line = chars[..s].iter().filter(|&&c| c == '\n').count();
+                let hang = hangs.get(line).copied().unwrap_or(0);
+                if hang > 0 {
+                    spans.push(Span::raw(" ".repeat(hang)));
+                }
+            }
             if focused && row == cur_row {
                 spans.push(Span::styled(text(s, cursor), style));
                 if cursor < e {
@@ -2111,8 +2120,28 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
     let width = (w as usize).saturating_sub(4).max(1);
     let title = ip.input.text();
     let list = crate::app::is_issue_list(&title);
-    let title_rows = wrap_rows(&ip.input.chars, width).len().clamp(1, if list { 12 } else { 4 });
-    let body_rows = if list { 0 } else { wrap_rows(&ip.body.chars, width).len().clamp(3, 10) };
+    // a list: wrapped rows hang under their text (at most HANG columns), so the list
+    // wraps that much narrower
+    const HANG: usize = 4;
+    let title_w = if list { width.saturating_sub(HANG).max(1) } else { width };
+    let hangs: Vec<usize> = if list {
+        title
+            .lines()
+            .map(|l| {
+                let t = l.trim_start();
+                // under an item's text; a description line's wrapped rows 2 deeper than
+                // the line, so they don't look like a line break
+                let lead = l.chars().count() - t.chars().count();
+                (lead + 2).min(HANG)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // a list may take the screen's height (a pasted list stays readable)
+    let max_rows = if list { (area.height as usize).saturating_sub(8).max(12) } else { 4 };
+    let title_rows = wrap_rows(&ip.input.chars, title_w).len().clamp(1, max_rows);
+    let body_rows = if list { 0 } else { wrap_rows(&ip.body.chars, width).len().clamp(3, (area.height as usize / 3).max(10)) };
     let h = (2 + title_rows + if list { 0 } else { 1 + body_rows }) as u16;
     let r = centered(area, w, h.min(area.height));
     let placeholder = |text: &str, focused: bool| {
@@ -2127,11 +2156,11 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
         vec![placeholder("Title  (start with - for several issues, one per line)", !ip.in_body)]
     } else {
         let style = fg(TEXT).bold();
-        let mut rows = input_rows(&ip.input, width, title_rows, !ip.in_body, style);
+        let mut rows = input_rows(&ip.input, title_w, title_rows, !ip.in_body, style, &hangs);
         if list {
             // description lines dimmed (their wrapped rows too)
             let desc = crate::app::issue_list_desc_lines(&title);
-            let starts = input_row_lines(&ip.input, width, title_rows, !ip.in_body);
+            let starts = input_row_lines(&ip.input, title_w, title_rows, !ip.in_body);
             for (row, line) in rows.iter_mut().zip(starts) {
                 if desc.get(line).copied().unwrap_or(false) {
                     for s in row.spans.iter_mut().filter(|s| s.style.bg.is_none()) {
@@ -2147,7 +2176,7 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
         if ip.body.chars.is_empty() {
             lines.push(placeholder("Description  (markdown, optional)", ip.in_body));
         } else {
-            lines.extend(input_rows(&ip.body, width, body_rows, ip.in_body, fg(TEXT)));
+            lines.extend(input_rows(&ip.body, width, body_rows, ip.in_body, fg(TEXT), &[]));
         }
     }
     let create = if crate::KITTY_KEYS.load(std::sync::atomic::Ordering::Relaxed) { "ctrl-enter" } else { "alt-enter / ctrl-s" };
@@ -2194,7 +2223,8 @@ fn draw_new_issue(f: &mut Frame, area: Rect, app: &mut App) {
         .title_bottom(segs(&[(hint, OVERLAY0)], LAVENDER));
     f.render_widget(Clear, r);
     f.render_widget(Paragraph::new(lines).block(block), r);
-    app.input_wrap = width;
+    // up/down move by these rows: the list's narrower ones while in the title
+    app.input_wrap = if ip.in_body { width } else { title_w };
 }
 
 fn draw_input(f: &mut Frame, area: Rect, app: &mut App) {
