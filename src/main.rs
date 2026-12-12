@@ -32,8 +32,6 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    // Former name: move ~/.cache/git-projector → ~/.cache/lazyissue once.
-    cache::migrate();
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("lazyissue {VERSION}");
         return Ok(());
@@ -57,6 +55,9 @@ fn main() -> Result<()> {
         show_config(loaded.as_ref());
         return Ok(());
     }
+    // Former names (lazysift, git-projector): move their folders once. Only on a real
+    // start: --help, --version and --show-config change nothing. Before the token is read.
+    cache::migrate();
     let init = args.iter().any(|a| a == "--init");
     let old_names = loaded.as_ref().map(|l| config::old_names(&l.files)).unwrap_or_default();
     let number = match positional.get(1) {

@@ -11,7 +11,7 @@ All notable changes to lazyissue. The format follows
 - **Renamed from lazysift to lazyissue** (binary, config files, folders). Config files under
   the old names (`.lazysift.toml`, `.lazysift.local.toml`) are still read, with a note to
   rename them. The cache, data and config folders (journal, crash log, Jira token) move
-  to `lazyissue` on first start.
+  to `lazyissue` on first start (not with `--help`, `--version` or `--show-config`).
 
 ### Added
 
